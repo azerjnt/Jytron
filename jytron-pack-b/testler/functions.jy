@@ -1,0 +1,50 @@
+base = 100
+fn add(a, b)
+  return a + b
+end
+fn inc(x)
+  return x + 1
+end
+fn double(x)
+  return x * 2
+end
+fn sum_to(n)
+  total = 0
+  i = 0
+  while i <= n
+    total = total + i
+    i = i + 1
+  end
+  return total
+end
+fn fact(n)
+  if n <= 1
+    return 1
+  else
+    return n * fact(n - 1)
+  end
+end
+fn global_plus(x)
+  return x + base
+end
+fn zero()
+end
+fn get_future()
+  return future
+end
+print(get_future())
+future = 7
+print(future)
+print(module_value)
+module_value = 8
+print(module_value)
+print(add(19, 23))
+print(double(inc(20)))
+print(sum_to(10))
+print(fact(6))
+print(global_plus(3))
+print(zero())
+print(5 + add(10, 20))
+print(add(sum_to(3), fact(4)))
+print(add(-7, -8))
+print(base)

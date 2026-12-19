@@ -1,0 +1,13 @@
+pack p[32]
+array d[3]
+int8 x[32]
+load("t22.bin", "f73088ffbfa06cbb85957c6f4217ccc9ffab7e144fcdd566424dc30beedb09f3", p, d)
+i = 0
+while i < 32
+x[i] = 1
+i = i + 1
+end
+print(d[0])
+print(d[1])
+print(d[2])
+print(nokta4(p, x, 32))

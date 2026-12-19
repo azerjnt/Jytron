@@ -1,0 +1,4 @@
+pack p[32]
+array d[3]
+int8 x[32]
+load("t22.bin", "f73088ffbfa06cbb85957c6f4217ccc9ffab7e144fcdd566424dc30beedb09f3", p, x)

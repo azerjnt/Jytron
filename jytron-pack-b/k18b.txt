@@ -1,0 +1,16 @@
+def _fp(base, d, n, m=0): return base | (m << 16) | (n << 5) | d
+def fmul_s(d, n, m): return _fp(0x1E200800, d, n, m)
+def fdiv_s(d, n, m): return _fp(0x1E201800, d, n, m)
+def fadd_s(d, n, m): return _fp(0x1E202800, d, n, m)
+def fmax_s(d, n, m): return _fp(0x1E204800, d, n, m)
+def fmin_s(d, n, m): return _fp(0x1E205800, d, n, m)
+def fabs_s(d, n): return _fp(0x1E20C000, d, n)
+def fcmp_s(n, m): return 0x1E202000 | (m << 16) | (n << 5)
+def fcmp0_s(n): return 0x1E202008 | (n << 5)
+def scvtf_sw(d, n): return _fp(0x1E220000, d, n)
+def fmov_sw(d, n): return _fp(0x1E270000, d, n)
+def fmov_ws(d, n): return _fp(0x1E260000, d, n)
+def ldr_s_o(t, n, o): return 0xBD400000 | ((o // 4) << 10) | (n << 5) | t
+def ldr_w_r(t, n, m): return 0xB8606800 | (m << 16) | (n << 5) | t
+def ldr_s_r(t, n, m): return 0xBC606800 | (m << 16) | (n << 5) | t
+

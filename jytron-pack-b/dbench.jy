@@ -1,0 +1,17 @@
+dizi a[65536]
+i = 0
+tekrar i < 65536
+  a[i] = i * 2
+  i = i + 1
+son
+t = 0
+r = 0
+tekrar r < 2000
+  i = 0
+  tekrar i < 65536
+    t = t + a[i]
+    i = i + 1
+  son
+  r = r + 1
+son
+yaz(t)

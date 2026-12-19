@@ -1,0 +1,21 @@
+array pixels[4096]
+y = 0
+while y < 64
+  x = 0
+  while x < 64
+    dx = x - 32
+    dy = y - 32
+    if dx * dx + dy * dy < 484
+      pixels[y * 64 + x] = 1
+    else
+      pixels[y * 64 + x] = 0
+    end
+    x = x + 1
+  end
+  y = y + 1
+end
+i = 0
+while i < 4096
+  print(pixels[i])
+  i = i + 1
+end

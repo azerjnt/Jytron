@@ -1,0 +1,24 @@
+fn kare(x)
+    don x * x
+son
+
+fn fakt(n)
+    eger n <= 1
+        don 1
+    son
+    don n * fakt(n - 1)
+son
+
+fn topla_n(n)
+    t = 0
+    i = 1
+    tekrar i <= n
+        t = t + i
+        i = i + 1
+    son
+    don t
+son
+
+yaz(kare(7))
+yaz(fakt(5))
+yaz(topla_n(10))

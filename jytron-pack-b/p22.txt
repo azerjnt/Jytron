@@ -1,0 +1,18 @@
+        elif k == "ID" and v == "yukle" and nxt == ("SYM", "("):
+            self.next(); self.next()
+            fk, fn = self.next()
+            self.expect(",")
+            hk, hx = self.next()
+            if fk != "STR" or hk != "STR":
+                raise SyntaxError("yukle: dosya adi ve hash dizgi olmali")
+            nm = []
+            while self.peek() == ("SYM", ","):
+                self.next()
+                kk, name = self.next()
+                if kk != "ID":
+                    raise SyntaxError("yukle: hedef bir ad olmali")
+                nm.append(name)
+            self.expect(")")
+            if not nm:
+                raise SyntaxError("yukle: en az bir hedef gerekli")
+            self.emit(YUKLE, (fn, hx, tuple(nm)))

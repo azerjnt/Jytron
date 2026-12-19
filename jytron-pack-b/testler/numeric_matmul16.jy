@@ -1,0 +1,29 @@
+array a[256]
+array b[256]
+r = 0
+while r < 16
+  k = 0
+  while k < 16
+    a[r * 16 + k] = r * 3 - k * 2 + 1
+    b[r * 16 + k] = r - k * 3 + 2
+    k = k + 1
+  end
+  r = r + 1
+end
+check = 0
+r = 0
+while r < 16
+  c = 0
+  while c < 16
+    acc = 0
+    k = 0
+    while k < 16
+      acc = acc + a[r * 16 + k] * b[k * 16 + c]
+      k = k + 1
+    end
+    check = check + acc * (r * 16 + c + 1)
+    c = c + 1
+  end
+  r = r + 1
+end
+print(check)

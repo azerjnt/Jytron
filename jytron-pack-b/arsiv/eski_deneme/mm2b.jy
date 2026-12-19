@@ -1,0 +1,76 @@
+dizi t[16]
+paket w[67108864]
+int8 x[4096]
+dizi sc[128]
+dizi y[16384]
+t[0] = 0 - 127
+t[1] = 0 - 90
+t[2] = 0 - 62
+t[3] = 0 - 42
+t[4] = 0 - 27
+t[5] = 0 - 15
+t[6] = 0 - 6
+t[7] = 0
+t[8] = 6
+t[9] = 15
+t[10] = 27
+t[11] = 42
+t[12] = 62
+t[13] = 90
+t[14] = 127
+t[15] = 0
+i = 0
+c = 3
+tekrar i < 67108864
+  w[i] = c
+  c = c + 7
+  eger c > 15
+    c = c - 16
+  son
+  i = i + 1
+son
+i = 0
+j = 0
+tekrar i < 4096
+  x[i] = j - 11
+  j = j + 5
+  eger j > 22
+    j = j - 23
+  son
+  i = i + 1
+son
+b = 0
+m = 1
+tekrar b < 128
+  sc[b] = m
+  m = m + 1
+  eger m > 3
+    m = 1
+  son
+  b = b + 1
+son
+p = 0
+tekrar p < 101
+  r = 0
+  tekrar r < 16384
+    acc = 0
+    ro = r * 4096
+    bo = 0
+    b = 0
+    tekrar b < 128
+      acc = acc + sc[b] * nokta4(w, x, 32, ro + bo, bo)
+      bo = bo + 32
+      b = b + 1
+    son
+    y[r] = acc
+    r = r + 1
+  son
+  p = p + 1
+son
+s = 0
+r = 0
+tekrar r < 16384
+  s = s + y[r]
+  r = r + 1
+son
+yaz(s)

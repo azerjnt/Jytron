@@ -1,0 +1,59 @@
+# Jytron - proje notlari (Claude'un calisma hafizasi, once bunu oku)
+
+## Amac ve kurallar (kullanicidan)
+- Jytron: kullanicinin KENDI programlama dili. Python sadece temel/iskele; dil ayaga kalkinca Python cikarilacak
+  (tek bagimsiz ikili dosya, Python gibi kurulabilir olacak).
+- Baska programlama dili ve hazir/baska yapay zeka modeli urune girmez. (objdump gibi tani araclari sadece dogrulama icin.)
+- Agirlik durumlari dil seviyesinde KESINLIKLE -7..+7 (15 durum). -127..+127 plan DEGILDI: o sadece ic cozucu tablo (TABLO).
+- Hedef: ~20 kat az CPU, kalite kaybi ~0 (OLCEREK kanitla, iddia etme), telefonda calisabilir. Guvenlik tasarimla gelir
+  (isaretci yok, sinir kontrolu, SHA-256 dogrulamali model yukleme, yazilabilir+calistirilabilir bellek yok).
+- Kullanici tam yetki verdi. Az adim, toplu komut, gereksiz islem yapma. Kullanici Turkce yazar; cevaplar Turkce, kisa.
+- Ortam: BQ telefon, Termux + Ubuntu (proot), ARM64 (NEON, SDOT, fp16), 8 cekirdek, ~5.7 GB RAM (bos ~1.6 GB).
+
+## Dosya haritasi (~/jytron)
+- jytron.py   : sozcuk cozucu + ayristirici + bytecode + VM (jump table). Q15 sinifi, numpy yolu, yukle(SHA-256).
+- jyc2.py     : ANA derleyici (bytecode -> ARM64 ELF): NEON, kayan nokta, atomik, clone (cok is parcacigi). jyc.py = ilk surum.
+- jyasm.py    : ARM64 kodlayici + ELF yazici.   jyserver.py : MCP sunucusu (DOKUNMA, baglanti buna bagli).
+- model.q15 (447 KB, SHA dogrulamali), model*.npz (fp32/kuantize), egitim.py + kt*.py + mm*gen*: onceki agent'in egitim/uretici
+  betikleri (OKUNMADI).
+- testler/ : altin testler (.jy + .beklenen [+ .cikis]).   arsiv/ : eski denemeler, yamalar, yedekler, eski ikili dosyalar.
+- sonuc/ : bench.log, is_*.log.   jy : calisma araci.   yedek_pm7/ : yama 26 oncesi yorumlayici/derleyici kopyasi.
+
+## Dil ozeti
+- degisken, tam sayi/ondalik, vektor, if/else/while/fn (Turkce + Ingilizce takma adlar: eger/degilse/tekrar/son/don/yaz).
+- array (8 bayt hucre), paket/pack (4 bit, durum -7..+7), int8; load/yukle(dosya, sha, ...), print(metin), putb.
+- nokta4, matvec4/matvec4s, katman4f, nicemle4f, cikti4f (4 bit x int8 SDOT cekirdekleri).
+- Paket blok duzeni: 32 agirlik = 16 bayt; hucre i -> bayt (i>>5)*16+(i&15), yarim bayt (i>>4)&1. Durum k -> nibble k+7.
+
+## Komutlar
+`./jy durum | test [--vm] | bench | run f.jy | bg ad komut | bak ad | kaydet "mesaj"`
+
+## Olcumler
+- Bant (tek cekirdek, SDOT okuma): RAM 6.7 GB/s, L2 9.2 GB/s.
+- t25 model (3 katman, 655360 agirlik, ~0.41 MB/gecis): Jytron native ~240 us/gecis, numpy fp32 ~700 us -> 2.9x. Tavan ~45 us.
+
+## Sunucu notu
+- jyserver.py tek is parcacikli bloke eder: 90+ sn suren komut baglantiyi koparir. Uzun isler: `./jy bg ad komut`, sonra `./jy bak ad`.
+- Tunel adresi her baslatmada degisir (baglayici silinip yeniden eklenir).
+
+## Bulgular (2026-12-16)
+- Cekirdekler: 0-5 kucuk (~420 us/gecis), 6-7 buyuk (~235 us). Calistirma varsayilan olarak buyuk cekirdege gider.
+- t25 model = karakter dil modeli (egitim.py, numpy ile egitilmis, 16 harf baglam -> 512 -> 512 -> 256). Zaman %99 matvec4s.
+- matvec4s: ~10.5 ns / 32'lik blok (~0.33 ns/agirlik), satir ek yuku ~15 ns. Cekirdek HESAP sinirli (bant degil): buyuk modelde
+  bile 0.33 ns/agirlik > bant siniri ~0.08 ns/agirlik.
+- Buyuk cekirdek komut maliyetleri (ns, bagimsiz): and .40, ushr .52, fadd/fmul .6, tbl .92, sdot 1.2, scvtf 1.2, fcvtl 1.2,
+  ld1x4 5.3 (!), ldp q x6 14.2 (192 B). arac/lab.py bunlari olcer (`PYTHONPATH=. python arac/lab.py hepsi`).
+- Cekirdek dongusu (4 blok=128 agirlik) 42 ns; ldp ile yukleme degistirmek kazandirmadi (41.5). Tahmini toplam kazanc
+  mikro-optimizasyonla ~%20-35 (ld2+fmla-elemanli olcek yolu, 2 satir birlikte).
+- Aktivasyon seyrekligi: girdi %1, katman1 ciktisi %54, katman2 ciktisi %88 sifir; 32'lik tam sifir blok YOK (blok atlama ise yaramaz).
+  Eleman duzeyinde seyreklik: sutun-ana agirlik + sifir olmayan listesi ile ~1.6x az okuma (kayipsiz) mumkun.
+- Kalite (olc.py, fp32 2.1093 bpc): q15 tablo 4.50 bit +0.0096 bpc, q15 duz(-7..+7 tam sayi) +0.0211, Q4_0 +0.0126, tablo+aykiri 4.6 bit +0.0100.
+  Yani 4.5 bitte kayip sifir degil (~%0.5 bpc). Sifir kayip icin fp16 (16 bit) gerekir.
+- Sonuc: ~7x (donanim tabani) + modele ozel hileler olmadan 20x gorunmuyor. Olasi yollar: ucli/2 bit egitim, seyrek aktivasyonlu egitim.
+
+## Acik isler
+1. Baslatilmamis paket hucresi -7 okunuyor, 0 olmali (kullanici karari bekliyor).
+2. Cekirdek mikro-optimizasyonu: ld2 ile 4 olcek + fmla elemanli; 2 satir birlikte (x yuklerini paylas). Hedef 42 -> ~28 ns/blok-dortlusu.
+3. Seyrek aktivasyon cekirdegi (sutun-ana), kayipsiz.
+4. Daha dusuk bit (ucli/2 bit) icin kalite-hiz olcumu; egitim.py ile ucli egitim denemesi.
+5. Yeni kod her zaman -7..+7 kuralina uymali.

@@ -1,0 +1,1 @@
+def fsub_s(d, n, m): return _fp(0x1E203800, d, n, m)

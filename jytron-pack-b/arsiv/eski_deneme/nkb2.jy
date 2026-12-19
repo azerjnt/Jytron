@@ -1,0 +1,25 @@
+paket w[65536]
+int8 x[65536]
+i = 0
+c = 3
+j = 0
+tekrar i < 65536
+  w[i] = c
+  c = c + 7
+  eger c > 15
+    c = c - 16
+  son
+  x[i] = j - 11
+  j = j + 5
+  eger j > 22
+    j = j - 23
+  son
+  i = i + 1
+son
+t = 0
+r = 0
+tekrar r < 2
+  t = t + nokta4(w, x, 65536)
+  r = r + 1
+son
+yaz(t)

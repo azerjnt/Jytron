@@ -1,0 +1,41 @@
+    def kat2(self, a):
+        import numpy as np
+        f32 = np.float32
+        rr = self.st.pop()
+        ok = lambda n: n in self.arrs and n not in self.i8s
+        if a[0] == "n":
+            xf, sx, xo = a[1:]
+            if not ok(xf) or not ok(sx) or xo not in self.i8s:
+                raise NameError("nicemle4f(dizi, dizi, int8, R) bekleniyordu")
+            xs, ss, oo = self.arrs[xf], self.arrs[sx], self.arrs[xo]
+            if not isinstance(rr, int) or rr <= 0 or rr % 16 or rr > len(xs) or rr > len(oo) or len(ss) < 1:
+                raise ValueError("nicemle4f: sinir disi")
+            with np.errstate(all="ignore"):
+                x = np.array([int(v) & 0xFFFFFFFF for v in xs[:rr]], dtype=np.uint32).view(f32)
+                if not np.isfinite(x).all():
+                    raise ValueError("nicemle4f: sonlu degil")
+                so = np.abs(x).max() / f32(127)
+                if so == 0:
+                    so = f32(1)
+                q = np.clip(np.rint(x / so), -127, 127).astype(np.int64)
+                so = f32(so)
+            for i in range(rr):
+                oo[i] = int(q[i])
+            ss[0] = int(np.array([so], dtype=f32).view(np.int32)[0])
+        else:
+            y, bi, sx, lg = a[1:]
+            if not ok(y) or not ok(bi) or not ok(sx) or not ok(lg):
+                raise NameError("cikti4f(dizi, dizi, dizi, dizi, R) bekleniyordu")
+            ys, bs, ss, ls = self.arrs[y], self.arrs[bi], self.arrs[sx], self.arrs[lg]
+            if not isinstance(rr, int) or rr <= 0 or rr % 16 or rr > len(ys) or rr > len(bs) or rr > len(ls) or len(ss) < 1:
+                raise ValueError("cikti4f: sinir disi")
+            with np.errstate(all="ignore"):
+                si = np.array([int(ss[0]) & 0xFFFFFFFF], dtype=np.uint32).view(f32)[0]
+                bia = np.array([int(v) & 0xFFFFFFFF for v in bs[:rr]], dtype=np.uint32).view(f32)
+                yy = np.array([int(v) for v in ys[:rr]], dtype=np.int64).astype(np.int32).astype(f32)
+                v = (yy * (si / f32(127)) + bia).astype(f32)
+                if not np.isfinite(si) or not np.isfinite(v).all():
+                    raise ValueError("cikti4f: sonlu degil")
+                vb = v.view(np.int32)
+            for i in range(rr):
+                ls[i] = int(vb[i])

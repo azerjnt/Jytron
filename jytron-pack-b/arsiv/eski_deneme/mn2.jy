@@ -1,0 +1,83 @@
+dizi t[16]
+paket w[40960]
+int8 x[1024]
+dizi sc[32]
+dizi y[40]
+t[0] = 0 - 127
+t[1] = 0 - 98
+t[2] = 0 - 76
+t[3] = 0 - 58
+t[4] = 0 - 41
+t[5] = 0 - 26
+t[6] = 0 - 13
+t[7] = 0
+t[8] = 13
+t[9] = 26
+t[10] = 41
+t[11] = 58
+t[12] = 76
+t[13] = 98
+t[14] = 127
+t[15] = 0
+i = 0
+c = 3
+tekrar i < 40960
+  w[i] = c
+  c = c + 7
+  eger c > 15
+    c = c - 16
+  son
+  i = i + 1
+son
+i = 0
+j = 0
+tekrar i < 1024
+  x[i] = j - 11
+  j = j + 5
+  eger j > 22
+    j = j - 23
+  son
+  i = i + 1
+son
+b = 0
+m = 1
+tekrar b < 32
+  sc[b] = m
+  m = m + 1
+  eger m > 3
+    m = 1
+  son
+  b = b + 1
+son
+p = 0
+tekrar p < 1
+  matvec4(w, x, sc, y, 40, 1024)
+  p = p + 1
+son
+s = 0
+r = 0
+tekrar r < 40
+  s = s + y[r]
+  r = r + 1
+son
+yaz(s)
+bad = 0
+r = 0
+tekrar r < 40
+  acc = 0
+  b = 0
+  tekrar b < 32
+    q = 0
+    k = 0
+    tekrar k < 32
+      q = q + t[w[r * 1024 + b * 32 + k]] * x[b * 32 + k]
+      k = k + 1
+    son
+    acc = acc + sc[b] * q
+    b = b + 1
+  son
+  d = y[r] - acc
+  bad = bad + d * d
+  r = r + 1
+son
+yaz(bad)

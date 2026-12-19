@@ -1,0 +1,73 @@
+        elif op == J.KAT2 and arg[0] == "n":
+            xf, sx, xo = arg[1:]
+            if xf not in arr or sx not in arr or xo not in i8m:
+                raise ValueError("nicemle4f(dizi, dizi, int8, R) bekleniyordu")
+            rr = vs.pop()
+            if vs:
+                raise ValueError("ifade cok karmasik")
+            offf, nf = arr[xf]
+            offs, ns2 = arr[sx]
+            offx, nx2 = i8m[xo]
+            fr = [9, 10, 11, 12, 13, 14, 15] + [q for q in range(8) if q != rr]
+            pf, px, ps, o, lim, t, u = fr[:7]
+            lb = "k19" + str(len(a.w))
+            a.cbz(rr, "oob")
+            a.e(and15(t, rr)); a.cbnz(t, "oob")
+            load_imm(a, t, min(nf, nx2)); a.e(A.cmp_r(rr, t)); a.bcond(8, "oob")
+            a.e(lsl_i(lim, rr, 3))
+            load_imm(a, pf, offf); a.e(A.add_r(pf, pf, 19))
+            load_imm(a, px, offx); a.e(A.add_r(px, px, 28))
+            load_imm(a, ps, offs); a.e(A.add_r(ps, ps, 19))
+            load_imm(a, u, 0x7F7FFFFF); a.e(fmov_sw(1, u))
+            load_imm(a, u, 0x42FE0000); a.e(fmov_sw(6, u))
+            a.e(fmov_sw(7, 31)); a.e(fmov_sw(4, 31))
+            a.e(fsub_s(8, 7, 6))
+            a.e(A.movz(o, 0))
+            a.label(lb + "A")
+            a.e(ldr_s_r(2, pf, o)); a.e(fabs_s(3, 2)); a.e(fcmp_s(3, 1)); a.bcond(8, "oob")
+            a.e(fmax_s(4, 4, 3))
+            a.e(A.add_i(o, o, 8)); a.e(A.cmp_r(o, lim)); a.bcond(3, lb + "A")
+            a.e(fdiv_s(5, 4, 6)); a.e(fcmp0_s(5)); a.bcond(1, lb + "N")
+            load_imm(a, u, 0x3F800000); a.e(fmov_sw(5, u))
+            a.label(lb + "N")
+            a.e(A.movz(o, 0))
+            a.label(lb + "B")
+            a.e(ldr_s_r(2, pf, o)); a.e(fdiv_s(2, 2, 5))
+            a.e(fmin_s(2, 2, 6)); a.e(fmax_s(2, 2, 8))
+            a.e(fcvtns_w(t, 2)); a.e(lsr_i(u, o, 3)); a.e(strb_r(t, px, u))
+            a.e(A.add_i(o, o, 8)); a.e(A.cmp_r(o, lim)); a.bcond(3, lb + "B")
+            a.e(fmov_ws(t, 5)); a.e(sxtw_x(t, t)); a.e(A.str_(t, ps, 0))
+        elif op == J.KAT2:
+            y, bi, sx, lg = arg[1:]
+            if y not in arr or bi not in arr or sx not in arr or lg not in arr:
+                raise ValueError("cikti4f(dizi, dizi, dizi, dizi, R) bekleniyordu")
+            rr = vs.pop()
+            if vs:
+                raise ValueError("ifade cok karmasik")
+            offy, ny = arr[y]
+            offb, nb2 = arr[bi]
+            offs, ns2 = arr[sx]
+            offl, nl = arr[lg]
+            fr = [9, 10, 11, 12, 13, 14, 15] + [q for q in range(8) if q != rr]
+            py, pb, pl, ps, o, lim, t, u = fr[:8]
+            lb = "k19" + str(len(a.w))
+            a.cbz(rr, "oob")
+            a.e(and15(t, rr)); a.cbnz(t, "oob")
+            load_imm(a, t, min(ny, nb2, nl)); a.e(A.cmp_r(rr, t)); a.bcond(8, "oob")
+            a.e(lsl_i(lim, rr, 3))
+            load_imm(a, py, offy); a.e(A.add_r(py, py, 19))
+            load_imm(a, pb, offb); a.e(A.add_r(pb, pb, 19))
+            load_imm(a, pl, offl); a.e(A.add_r(pl, pl, 19))
+            load_imm(a, ps, offs); a.e(A.add_r(ps, ps, 19))
+            a.e(ldr_s_o(0, ps, 0))
+            load_imm(a, u, 0x7F7FFFFF); a.e(fmov_sw(1, u))
+            a.e(fabs_s(2, 0)); a.e(fcmp_s(2, 1)); a.bcond(8, "oob")
+            load_imm(a, u, 0x42FE0000); a.e(fmov_sw(6, u))
+            a.e(fdiv_s(0, 0, 6))
+            a.e(A.movz(o, 0))
+            a.label(lb + "L")
+            a.e(ldr_w_r(t, py, o)); a.e(scvtf_sw(2, t)); a.e(fmul_s(2, 2, 0))
+            a.e(ldr_s_r(3, pb, o)); a.e(fadd_s(2, 2, 3))
+            a.e(fabs_s(3, 2)); a.e(fcmp_s(3, 1)); a.bcond(8, "oob")
+            a.e(fmov_ws(t, 2)); a.e(sxtw_x(t, t)); a.e(lsr_i(u, o, 3)); a.e(str_x(t, pl, u))
+            a.e(A.add_i(o, o, 8)); a.e(A.cmp_r(o, lim)); a.bcond(3, lb + "L")

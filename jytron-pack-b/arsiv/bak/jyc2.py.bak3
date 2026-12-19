@@ -1,0 +1,214 @@
+import sys
+import jytron as J
+import jyasm as A
+import jyc
+from jyc import print_int, load_imm, BIN, CMP
+
+NREG = 8
+
+def movn0(r): return 0x92800000 | r
+def lsr_i(d, n, k): return 0xD340FC00 | (k << 16) | (n << 5) | d
+def lsl_i(d, n, k): return 0xD3400000 | (((64 - k) % 64) << 16) | ((63 - k) << 10) | (n << 5) | d
+def and15(d, n): return 0x92400C00 | (n << 5) | d
+def and1(d, n): return 0x92400000 | (n << 5) | d
+def lslv(d, n, m): return 0x9AC02000 | (m << 16) | (n << 5) | d
+def lsrv(d, n, m): return 0x9AC02400 | (m << 16) | (n << 5) | d
+def bic(d, n, m): return 0x8A200000 | (m << 16) | (n << 5) | d
+def orr_r(d, n, m): return 0xAA000000 | (m << 16) | (n << 5) | d
+def ldrb_r(t, n, m): return 0x38606800 | (m << 16) | (n << 5) | t
+def strb_r(t, n, m): return 0x38206800 | (m << 16) | (n << 5) | t
+assert lsr_i(0, 1, 5) == 0xD345FC20 and lsl_i(0, 1, 4) == 0xD37CEC20
+assert and15(0, 1) == 0x92400C20 and and1(0, 1) == 0x92400020
+assert lslv(0, 1, 2) == 0x9AC22020 and lsrv(0, 1, 2) == 0x9AC22420
+assert bic(0, 1, 2) == 0x8A220020 and orr_r(0, 1, 2) == 0xAA020020
+assert ldrb_r(0, 1, 2) == 0x38626820 and strb_r(0, 1, 2) == 0x38226820
+
+def pidx(a, i, off):
+    a.e(lsr_i(13, i, 5)); a.e(lsl_i(13, 13, 4))
+    a.e(and15(14, i)); a.e(A.add_r(13, 13, 14))
+    a.e(lsr_i(15, i, 4)); a.e(and1(15, 15)); a.e(lsl_i(15, 15, 2))
+    load_imm(a, 14, off); a.e(A.add_r(14, 14, 28))
+
+def ldr_x(t, n, m): return 0xF8607800 | (m << 16) | (n << 5) | t
+def str_x(t, n, m): return 0xF8207800 | (m << 16) | (n << 5) | t
+assert ldr_x(0, 1, 2) == 0xF8627820 and str_x(0, 1, 2) == 0xF8227820
+
+def abase(a, off):
+    if off <= 4095:
+        a.e(A.add_i(9, 19, off))
+    else:
+        load_imm(a, 9, off)
+        a.e(A.add_r(9, 19, 9))
+
+def tmp(vs):
+    for r in range(8):
+        if r not in vs:
+            return r
+    raise ValueError("ifade cok karmasik")
+
+def compile_code(code):
+    names = []
+    for op, arg in code:
+        if op == J.STORE and arg not in names:
+            names.append(arg)
+    reg = {n: 20 + i for i, n in enumerate(names[:NREG])}
+    mem = {n: 8 * i for i, n in enumerate(names[NREG:])}
+    varb = len(mem) * 8
+    arr = {}
+    ab = varb
+    for op, arg in code:
+        if op == J.DIM:
+            if arg[0] in arr:
+                raise ValueError("dizi iki kez tanimli: " + arg[0])
+            if arg[1] > 65536:
+                raise ValueError("dizi cok buyuk (en fazla 65536 eleman)")
+            arr[arg[0]] = (ab, arg[1])
+            ab += arg[1] * 8
+    pks = {}
+    pt = 0
+    for op, arg in code:
+        if op == J.PDIM:
+            if arg[0] in pks or arg[0] in arr:
+                raise ValueError("ad iki kez tanimli: " + arg[0])
+            pks[arg[0]] = (pt, arg[1])
+            pt += arg[1] // 2
+    frame = (ab + 15) // 16 * 16
+    if varb > 4000:
+        raise ValueError("cok fazla degisken")
+    a = A.Asm()
+    if frame:
+        if frame <= 4000:
+            a.e(A.sub_i(31, 31, frame))
+        else:
+            load_imm(a, 17, frame)
+            a.e(A.add_i(16, 31, 0)); a.e(A.sub_r(16, 16, 17)); a.e(A.add_i(31, 16, 0))
+    a.e(A.add_i(19, 31, 0))
+    for r in reg.values():
+        a.e(A.movz(r, 0))
+    for off in mem.values():
+        a.e(A.str_(31, 19, off))
+    for nm, (off, n) in arr.items():
+        abase(a, off)
+        a.e(A.movz(10, 0)); load_imm(a, 12, n)
+        a.label("z_" + nm)
+        a.e(str_x(31, 9, 10)); a.e(A.add_i(10, 10, 1)); a.e(A.cmp_r(10, 12)); a.bcond(3, "z_" + nm)
+    if pt:
+        load_imm(a, 1, pt)
+        a.e(A.movz(0, 0)); a.e(A.movz(2, 3)); a.e(A.movz(3, 0x22))
+        a.e(movn0(4)); a.e(A.movz(5, 0)); a.e(A.movz(8, 222)); a.e(A.SVC)
+        a.e(A.cmp_i(0, 0)); a.bcond(4, "mfail")
+        a.e(A.mov(28, 0))
+    vs = []
+    for i, (op, arg) in enumerate(code):
+        a.label(f"b{i}")
+        if op == J.PUSH:
+            if not isinstance(arg, int) or arg >= 2 ** 63:
+                raise ValueError("su an sadece tam sayilar destekleniyor")
+            d = tmp(vs)
+            load_imm(a, d, arg)
+            vs.append(d)
+        elif op == J.LOAD:
+            if arg in reg:
+                vs.append(reg[arg])
+            elif arg in mem:
+                d = tmp(vs)
+                a.e(A.ldr(d, 19, mem[arg]))
+                vs.append(d)
+            else:
+                raise ValueError(f"'{arg}' tanimli degil")
+        elif op == J.STORE:
+            r = vs.pop()
+            if arg in reg:
+                if r != reg[arg]:
+                    a.e(A.mov(reg[arg], r))
+            else:
+                a.e(A.str_(r, 19, mem[arg]))
+        elif op in BIN:
+            y = vs.pop()
+            x = vs.pop()
+            d = tmp(vs)
+            a.e(BIN[op](d, x, y))
+            vs.append(d)
+        elif op == J.DIM or op == J.PDIM:
+            pass
+        elif op == J.ALOAD and arg in pks:
+            i = vs.pop()
+            off, n = pks[arg]
+            load_imm(a, 12, n)
+            a.e(A.cmp_r(i, 12)); a.bcond(2, "oob")
+            pidx(a, i, off)
+            d = tmp(vs)
+            a.e(ldrb_r(d, 14, 13)); a.e(lsrv(d, d, 15)); a.e(and15(d, d))
+            vs.append(d)
+        elif op == J.ASTORE and arg in pks:
+            v = vs.pop()
+            i = vs.pop()
+            off, n = pks[arg]
+            load_imm(a, 12, n)
+            a.e(A.cmp_r(i, 12)); a.bcond(2, "oob")
+            a.e(A.cmp_i(v, 16)); a.bcond(2, "oob")
+            pidx(a, i, off)
+            a.e(ldrb_r(12, 14, 13))
+            a.e(A.movz(9, 15)); a.e(lslv(9, 9, 15)); a.e(bic(12, 12, 9))
+            a.e(lslv(10, v, 15)); a.e(orr_r(12, 12, 10))
+            a.e(strb_r(12, 14, 13))
+        elif op == J.ALOAD:
+            if arg not in arr:
+                raise ValueError("'" + arg + "' dizi degil")
+            i = vs.pop()
+            off, n = arr[arg]
+            load_imm(a, 12, n)
+            a.e(A.cmp_r(i, 12)); a.bcond(2, "oob")
+            abase(a, off)
+            d = tmp(vs)
+            a.e(ldr_x(d, 9, i))
+            vs.append(d)
+        elif op == J.ASTORE:
+            if arg not in arr:
+                raise ValueError("'" + arg + "' dizi degil")
+            v = vs.pop()
+            i = vs.pop()
+            off, n = arr[arg]
+            load_imm(a, 12, n)
+            a.e(A.cmp_r(i, 12)); a.bcond(2, "oob")
+            abase(a, off)
+            a.e(str_x(v, 9, i))
+        elif op == J.NEG:
+            r = vs.pop()
+            d = tmp(vs)
+            a.e(A.sub_r(d, 31, r))
+            vs.append(d)
+        elif op in CMP:
+            y = vs.pop()
+            x = vs.pop()
+            d = tmp(vs)
+            a.e(A.cmp_r(x, y))
+            a.e(A.cset(d, CMP[op]))
+            vs.append(d)
+        elif op == J.JMP:
+            a.b(f"b{arg}")
+        elif op == J.JZ:
+            a.cbz(vs.pop(), f"b{arg}")
+        elif op == J.PRINT:
+            r = vs.pop()
+            if r != 0:
+                a.e(A.mov(0, r))
+            a.bl("print_int")
+        else:
+            raise ValueError(f"makine koduna cevrilemeyen komut: {J.NAMES[op]}")
+    if vs:
+        raise ValueError("ic hata: yigin dengesiz")
+    a.label(f"b{len(code)}")
+    a.e(A.movz(0, 0)); a.e(A.movz(8, 93)); a.e(A.SVC)
+    a.label("mfail")
+    a.e(A.movz(0, 3)); a.e(A.movz(8, 93)); a.e(A.SVC)
+    a.label("oob")
+    a.e(A.movz(0, 2)); a.e(A.movz(8, 93)); a.e(A.SVC)
+    print_int(a)
+    a.link()
+    return a.w
+
+jyc.compile_code = compile_code
+
+if __name__ == "__main__":
+    jyc.main()

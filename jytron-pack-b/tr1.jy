@@ -1,0 +1,10 @@
+a = 3
+tekrar a > 0
+yaz(a)
+a = a - 1
+son
+eger a == 0
+yaz(100)
+degilse
+yaz(200)
+son

@@ -1,0 +1,5 @@
+dizi t[16]
+paket w[@N]
+int8 x[@K]
+dizi sc[@NB]
+dizi y[@R]
