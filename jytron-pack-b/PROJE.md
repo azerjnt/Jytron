@@ -51,9 +51,11 @@
   Yani 4.5 bitte kayip sifir degil (~%0.5 bpc). Sifir kayip icin fp16 (16 bit) gerekir.
 - Sonuc: ~7x (donanim tabani) + modele ozel hileler olmadan 20x gorunmuyor. Olasi yollar: ucli/2 bit egitim, seyrek aktivasyonlu egitim.
 
-## Acik isler
-1. Baslatilmamis paket hucresi -7 okunuyor, 0 olmali (kullanici karari bekliyor).
-2. Cekirdek mikro-optimizasyonu: ld2 ile 4 olcek + fmla elemanli; 2 satir birlikte (x yuklerini paylas). Hedef 42 -> ~28 ns/blok-dortlusu.
-3. Seyrek aktivasyon cekirdegi (sutun-ana), kayipsiz.
-4. Daha dusuk bit (ucli/2 bit) icin kalite-hiz olcumu; egitim.py ile ucli egitim denemesi.
-5. Yeni kod her zaman -7..+7 kuralina uymali.
+## Acik isler (2026-12-19 guncellendi)
+1. [TAMAMLANDI] Baslatilmamis paket hucresi zaten `0x77` (kod 7 = deger 0) ile baslatiliyor (`jytron.py` ve `jyc2.py`).
+2. [TAMAMLANDI - X86_64/EMU] Cekirdek genisletmesi + cok-token `matmul4s` (`B`-token agirlik/olcek paylasimi), sutun-ana seyrek `smatvec4s`, MoE `topk`/`topkf`/`matvec4e`, `65.536` dizi siniri kaldirildi (`x28` `mmap` arena, 1M eleman / 512 MB), `jypack.py` tek dosya W^X gomulu ELF ve `.jypkg` paketleyici, `--metrics` sayaci.
+   NOT: ARM64 BQ telefon uzerinde canli olcum henuz yeniden kosulmadi; bu calismadaki dogrulama `arac/arm64_emu.py` (gercek makine kodu emulasyonu) ve `x86_64` C/AVX2/NumPy uzerinden yapildi. Detaylar: `RAPOR_TR.md`.
+3. [TAMAMLANDI] Sutun-ana seyrek cekirdek (`smatvec4s`, `disa_col.py`) + 500 adim sutun-ana QAT denemesi (`+0.0273 -> +0.0215 bpc`).
+4. [TAMAMLANDI] Ucli (`-1,0,+1`), 2-bit ve paylasimli olcek (`2-row`, `64-col`, `128-col`, `4-row`) 100.000 ornek degerlendirmesi.
+5. [ACIK] Gercek ARM64 BQ telefonda `arac/test_v2_kernels.py` karsiligi canli kosu, sutun-ana tam QAT egitimi, `jyc2.py`'ye float/vektor/2-satir shared-scale + `AVX-512`/`SDOT` dispatches eklenmesi.
+6. Yeni kod her zaman -7..+7 kuralina uymali (`15` ayrilmis gecersiz kod).

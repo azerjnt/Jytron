@@ -2,7 +2,7 @@
 # Jytron v0.1
 import sys, re, struct, random, math
 
-PUSH, LOAD, STORE, ADD, SUB, MUL, DIV, VEC, CALL, PRINT, NEG, JMP, JZ, LT, GT, EQ, LE, GE, NE, RET, DIM, ALOAD, ASTORE, PDIM, I8DIM, NOKTA4, MATVEC4, KATMAN4F, KAT2, YUKLE, PRINTS, PUTB = range(32)
+PUSH, LOAD, STORE, ADD, SUB, MUL, DIV, VEC, CALL, PRINT, NEG, JMP, JZ, LT, GT, EQ, LE, GE, NE, RET, DIM, ALOAD, ASTORE, PDIM, I8DIM, NOKTA4, MATVEC4, KATMAN4F, KAT2, YUKLE, PRINTS, PUTB, MATMUL4, SMATVEC4, TOPK, MATVEC4E = range(36)
 
 def pack_bytes(n):
     """Bytes for n logical cells in 32-cell blocks of 16 packed bytes."""
@@ -14,8 +14,26 @@ TOKEN = re.compile(r"\s*(?:(\d+\.?\d*)|([A-Za-z_]\w*)|\"([^\"]*)\"|(==|!=|<=|>=|
 
 ALIAS = {"print": "yaz", "if": "eger", "else": "degilse", "end": "son", "while": "tekrar", "return": "don", "array": "dizi", "pack": "paket", "load": "yukle"}
 
+def _strip_comment(line):
+    in_str = False
+    esc = False
+    for idx, ch in enumerate(line):
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == "#":
+                return line[:idx]
+    return line
+
 def lex(line):
-    line, out, pos = line.split("#")[0].strip(), [], 0
+    line, out, pos = _strip_comment(line).strip(), [], 0
     while pos < len(line):
         m = TOKEN.match(line, pos)
         if not m:
@@ -50,6 +68,12 @@ class Parser:
         v = self.next()[1]
         if v != s:
             raise SyntaxError(f"'{s}' bekleniyordu, '{v}' bulundu")
+
+    def expect_id(self, ctx=""):
+        k, v = self.next()
+        if k != "ID":
+            raise SyntaxError(f"{ctx}: tanimlayici bekleniyordu, '{v}' bulundu")
+        return v
 
     def emit(self, op, arg=None):
         self.code.append((op, arg))
@@ -150,7 +174,7 @@ class Parser:
             self.next(); self.next()
             nm = []
             for _ in range(3 if v == "nicemle4f" else 4):
-                nm.append(self.next()[1])
+                nm.append(self.expect_id(v))
                 self.expect(",")
             self.cond()
             self.expect(")")
@@ -177,7 +201,7 @@ class Parser:
             self.next(); self.next()
             nm = []
             for _ in range(4):
-                nm.append(self.next()[1])
+                nm.append(self.expect_id(v))
                 self.expect(",")
             self.cond()
             self.expect(")")
@@ -186,7 +210,7 @@ class Parser:
             self.next(); self.next()
             nm = []
             for _ in range(4):
-                nm.append(self.next()[1])
+                nm.append(self.expect_id(v))
                 self.expect(",")
             self.cond()
             self.expect(",")
@@ -198,6 +222,58 @@ class Parser:
                 self.emit(PUSH, 1)
             self.expect(")")
             self.emit(MATVEC4, tuple(nm) + (("f", "s") if v == "matvec4s" else ("f",) if v == "matvec4f" else ()))
+        elif k == "ID" and v in ("matmul4f", "matmul4s") and nxt == ("SYM", "("):
+            self.next(); self.next()
+            nm = []
+            for _ in range(4):
+                nm.append(self.expect_id(v))
+                self.expect(",")
+            self.cond()
+            self.expect(",")
+            self.cond()
+            self.expect(",")
+            self.cond()
+            if self.peek() == ("SYM", ","):
+                self.next()
+                self.cond()
+            else:
+                self.emit(PUSH, 1)
+            self.expect(")")
+            self.emit(MATMUL4, tuple(nm) + (("f", "s") if v == "matmul4s" else ("f",)))
+        elif k == "ID" and v == "smatvec4s" and nxt == ("SYM", "("):
+            self.next(); self.next()
+            nm = []
+            for _ in range(4):
+                nm.append(self.expect_id(v))
+                self.expect(",")
+            self.cond()
+            self.expect(",")
+            self.cond()
+            self.expect(")")
+            self.emit(SMATVEC4, tuple(nm))
+        elif k == "ID" and v in ("topk", "topkf") and nxt == ("SYM", "("):
+            self.next(); self.next()
+            nm = []
+            for _ in range(3):
+                nm.append(self.expect_id(v))
+                self.expect(",")
+            self.cond()
+            self.expect(",")
+            self.cond()
+            self.expect(")")
+            self.emit(TOPK, (("f",) if v == "topkf" else ("i",)) + tuple(nm))
+        elif k == "ID" and v == "matvec4e" and nxt == ("SYM", "("):
+            self.next(); self.next()
+            nm = []
+            for _ in range(4):
+                nm.append(self.expect_id(v))
+                self.expect(",")
+            for idx_arg in range(4):
+                if idx_arg:
+                    self.expect(",")
+                self.cond()
+            self.expect(")")
+            self.emit(MATVEC4E, tuple(nm))
         elif (k, v) == ("ID", "paket"):
             self.next()
             k2, name = self.next()
@@ -283,9 +359,9 @@ class Parser:
             if self.peek() == ("SYM", "("):
                 self.next()
                 if v == "nokta4":
-                    w = self.next()[1]
+                    w = self.expect_id("nokta4")
                     self.expect(",")
-                    x = self.next()[1]
+                    x = self.expect_id("nokta4")
                     self.expect(",")
                     self.cond()
                     if self.peek() == ("SYM", ","):
@@ -322,7 +398,7 @@ class Parser:
         else:
             raise SyntaxError(f"beklenmeyen '{v}'")
 
-NAMES = ["PUSH","LOAD","STORE","ADD","SUB","MUL","DIV","VEC","CALL","PRINT","NEG","JMP","JZ","LT","GT","EQ","LE","GE","NE","RET","DIM","ALOAD","ASTORE","PDIM","I8DIM","NOKTA4","MATVEC4","KATMAN4F","KAT2","YUKLE","PRINTS","PUTB"]
+NAMES = ["PUSH","LOAD","STORE","ADD","SUB","MUL","DIV","VEC","CALL","PRINT","NEG","JMP","JZ","LT","GT","EQ","LE","GE","NE","RET","DIM","ALOAD","ASTORE","PDIM","I8DIM","NOKTA4","MATVEC4","KATMAN4F","KAT2","YUKLE","PRINTS","PUTB","MATMUL4","SMATVEC4","TOPK","MATVEC4E"]
 TABLO = [-127, -98, -76, -58, -41, -26, -13, 0, 13, 26, 41, 58, 76, 98, 127, 0]
 CMPS = {"<": LT, ">": GT, "==": EQ, "<=": LE, ">=": GE, "!=": NE}
 
@@ -358,6 +434,13 @@ def f16(v):
     return struct.unpack("e", struct.pack("e", v))[0]
 
 class Q15:
+    """High-level uniform -7..+7 prototype quantizer for VM built-in `kuantla()`.
+
+    Note: The production model pipeline (`nicem.py`, `disa.py`, `model.q15`,
+    `nokta4`, `matvec4*`, `matmul4*`, `smatvec4s`, `matvec4e`) still exposes
+    15 legal language states -7..+7 (stored as nibbles 0..14; 15 is reserved),
+    but decodes nibbles through the non-uniform 15-entry inner table `TABLO`.
+    """
     def __init__(self, W):
         self.rows, self.cols = len(W), len(W[0])
         if self.cols % 32:
@@ -421,11 +504,32 @@ class VM:
     def __init__(self, funcs=None):
         self.st, self.env, self.arrs, self.paks, self.i8s = [], {}, {}, {}, set()
         self.glob, self.funcs, self.frames = self.env, funcs or {}, []
+        self.reset_metrics()
         # JUMP TABLE: opcode numarasi -> dogrudan fonksiyon
         self.table = [self.push, self.load, self.store, self.add, self.sub,
                       self.mul, self.div, self.vec, self.call, self.show, self.neg,
                       self.jmp, self.jz, self.lt, self.gt, self.eq, self.le, self.ge, self.ne, self.ret,
-                      self.dim, self.aload, self.astore, self.pdim, self.i8dim, self.nokta4, self.matvec4, self.katman4f, self.kat2, self.yukle, self.prints, self.putb]
+                      self.dim, self.aload, self.astore, self.pdim, self.i8dim, self.nokta4, self.matvec4, self.katman4f, self.kat2, self.yukle, self.prints, self.putb,
+                      self.matmul4, self.smatvec4, self.topk, self.matvec4e]
+
+    def reset_metrics(self):
+        self.metrics = {
+            "weight_bytes_read": 0,
+            "weight_bytes_skipped": 0,
+            "scale_bytes_read": 0,
+            "scale_bytes_skipped": 0,
+            "act_bytes_read": 0,
+            "act_bytes_written": 0,
+            "mac_ops": 0,
+            "mac_ops_skipped": 0,
+            "nonzero_acts": 0,
+            "total_acts": 0,
+            "kernel_calls": {},
+        }
+
+    def _bump(self, name):
+        kc = self.metrics["kernel_calls"]
+        kc[name] = kc.get(name, 0) + 1
 
     def run(self, code):
         self.pc, n = 0, len(code)
@@ -481,8 +585,12 @@ class VM:
             raise NameError("nokta4(paket, int8, n) bekleniyordu")
         pw, nw = self.paks[w]
         xs = self.arrs[x]
-        if not isinstance(n, int) or n <= 0 or n % 32 or n > len(xs) or n > 65536 or not isinstance(o, int) or o < 0 or o % 32 or o + n > nw or not isinstance(xo, int) or xo < 0 or xo + n > len(xs):
+        if not isinstance(n, int) or n <= 0 or n % 32 or n > len(xs) or n > 1048576 or not isinstance(o, int) or o < 0 or o % 32 or o + n > nw or not isinstance(xo, int) or xo < 0 or xo + n > len(xs):
             raise ValueError("nokta4: n sinir disi")
+        self._bump("nokta4")
+        self.metrics["weight_bytes_read"] += n // 2
+        self.metrics["act_bytes_read"] += n
+        self.metrics["mac_ops"] += n
         t = 0
         for i in range(n):
             j = o + i
@@ -552,8 +660,18 @@ class VM:
         xs = self.arrs[x]
         ss = self.arrs[sc]
         ys = self.arrs[y]
-        if not isinstance(rr, int) or not isinstance(kk, int) or rr <= 0 or kk <= 0 or kk % 32 or kk > 65536 or kk > len(xs) or kk > 32 * len(ss) or rr > len(ys) or rr * kk > nw or not isinstance(tt, int) or tt < 1 or tt > 8:
+        if not isinstance(rr, int) or not isinstance(kk, int) or rr <= 0 or rr > 1048576 or kk <= 0 or kk % 32 or kk > 1048576 or kk > len(xs) or kk > 32 * len(ss) or rr > len(ys) or rr * kk > nw or rr * kk > 0x7FFFFFFF or not isinstance(tt, int) or tt < 1 or tt > 8:
             raise ValueError("matvec4: sinir disi")
+        if prs and rr * kk > 32 * len(ss):
+            raise ValueError("matvec4: sinir disi")
+        self._bump("matvec4s" if prs else "matvec4f" if flt else "matvec4")
+        nb = kk // 32
+        self.metrics["weight_bytes_read"] += rr * kk // 2
+        self.metrics["scale_bytes_read"] += (rr * nb if prs else nb) * (2 if flt else 8)
+        self.metrics["act_bytes_read"] += kk
+        self.metrics["mac_ops"] += rr * kk
+        self.metrics["total_acts"] += kk
+        self.metrics["nonzero_acts"] += sum(1 for v in xs[:kk] if v != 0)
         if flt:
             self.mvf(pw, xs, ss, ys, rr, kk, prs)
             return
@@ -570,16 +688,18 @@ class VM:
             if acc >= 0x80000000:
                 acc -= 0x100000000
             ys[r] = acc
-    def mvf(self, pw, xs, ss, ys, rr, kk, prs=False):
-        if prs and rr * kk > 32 * len(ss):
+    def mvf(self, pw, xs, ss, ys, rr, kk, prs=False, w_off=0, x_off=0, s_off=0, y_off=0):
+        if prs and rr * kk > 32 * (len(ss) - s_off):
             raise ValueError("matvec4: sinir disi")
         import numpy as np
         f32 = np.float32
         nb = kk // 32
         tab = np.array(TABLO, dtype=np.int64)
-        pwa = np.frombuffer(bytes(pw), dtype=np.uint8).astype(np.int64)
-        xa = np.array(list(xs[:kk]), dtype=np.int64)
-        sa = np.array([int(v) & 0xFFFF for v in ss[:nb * (rr if prs else 1)]], dtype=np.uint16).view(np.float16).astype(f32)
+        w_bytes = rr * kk // 2
+        pwa = np.frombuffer(bytes(pw[w_off:w_off + w_bytes]), dtype=np.uint8).astype(np.int64)
+        xa = np.array(list(xs[x_off:x_off + kk]), dtype=np.int64)
+        sc_cnt = nb * (rr if prs else 1)
+        sa = np.array([int(v) & 0xFFFF for v in ss[s_off:s_off + sc_cnt]], dtype=np.uint16).view(np.float16).astype(f32)
         qn = nb // 4
         with np.errstate(all="ignore"):
             for r in range(rr):
@@ -601,7 +721,194 @@ class VM:
                     o = -2147483648
                 else:
                     o = int(np.rint(t))
-                ys[r] = o
+                ys[y_off + r] = o
+
+    def matmul4(self, a):
+        tt = self.st.pop()
+        bb = self.st.pop()
+        kk = self.st.pop()
+        rr = self.st.pop()
+        prs = len(a) > 5
+        w, x, sc, y = a[:4]
+        if w not in self.paks or x not in self.i8s or sc not in self.arrs or y not in self.arrs or sc in self.i8s or y in self.i8s:
+            raise NameError("matmul4s(paket, int8, dizi, dizi, R, K, B[, T]) bekleniyordu")
+        pw, nw = self.paks[w]
+        xs = self.arrs[x]
+        ss = self.arrs[sc]
+        ys = self.arrs[y]
+        if (not isinstance(rr, int) or not isinstance(kk, int) or not isinstance(bb, int) or not isinstance(tt, int)
+                or rr <= 0 or rr > 1048576 or kk <= 0 or kk % 32 or kk > 1048576
+                or bb <= 0 or bb > 1024 or tt < 1 or tt > 8
+                or rr * kk > nw or rr * kk > 0x7FFFFFFF
+                or bb * kk > len(xs) or bb * rr > len(ys)
+                or (prs and rr * (kk // 32) > len(ss)) or (not prs and kk // 32 > len(ss))):
+            raise ValueError("matmul4: sinir disi")
+        self._bump("matmul4s" if prs else "matmul4f")
+        nb = kk // 32
+        # Multi-token tiled matmul reads packed weights and scales ONCE per tile of B tokens (tile=4 in native kernel).
+        tiles = (bb + 3) // 4
+        self.metrics["weight_bytes_read"] += tiles * (rr * kk // 2)
+        self.metrics["scale_bytes_read"] += tiles * ((rr * nb if prs else nb) * 2)
+        self.metrics["act_bytes_read"] += bb * kk
+        self.metrics["mac_ops"] += bb * rr * kk
+        self.metrics["total_acts"] += bb * kk
+        self.metrics["nonzero_acts"] += sum(1 for v in xs[:bb * kk] if v != 0)
+        import numpy as np
+        f32 = np.float32
+        tab = np.array(TABLO, dtype=np.int64)
+        pwa = np.frombuffer(bytes(pw[:rr * kk // 2]), dtype=np.uint8).astype(np.int64)
+        xa = np.array(list(xs[:bb * kk]), dtype=np.int64).reshape(bb, kk)
+        sc_cnt = nb * (rr if prs else 1)
+        sa = np.array([int(v) & 0xFFFF for v in ss[:sc_cnt]], dtype=np.uint16).view(np.float16).astype(f32)
+        qn = nb // 4
+        with np.errstate(all="ignore"):
+            for r in range(rr):
+                j = np.arange(r * kk, (r + 1) * kk)
+                c = (pwa[(j >> 5) * 16 + (j & 15)] >> (4 * ((j >> 4) & 1))) & 15
+                w_row = tab[c]
+                s_row = sa[r * nb:(r + 1) * nb] if prs else sa
+                p = (w_row[None, :] * xa).reshape(bb, nb, 2, 4, 4).sum(axis=(2, 4))
+                m = p.astype(f32) * s_row[None, :, None]
+                for t_idx in range(bb):
+                    acc = [np.zeros(4, dtype=f32) for _ in range(4)]
+                    for b in range(nb):
+                        slot = b % 4 if b < 4 * qn else 0
+                        acc[slot] = acc[slot] + m[t_idx, b]
+                    v = (acc[0] + acc[1]) + (acc[2] + acc[3])
+                    tot = (v[0] + v[1]) + (v[2] + v[3])
+                    if tot != tot:
+                        o = 0
+                    elif tot >= 2147483648.0:
+                        o = 2147483647
+                    elif tot <= -2147483648.0:
+                        o = -2147483648
+                    else:
+                        o = int(np.rint(tot))
+                    ys[t_idx * rr + r] = o
+
+    def smatvec4(self, a):
+        kk = self.st.pop()
+        rr = self.st.pop()
+        wc, x, ac, y = a
+        if wc not in self.paks or x not in self.i8s or ac not in self.arrs or y not in self.arrs or ac in self.i8s or y in self.i8s:
+            raise NameError("smatvec4s(paket, int8, dizi, dizi, R, K) bekleniyordu")
+        pw, nw = self.paks[wc]
+        xs = self.arrs[x]
+        ss = self.arrs[ac]
+        ys = self.arrs[y]
+        if (not isinstance(rr, int) or not isinstance(kk, int)
+                or rr <= 0 or rr % 32 or rr > 1048576
+                or kk <= 0 or kk > 1048576
+                or rr * kk > nw or rr * kk > 0x7FFFFFFF
+                or kk > len(xs) or rr > len(ys)
+                or kk * (rr // 32) > len(ss)):
+            raise ValueError("smatvec4s: sinir disi")
+        import numpy as np
+        f32 = np.float32
+        self._bump("smatvec4s")
+        nb_col = rr // 32
+        col_bytes = rr // 2
+        acc = np.zeros(rr, dtype=f32)
+        tab = np.array(TABLO, dtype=np.int64)
+        nz = 0
+        with np.errstate(all="ignore"):
+            for k in range(kk):
+                xv = int(xs[k])
+                if xv == 0:
+                    continue
+                nz += 1
+                coff = k * col_bytes
+                soff = k * nb_col
+                cb = np.frombuffer(bytes(pw[coff:coff + col_bytes]), dtype=np.uint8)
+                lo = tab[(cb & 15).astype(np.int64)]
+                hi = tab[((cb >> 4) & 15).astype(np.int64)]
+                w_col = np.stack((lo.reshape(nb_col, 16), hi.reshape(nb_col, 16)), axis=1).reshape(nb_col, 32)
+                s_col = np.array([int(v) & 0xFFFF for v in ss[soff:soff + nb_col]], dtype=np.uint16).view(np.float16).astype(f32)
+                sc_eff = (f32(xv) * s_col).astype(f32)[:, None]
+                acc = (acc + (w_col.astype(f32) * sc_eff).reshape(rr)).astype(f32)
+        self.metrics["act_bytes_read"] += kk
+        self.metrics["total_acts"] += kk
+        self.metrics["nonzero_acts"] += nz
+        self.metrics["weight_bytes_read"] += nz * col_bytes
+        self.metrics["weight_bytes_skipped"] += (kk - nz) * col_bytes
+        self.metrics["scale_bytes_read"] += nz * nb_col * 2
+        self.metrics["scale_bytes_skipped"] += (kk - nz) * nb_col * 2
+        self.metrics["mac_ops"] += nz * rr
+        self.metrics["mac_ops_skipped"] += (kk - nz) * rr
+        for r in range(rr):
+            t = acc[r]
+            if t != t:
+                o = 0
+            elif t >= 2147483648.0:
+                o = 2147483647
+            elif t <= -2147483648.0:
+                o = -2147483648
+            else:
+                o = int(np.rint(t))
+            ys[r] = o
+
+    def topk(self, a):
+        kk = self.st.pop()
+        nn = self.st.pop()
+        mode, scores, idx_name, vals_name = a
+        ok = lambda nm: nm in self.arrs and nm not in self.i8s
+        if not ok(scores) or not ok(idx_name) or not ok(vals_name):
+            raise NameError("topk(dizi, dizi, dizi, n, k) bekleniyordu")
+        sc = self.arrs[scores]
+        ix = self.arrs[idx_name]
+        vl = self.arrs[vals_name]
+        if (not isinstance(nn, int) or not isinstance(kk, int)
+                or nn <= 0 or nn > 1048576 or nn > len(sc)
+                or kk <= 0 or kk > 32 or kk > nn or kk > len(ix) or kk > len(vl)):
+            raise ValueError("topk: sinir disi")
+        self._bump("topkf" if mode == "f" else "topk")
+        if mode == "f":
+            def fkey(v):
+                u = int(v) & 0xFFFFFFFF
+                f = struct.unpack("<f", struct.pack("<I", u))[0]
+                if f != f:
+                    raise ValueError("topkf: sonlu degil")
+                return f
+            items = [(fkey(sc[i]), -i, i, int(sc[i])) for i in range(nn)]
+        else:
+            items = [(int(sc[i]), -i, i, int(sc[i])) for i in range(nn)]
+        items.sort(reverse=True)
+        for j in range(kk):
+            ix[j] = items[j][2]
+            vl[j] = items[j][3]
+
+    def matvec4e(self, a):
+        ne = self.st.pop()
+        eid = self.st.pop()
+        kk = self.st.pop()
+        rr = self.st.pop()
+        w, x, sc, y = a
+        if w not in self.paks or x not in self.i8s or sc not in self.arrs or y not in self.arrs or sc in self.i8s or y in self.i8s:
+            raise NameError("matvec4e(paket, int8, dizi, dizi, R, K, eid, ne) bekleniyordu")
+        pw, nw = self.paks[w]
+        xs = self.arrs[x]
+        ss = self.arrs[sc]
+        ys = self.arrs[y]
+        if (not isinstance(rr, int) or not isinstance(kk, int) or not isinstance(eid, int) or not isinstance(ne, int)
+                or rr <= 0 or rr > 1048576 or kk <= 0 or kk % 32 or kk > 1048576
+                or ne <= 0 or eid < 0 or eid >= ne
+                or kk > len(xs) or rr > len(ys)
+                or ne * rr * kk > nw or ne * rr * kk > 0x7FFFFFFFFFFFFFFF
+                or ne * rr * (kk // 32) > len(ss)):
+            raise ValueError("matvec4e: sinir disi")
+        self._bump("matvec4e")
+        nb = kk // 32
+        exp_w_bytes = rr * kk // 2
+        exp_sc = rr * nb
+        self.metrics["weight_bytes_read"] += exp_w_bytes
+        self.metrics["weight_bytes_skipped"] += (ne - 1) * exp_w_bytes
+        self.metrics["scale_bytes_read"] += exp_sc * 2
+        self.metrics["scale_bytes_skipped"] += (ne - 1) * exp_sc * 2
+        self.metrics["act_bytes_read"] += kk
+        self.metrics["mac_ops"] += rr * kk
+        self.metrics["total_acts"] += kk
+        self.metrics["nonzero_acts"] += sum(1 for v in xs[:kk] if v != 0)
+        self.mvf(pw, xs, ss, ys, rr, kk, prs=True, w_off=eid * exp_w_bytes, s_off=eid * exp_sc)
     def katman4f(self, a):
         import numpy as np
         f32 = np.float32
@@ -625,6 +932,9 @@ class VM:
                 so = f32(1)
             q = np.clip(np.rint(r / so), -127, 127).astype(np.int64)
             so = f32(so)
+        self._bump("katman4f")
+        self.metrics["act_bytes_read"] += rr * 4
+        self.metrics["act_bytes_written"] += rr
         for i in range(rr):
             xs[i] = int(q[i])
         ss[0] = int(np.array([so], dtype=f32).view(np.int32)[0])
@@ -649,6 +959,9 @@ class VM:
                     so = f32(1)
                 q = np.clip(np.rint(x / so), -127, 127).astype(np.int64)
                 so = f32(so)
+            self._bump("nicemle4f")
+            self.metrics["act_bytes_read"] += rr * 4
+            self.metrics["act_bytes_written"] += rr
             for i in range(rr):
                 oo[i] = int(q[i])
             ss[0] = int(np.array([so], dtype=f32).view(np.int32)[0])
@@ -667,6 +980,9 @@ class VM:
                 if not np.isfinite(si) or not np.isfinite(v).all():
                     raise ValueError("cikti4f: sonlu degil")
                 vb = v.view(np.int32)
+            self._bump("cikti4f")
+            self.metrics["act_bytes_read"] += rr * 4
+            self.metrics["act_bytes_written"] += rr * 4
             for i in range(rr):
                 ls[i] = int(vb[i])
     def pdim(self, a):
@@ -734,10 +1050,11 @@ class VM:
     def show(self, a): print(self.st.pop())
 
 def main():
-    args = [a for a in sys.argv[1:] if a != "--bytecode"]
     show_bc = "--bytecode" in sys.argv
+    show_metrics = "--metrics" in sys.argv
+    args = [a for a in sys.argv[1:] if a not in ("--bytecode", "--metrics")]
     if len(args) != 1:
-        print("kullanim: python jytron.py [--bytecode] dosya.jy")
+        print("kullanim: python jytron.py [--bytecode] [--metrics] dosya.jy")
         return
     code, blocks, funcs = [], [], {}
     for no, line in enumerate(open(args[0], encoding="utf-8"), 1):
@@ -754,10 +1071,14 @@ def main():
         for i, (op, arg) in enumerate(code):
             print(i, NAMES[op], "" if arg is None else arg)
         return
+    vm = VM(funcs)
     try:
-        VM(funcs).run(code)
+        vm.run(code)
     except (NameError, ValueError, ZeroDivisionError) as e:
         sys.exit(f"Calisma hatasi: {e}")
+    if show_metrics:
+        import json
+        sys.stderr.write(json.dumps(vm.metrics, sort_keys=True) + "\n")
 
 if __name__ == "__main__":
     main()
