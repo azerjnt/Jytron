@@ -224,10 +224,10 @@ def compile_code(code, funcs=None):
             pt += (arg[1] + 15) // 16 * 16
     tabo = None
     syn = None
-    if any(op in (J.NOKTA4, J.MATVEC4) for op, arg in code):
+    if any(op in (J.NOKTA4, J.MATVEC4, J.MATVEC4B) for op, arg in code):
         tabo = pt
         pt += 16
-        if any(op == J.MATVEC4 for op, arg in code):
+        if any(op in (J.MATVEC4, J.MATVEC4B) for op, arg in code):
             syn = pt
             pt += 4224
     strs = {}
@@ -514,11 +514,14 @@ def compile_code(code, funcs=None):
             a.e(fabs_s(3, 2)); a.e(fcmp_s(3, 1)); a.bcond(8, "oob")
             a.e(fmov_ws(t, 2)); a.e(sxtw_x(t, t)); a.e(lsr_i(u, o, 3)); a.e(str_x(t, pl, u))
             a.e(A.add_i(o, o, 8)); a.e(A.cmp_r(o, lim)); a.bcond(3, lb + "L")
-        elif op == J.MATVEC4:
+        elif op in (J.MATVEC4, J.MATVEC4B):
+            is_batch = op == J.MATVEC4B
             flt = len(arg) > 4; prs = len(arg) > 5; w, x, sc, y = arg[:4]
             if w not in pks or x not in i8m or sc not in arr or y not in arr:
-                raise ValueError("matvec4(paket, int8, dizi, dizi, R, K) bekleniyordu")
+                kind = "matvec4b" if is_batch else "matvec4"
+                raise ValueError(f"{kind}(paket, int8, dizi, dizi, ...) bekleniyordu")
             tt = vs.pop()
+            bb = vs.pop() if is_batch else None
             kk = vs.pop()
             rr = vs.pop()
             if vs:
@@ -527,15 +530,26 @@ def compile_code(code, funcs=None):
             offx, nx = i8m[x]
             offs, ns = arr[sc]
             offy, ny = arr[y]
-            fr = [9, 10, 11, 12, 13, 14, 15] + [q for q in range(8) if q not in (tt, kk, rr)]
+            dims = (tt, kk, rr, bb) if is_batch else (tt, kk, rr)
+            fr = [9, 10, 11, 12, 13, 14, 15] + [q for q in range(8) if q not in dims]
             rw, rx, rs, ry, sy, t1, t2, g = fr[:8]
             lb = "mv" + str(len(a.w))
             a.cbz(tt, "oob"); a.e(A.cmp_i(tt, 8)); a.bcond(8, "oob")
             a.cbz(rr, "oob")
             load_imm(a, t1, min(ny, 65536)); a.e(A.cmp_r(rr, t1)); a.bcond(8, "oob")
+            if is_batch:
+                a.cbz(bb, "oob"); load_imm(a, t1, 65536); a.e(A.cmp_r(bb, t1)); a.bcond(8, "oob")
+                a.e(mul_x(t1, rr, bb))
+                load_imm(a, t2, min(ny, 65536)); a.e(A.cmp_r(t1, t2)); a.bcond(8, "oob")
             a.cbz(kk, "oob")
             a.e(and31(t1, kk)); a.cbnz(t1, "oob")
-            load_imm(a, t1, min(nx, 65536, ns * 32)); a.e(A.cmp_r(kk, t1)); a.bcond(8, "oob")
+            if is_batch:
+                load_imm(a, t2, 65536); a.e(A.cmp_r(kk, t2)); a.bcond(8, "oob")
+                load_imm(a, t2, min(65536, ns * 32)); a.e(A.cmp_r(kk, t2)); a.bcond(8, "oob")
+                a.e(mul_x(t1, bb, kk))
+                load_imm(a, t2, min(nx, 65536)); a.e(A.cmp_r(t1, t2)); a.bcond(8, "oob")
+            else:
+                load_imm(a, t1, min(nx, 65536, ns * 32)); a.e(A.cmp_r(kk, t1)); a.bcond(8, "oob")
             a.e(mul_x(t1, rr, kk))
             load_imm(a, t2, nw); a.e(A.cmp_r(t1, t2)); a.bcond(8, "oob")
             if prs:
@@ -546,11 +560,20 @@ def compile_code(code, funcs=None):
             load_imm(a, ry, offy); a.e(A.add_r(ry, ry, 19))
             load_imm(a, sy, syn); a.e(A.add_r(sy, sy, 28))
             a.e(str_o(rw, sy, 8)); a.e(str_o(rx, sy, 16)); a.e(str_o(rs, sy, 24)); a.e(str_o(ry, sy, 32))
-            a.e(str_o(rr, sy, 40)); a.e(str_o(kk, sy, 48)); a.e(str_o(tt, sy, 120)); a.e(str_o(31, sy, 0))
-            a.e(A.movz(g, 1)); load_imm(a, t2, 32768)
+            if is_batch:
+                a.e(mul_x(t1, rr, bb)); a.e(str_o(t1, sy, 40)); a.e(str_o(rr, sy, 64))
+            else:
+                a.e(str_o(rr, sy, 40))
+            a.e(str_o(kk, sy, 48)); a.e(str_o(tt, sy, 120)); a.e(str_o(31, sy, 0))
+            a.e(A.movz(g, 1))
             a.label(lb + "G")
-            a.e(mul_x(t1, g, kk)); a.e(A.cmp_r(t1, t2)); a.bcond(2, lb + "H")
-            a.e(mul_x(t1, g, tt)); a.e(lsl_i(t1, t1, 2)); a.e(A.cmp_r(t1, rr)); a.bcond(2, lb + "H")
+            a.e(mul_x(t1, g, kk)); load_imm(a, t2, 32768); a.e(A.cmp_r(t1, t2)); a.bcond(2, lb + "H")
+            a.e(mul_x(t1, g, tt)); a.e(lsl_i(t1, t1, 2))
+            if is_batch:
+                a.e(mul_x(t2, rr, bb)); a.e(A.cmp_r(t1, t2))
+            else:
+                a.e(A.cmp_r(t1, rr))
+            a.bcond(2, lb + "H")
             a.e(lsl_i(g, g, 1)); a.b(lb + "G")
             a.label(lb + "H")
             a.e(str_o(g, sy, 56))
@@ -603,12 +626,23 @@ def compile_code(code, funcs=None):
             a.e(A.mov(wC, wR))
             a.label(lb + "m")
             a.e(A.sub_r(wC, wC, wO))
-            a.e(mul_x(wT1, wO, wK)); a.e(lsr_i(wT1, wT1, 1)); a.e(ldr_o(wW, wS, 8)); a.e(A.add_r(wW, wW, wT1))
-            a.e(lsl_i(wT1, wO, 3)); a.e(ldr_o(wD, wS, 32)); a.e(A.add_r(wD, wD, wT1))
-            if prs:
-                a.e(ldr_o(wB, wS, 24)); a.e(mul_x(wT1, wO, wN)); a.e(lsl_i(wT1, wT1, 3)); a.e(A.add_r(wB, wB, wT1))
+            if not is_batch:
+                a.e(mul_x(wT1, wO, wK)); a.e(lsr_i(wT1, wT1, 1)); a.e(ldr_o(wW, wS, 8)); a.e(A.add_r(wW, wW, wT1))
+                a.e(lsl_i(wT1, wO, 3)); a.e(ldr_o(wD, wS, 32)); a.e(A.add_r(wD, wD, wT1))
+                if prs:
+                    a.e(ldr_o(wB, wS, 24)); a.e(mul_x(wT1, wO, wN)); a.e(lsl_i(wT1, wT1, 3)); a.e(A.add_r(wB, wB, wT1))
             a.label(lb + "r")
-            a.e(A.add_i(wA, wX, 0)); a.e(A.add_i(wP, wB, 0)); a.e(lsr_i(wQ, wN, 2))
+            if is_batch:
+                a.e(ldr_o(wT2, wS, 64)); a.e(A.udiv(wT1, wO, wT2)); a.e(A.msub(wQ, wT1, wT2, wO))
+                a.e(ldr_o(wW, wS, 8)); a.e(mul_x(wT2, wQ, wK)); a.e(lsr_i(wT2, wT2, 1)); a.e(A.add_r(wW, wW, wT2))
+                a.e(ldr_o(wD, wS, 32)); a.e(lsl_i(wT2, wO, 3)); a.e(A.add_r(wD, wD, wT2))
+                a.e(ldr_o(wA, wS, 16)); a.e(mul_x(wT2, wT1, wK)); a.e(A.add_r(wA, wA, wT2))
+                a.e(ldr_o(wP, wS, 24))
+                if prs:
+                    a.e(mul_x(wT2, wQ, wN)); a.e(lsl_i(wT2, wT2, 3)); a.e(A.add_r(wP, wP, wT2))
+            else:
+                a.e(A.add_i(wA, wX, 0)); a.e(A.add_i(wP, wB, 0))
+            a.e(lsr_i(wQ, wN, 2))
             a.e(lsl_i(wT2, wQ, 2)); a.e(A.sub_r(wT2, wN, wT2))
             for r in (20, 21, 22, 23):
                 a.e(eor16(r, r, r))
@@ -645,8 +679,10 @@ def compile_code(code, funcs=None):
             a.label(lb + "e")
             a.e((fadd4s if flt else add4s)(20, 20, 21)); a.e((fadd4s if flt else add4s)(22, 22, 23)); a.e((fadd4s if flt else add4s)(20, 20, 22))
             sc_fin(a, wT1) if flt else (a.e(addv_s(20, 20)), a.e(smov_x(wT1, 20))); a.e(str_post_x(wT1, wD))
-            if prs:
+            if prs and not is_batch:
                 a.e(lsl_i(wT1, wN, 3)); a.e(A.add_r(wB, wB, wT1))
+            if is_batch:
+                a.e(A.add_i(wO, wO, 1))
             a.e(subs_i(wC, wC, 1)); a.bcond(1, lb + "r")
             a.b(lb + "g")
             a.label(lb + "d")

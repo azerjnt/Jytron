@@ -2,7 +2,7 @@
 # Jytron v0.1
 import sys, re, struct, random, math
 
-PUSH, LOAD, STORE, ADD, SUB, MUL, DIV, VEC, CALL, PRINT, NEG, JMP, JZ, LT, GT, EQ, LE, GE, NE, RET, DIM, ALOAD, ASTORE, PDIM, I8DIM, NOKTA4, MATVEC4, KATMAN4F, KAT2, YUKLE, PRINTS, PUTB = range(32)
+PUSH, LOAD, STORE, ADD, SUB, MUL, DIV, VEC, CALL, PRINT, NEG, JMP, JZ, LT, GT, EQ, LE, GE, NE, RET, DIM, ALOAD, ASTORE, PDIM, I8DIM, NOKTA4, MATVEC4, KATMAN4F, KAT2, YUKLE, PRINTS, PUTB, MATVEC4B = range(33)
 
 def pack_bytes(n):
     """Bytes for n logical cells in 32-cell blocks of 16 packed bytes."""
@@ -182,6 +182,26 @@ class Parser:
             self.cond()
             self.expect(")")
             self.emit(KATMAN4F, tuple(nm))
+        elif k == "ID" and v in ("matvec4b", "matvec4bf", "matvec4bs") and nxt == ("SYM", "("):
+            self.next(); self.next()
+            nm = []
+            for _ in range(4):
+                nk, name = self.next()
+                if nk != "ID":
+                    raise SyntaxError("matvec4b dizileri ad olmali")
+                nm.append(name)
+                self.expect(",")
+            for _ in range(2):
+                self.cond()
+                self.expect(",")
+            self.cond()
+            if self.peek() == ("SYM", ","):
+                self.next()
+                self.cond()
+            else:
+                self.emit(PUSH, 1)
+            self.expect(")")
+            self.emit(MATVEC4B, tuple(nm) + (("f", "s") if v == "matvec4bs" else ("f",) if v == "matvec4bf" else ()))
         elif k == "ID" and v in ("matvec4", "matvec4f", "matvec4s") and nxt == ("SYM", "("):
             self.next(); self.next()
             nm = []
@@ -322,7 +342,7 @@ class Parser:
         else:
             raise SyntaxError(f"beklenmeyen '{v}'")
 
-NAMES = ["PUSH","LOAD","STORE","ADD","SUB","MUL","DIV","VEC","CALL","PRINT","NEG","JMP","JZ","LT","GT","EQ","LE","GE","NE","RET","DIM","ALOAD","ASTORE","PDIM","I8DIM","NOKTA4","MATVEC4","KATMAN4F","KAT2","YUKLE","PRINTS","PUTB"]
+NAMES = ["PUSH","LOAD","STORE","ADD","SUB","MUL","DIV","VEC","CALL","PRINT","NEG","JMP","JZ","LT","GT","EQ","LE","GE","NE","RET","DIM","ALOAD","ASTORE","PDIM","I8DIM","NOKTA4","MATVEC4","KATMAN4F","KAT2","YUKLE","PRINTS","PUTB","MATVEC4B"]
 TABLO = [-127, -98, -76, -58, -41, -26, -13, 0, 13, 26, 41, 58, 76, 98, 127, 0]
 CMPS = {"<": LT, ">": GT, "==": EQ, "<=": LE, ">=": GE, "!=": NE}
 
@@ -425,7 +445,7 @@ class VM:
         self.table = [self.push, self.load, self.store, self.add, self.sub,
                       self.mul, self.div, self.vec, self.call, self.show, self.neg,
                       self.jmp, self.jz, self.lt, self.gt, self.eq, self.le, self.ge, self.ne, self.ret,
-                      self.dim, self.aload, self.astore, self.pdim, self.i8dim, self.nokta4, self.matvec4, self.katman4f, self.kat2, self.yukle, self.prints, self.putb]
+                      self.dim, self.aload, self.astore, self.pdim, self.i8dim, self.nokta4, self.matvec4, self.katman4f, self.kat2, self.yukle, self.prints, self.putb, self.matvec4b]
 
     def run(self, code):
         self.pc, n = 0, len(code)
@@ -570,6 +590,44 @@ class VM:
             if acc >= 0x80000000:
                 acc -= 0x100000000
             ys[r] = acc
+    def matvec4b(self, a):
+        """Reference batched matvec: X is batch-major [B, K], Y is [B, R]."""
+        tt = self.st.pop()
+        bb = self.st.pop()
+        kk = self.st.pop()
+        rr = self.st.pop()
+        flt = len(a) > 4; prs = len(a) > 5; w, x, sc, y = a[:4]
+        if w not in self.paks or x not in self.i8s or sc not in self.arrs or y not in self.arrs or sc in self.i8s or y in self.i8s:
+            raise NameError("matvec4b(paket, int8, dizi, dizi, R, K, B) bekleniyordu")
+        pw, nw = self.paks[w]
+        xs, ss, ys = self.arrs[x], self.arrs[sc], self.arrs[y]
+        if (not all(isinstance(v, int) for v in (rr, kk, bb, tt)) or
+                rr <= 0 or kk <= 0 or kk % 32 or kk > 65536 or bb <= 0 or
+                bb * kk > len(xs) or bb * rr > len(ys) or rr * kk > nw or
+                kk > 32 * len(ss) or (prs and rr * (kk // 32) > len(ss)) or
+                tt < 1 or tt > 8):
+            raise ValueError("matvec4b: sinir disi")
+        for batch in range(bb):
+            xb = xs[batch * kk:(batch + 1) * kk]
+            yb = ys[batch * rr:(batch + 1) * rr]
+            if flt:
+                self.mvf(pw, xb, ss, yb, rr, kk, prs)
+                ys[batch * rr:(batch + 1) * rr] = yb
+                continue
+            for r in range(rr):
+                acc = 0
+                for block in range(kk // 32):
+                    q = 0
+                    for i in range(32):
+                        j = r * kk + block * 32 + i
+                        c = (pw[(j >> 5) * 16 + (j & 15)] >> (4 * ((j >> 4) & 1))) & 15
+                        q += TABLO[c] * xb[block * 32 + i]
+                    acc += ss[block] * q
+                acc &= 0xFFFFFFFF
+                if acc >= 0x80000000:
+                    acc -= 0x100000000
+                yb[r] = acc
+            ys[batch * rr:(batch + 1) * rr] = yb
     def mvf(self, pw, xs, ss, ys, rr, kk, prs=False):
         if prs and rr * kk > 32 * len(ss):
             raise ValueError("matvec4: sinir disi")

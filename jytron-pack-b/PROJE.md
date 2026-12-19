@@ -22,7 +22,9 @@
 ## Dil ozeti
 - degisken, tam sayi/ondalik, vektor, if/else/while/fn (Turkce + Ingilizce takma adlar: eger/degilse/tekrar/son/don/yaz).
 - array (8 bayt hucre), paket/pack (4 bit, durum -7..+7), int8; load/yukle(dosya, sha, ...), print(metin), putb.
-- nokta4, matvec4/matvec4s, katman4f, nicemle4f, cikti4f (4 bit x int8 SDOT cekirdekleri).
+- nokta4, matvec4/matvec4s, matvec4b/matvec4bf/matvec4bs, katman4f, nicemle4f, cikti4f (4 bit x int8 SDOT cekirdekleri).
+- `matvec4b(w,x,sc,y,R,K,B[,T])`: X `[B,K]`, Y `[B,R]` (batch-major); `T` is worker count, not batch size. `bf` floating shared-scale, `bs` floating per-row-scale.
+- Batch native code currently schedules `B*R` outputs and recomputes each sample's dot product; weight decode/load reuse is not implemented or benchmarked yet.
 - Paket blok duzeni: 32 agirlik = 16 bayt; hucre i -> bayt (i>>5)*16+(i&15), yarim bayt (i>>4)&1. Durum k -> nibble k+7.
 
 ## Komutlar
@@ -51,9 +53,9 @@
   Yani 4.5 bitte kayip sifir degil (~%0.5 bpc). Sifir kayip icin fp16 (16 bit) gerekir.
 - Sonuc: ~7x (donanim tabani) + modele ozel hileler olmadan 20x gorunmuyor. Olasi yollar: ucli/2 bit egitim, seyrek aktivasyonlu egitim.
 
-## Acik isler
-1. Baslatilmamis paket hucresi -7 okunuyor, 0 olmali (kullanici karari bekliyor).
-2. Cekirdek mikro-optimizasyonu: ld2 ile 4 olcek + fmla elemanli; 2 satir birlikte (x yuklerini paylas). Hedef 42 -> ~28 ns/blok-dortlusu.
-3. Seyrek aktivasyon cekirdegi (sutun-ana), kayipsiz.
-4. Daha dusuk bit (ucli/2 bit) icin kalite-hiz olcumu; egitim.py ile ucli egitim denemesi.
-5. Yeni kod her zaman -7..+7 kuralina uymali.
+## Acik isler (guncel)
+1. `matvec4b` icin batch boyunca agirliklari yeniden kullanacak SIMD cekirdegini tasarla; mevcut kod yalnizca dogru batch semantigini saglar, hiz iddiasi yoktur.
+2. Batch ve mevcut tek-vektor cekirdeklerini ARM64 cihazinda esit cikti, sinir durumlari ve 1/2/4/8 batch boyutlarinda olc.
+3. Kalite raporlarini kaynak/model hash'leriyle sabitle; ayni aktivasyon nicemlemesi ve holdout uzerinde BPC, logit ve top-k farklarini raporla.
+4. Spekulatif dogrulama, seyreklik ve dusuk-bit egitimini ayri deneyler olarak ele al; birlestirilmis teorik carpimlari olculmus kazanc diye sunma.
+5. Self-hosted derleyici ve Python'suz arac zinciri halen yok; bunu native cekirdek dogrulamasindan sonra ayri asama yap.
