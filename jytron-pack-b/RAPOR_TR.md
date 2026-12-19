@@ -3,10 +3,13 @@
 **Tarih:** 2026-12-19  
 **Dal:** `arena/1e013b28-jytron` (taban: `085f1d0`)  
 **Ölçüm ortamı ayrımı:**
-- **Bu oturumda canlı çalıştırılanlar:**
-  - `x86_64` Intel Xeon @ 2.60 GHz (2 çekirdek, Python 3.11.2, `numpy 2.4.6`, `gcc 12.2.0 -O3 -mavx2 -mfma -mf16c`)
-  - **`arac/arm64_emu.py`**: Saf Python AArch64 ELF64 kod çözücü/yürütücü (W^X segment denetimi, ARMv8-A int/FP/NEON/`SDOT`/`SHA-256`, Linux syscall'lar; `clone` için `-11` EAGAIN tek-iş-parçacıklı geri düşüş). **Fonksiyonel bit-birebir doğrulama içindir, hız ölçümü değildir.**
-- **Tarihsel ARM64 BQ telefon logları (`jytron-pack-b-workcopy.zip` -> `sonuc/`):** Bu oturumda **yeniden koşulmamıştır** (bu ortamda ARM64 donanımı veya `qemu-aarch64` yoktur). Karşılaştırma tablolarında ayrı etiketlenmiştir.
+- **Gerçek ARM64 BQ telefon (`bq-uni-termux`, `aarch64`, Python 3.14.4, `numpy 2.5.5`):**
+  - Topoloji: `6× Cortex-A55` (`0xd05`, CPU 0–5) + `2× Cortex-A75` (`0xd0a`, CPU 6–7), `BogoMIPS 52.00`, `asimddp fphp asimdhp`.
+  - Bu oturumda Supabase köprüsü üzerinden **canlı derlendi, doğrulandı ve ölçüldü** (`sonuc/arm64_v2_baseline.json`, `arm64_v2_opt.json`, `arm64_v2_opt2.json`, `arm64_v2_final.json`).
+- **Yerel `x86_64` ortamı:**
+  - Intel Xeon @ 2.60 GHz (2 çekirdek, Python 3.11.2, `numpy 2.4.6`, `gcc 12.2.0 -O3 -mavx2 -mfma -mf16c`)
+  - **`arac/arm64_emu.py`**: Saf Python AArch64 ELF64 doğrulayıcı/yürütücü (W^X, int/FP/NEON/`SDOT`/`SHA-256`). **Fonksiyonel bit-birebir doğrulama içindir, hız ölçümü değildir.**
+- **Tarihsel ARM64 logları (`jytron-pack-b-workcopy.zip` -> `sonuc/`):** Ayrı etiketlenmiştir.
 
 ---
 
@@ -16,7 +19,7 @@
 |---|---|---|
 | `jyrun.py` | `jyc2.compile_code(code, funcs)` ile `fn` desteği düzeltildi | `arac/test_v2_kernels.py` (`jyrun_fn_fix`) PASS |
 | `jytron.py` | 4 yeni opcode (32–35: `MATMUL4`, `SMATVEC4`, `TOPK`, `MATVEC4E`); tırnak-duyarlı `lex()` (`#` metin içinde korunur); `Parser.expect_id` doğrulaması; `Q15` sınıf belgelemesi; `--metrics` ve `vm.metrics` sayaçları; 1.048.576 eleman sınırı; `mvf` ofset desteği | `testler/t25.jy --metrics`, `lexer_and_parser_guards`, 25/25 regresyon PASS |
-| `jyc2.py` | **`65.536` dizi sınırı kaldırıldı:** tüm diziler `x28` tabanlı `mmap` arenasına taşındı (1.048.576 eleman / 512 MB üst sınır); `pks` 16B hizalı; `syn` 4256 B (`B` alanı 128, işçi yığınları 160+); `NOKTA4`/`MATVEC4` `umulh` + `rr*kk<=0x7FFFFFFF` taşma denetimleri; **`MATMUL4`** (4-token döşeme + 1-token kuyruk), **`SMATVEC4`** (sütun-ana seyrek, `cbz` sıfır aktivasyon atlama + `fmla4s_e`), **`TOPK`/`TOPKF`** (`NaN` reddi `b.vs`, aliasing derleme reddi), **`MATVEC4E`** (MoE tek uzman dilimi); `embed` rodata bağlantısı | `arac/test_v2_kernels.py` — 10/10 altın test + tüm yeni çekirdekler **VM == ARM64 ELF bit-birebir** |
+| `jyc2.py` | **`65.536` dizi sınırı kaldırıldı:** tüm diziler `x28` tabanlı `mmap` arenasına taşındı (1.048.576 eleman / 512 MB üst sınır); `pks` 16B hizalı; `syn` 4256 B (`B` alanı 128, `mm_xbuf` işaretçisi 136, işçi yığınları 160+); `NOKTA4`/`MATVEC4` taşma denetimleri; **`MATVEC4` 2-satır döşeme + `ld2+uzp1+fcvtl+fmla4s_e`** (`M` bit-20 düzeltmesi dahil); **`MATMUL4` 4-token ağırlık/ölçek paylaşımı + 64B-hizalı `mm_xbuf` (256 KB) parça-harmanlı döşeme** (Cortex-A75 L1D çakışma giderici); **`SMATVEC4`** (sütun-ana seyrek, `cbz` sıfır aktivasyon atlama); **`TOPK`/`TOPKF`** (`NaN` reddi `b.vs`, aliasing derleme reddi); **`MATVEC4E`** (MoE tek uzman); `embed` rodata bağlantısı | `test_v2_kernels.py` **25/25 PASS** (emu) + **29/29 PASS canlı ARM64** (`bq-uni-termux`, `apply_and_run_final.py`) |
 | `jyyk.py` | `x19 -> x28` dizi tabanı; **`<8B` paket kopyalama taşma hatası (`cbz`)** düzeltildi; gömülü `embed` salt-okunur segment desteği (çalışma anında ARM64 SHA-256 + nibble `15` denetimi hâlâ zorunlu) | `pack15` tek kuyruk (`1,7,17,33,65`), `bad_tail` (`rc=7`), `bad_sha` (`rc=6`), `t25_standalone.elf` PASS |
 | `jyasm.py` | `write_elf_with_rodata()` — 2 segmentli **W^X** ELF64 (`PT_LOAD R-X` kod + sayfa hizalı `PT_LOAD R--` salt-okunur gömülü model) | `jypack.py inspect` -> `wx_ok: true` |
 | `jypack.py` | Tek dosya paketleyici: `build-elf` (bağımsız gömülü W^X ARM64 ELF), `build-pkg` (`JYPK\x01` + JSON manifest + SHA-256), `verify`, `inspect` | Boş `/tmp` dizininde harici `model.q15` olmadan `t25_standalone.elf` (455.680 B) **256/256 bit-birebir** PASS |
@@ -106,7 +109,45 @@ Boyut: 4 katman × `(2048 × 4096)` = **33,55M parametre** (`128.00 MiB` FP32 vs
 
 *(Uyarı: `q15_smatvec4s` için `%68`/`%81` sayıları yalnızca **tek bir seyrek katman** (`L2` veya `L3`) içindir; `L1` neredeyse yoğun (`%0.6` sıfır) olduğundan tüm ağ için gerçekçi kazanç `L1+L2+L3` birleşiminde ölçülmelidir — 3 katmanlı `model.q15`'te **1.61×–1.77×**.)*
 
-### 3C. Tarihsel ARM64 BQ Telefon Logları (`sonuc/` zip'ten — BU OTURUMDA YENİDEN KOŞULMADI)
+### 3C. Canlı ARM64 BQ Telefon (`bq-uni-termux`, `6× A55 + 2× A75`) — **29/29 Test PASS**
+
+**Kök neden bulgusu (`diag_mm.py`):** `K=2048` ikinin kuvveti olduğunda `matmul4s` içinde 4 token satırına eşzamanlı adım atmak Cortex-A75 L1D önbellek kümelerinde **2.90× yavaşlamaya** yol açıyordu (`1024×2048`: `1483.5 us/tok` vs `1024×2016`: `510.9 us/tok`; `512×2048`: `0.724` vs `512×2016`: `0.260 ns/MAC`). Ayrıca `smatvec4s` içine eklenen `8B` blok atlama dalı rastgele %68–81 sıfırda **%10.5 yavaşlattığı** için geri alındı (`opt2 -> final`).
+
+**Çözüm:** `MATMUL4` başlangıcında `clone()` öncesi 4-token gruplarını `mm_xbuf` içine `[c: t0(128B), t1(128B), t2(128B), t3(128B)]` şeklinde **ardışık 512B döşemeler** halinde tek seferde paketleyip `4qp` hızlı yoluna geçmek (`B4==0`, `K<128` veya `B4*K>262144` ise otomatik `4q` geri düşüş).
+
+#### Canlı ARM64 Evrimi (Cortex-A75 CPU 7 medyan duvar `us` / parantez içi CPU `us`)
+
+| Ölçüm (`bq-uni-termux`, CPU 7) | Baseline v2 (`b9313e3e`) | Opt 1 (`ld2+fmla4s_e`, `69e411f2`) | Final (+`mm_xbuf`, `a5466169`) | Kazanç (vs Base) | vs `numpy fp32` |
+|---|---:|---:|---:|---:|---:|
+| **`t25` `matvec4s` B=1, T=1** | 264.05 (248.35) | 228.91 (221.98) | **231.53 (223.93)** *(opt2: 208.43)* | **1.14×–1.27×** | **3.57×** (`827.14`) |
+| **`t25` `hybrid_sparse` (L1+L2/L3)** | 246.50 (233.98) | 243.63 | **225.19 (226.99)** | **1.09×** | **3.67×** (`827.14`) |
+| **`t25` `matmul4s` B=2** (tok başına) | 270.55 | 217.26 | **200.96 (201.37)** | **1.35×** | **4.12×** |
+| **`t25` `matmul4s` B=4** (tok başına) | 249.49 | **146.33** | 172.10 (**154.09**) | **1.45×–1.70×** | **4.81×–5.37×** |
+| **`t25` `matmul4s` B=8** (tok başına) | 229.68 | 145.37 | **143.68 (138.92)** | **1.60×** | **5.76× wall / 5.82× cpu** |
+| **`1024×2048` `mm_B4` T=1** (tok baş.) | 1,819.95 (`7.28 ms`) | 1,482.23 (`5.93 ms`) | **475.36 (`1.90 ms`)** | **3.83×** | **4.00×** (`1,900.02`) |
+| **`2048×4096` `mv_T1`** (`33.55 MB`) | 3,401.67 | 3,203.10 | **2,936.18 (3,045.80)** | **1.16×** | **2.62×** (`7,679.07`) |
+| **`2048×4096` `mm_B4` T=1** (tok baş.) | 7,382.68 (`29.53 ms`) | 4,005.46 (`16.02 ms`) | **1,864.70 (1,705.23)** | **3.96×** | **4.12×** (`7,679.07`) |
+| **`4096×4096` `mv_T1`** (`67.11 MB`) | 6,822.97 | 6,089.03 | **5,859.89 (5,831.07)** | **1.16×** | **2.67×** (`15,637.38`) |
+| **`4096×4096` `mv_T2` (CPU 6,7)** | 5,073.35 | 5,508.89 | 5,273.08 *(opt2: 4,858.59)* | ~1.0× | **2.97×–3.22×** |
+| **`4096×4096` `mm_B4` T=1** (tok baş.) | 14,336.98 (`57.35 ms`) | 7,902.10 (`31.61 ms`) | **3,431.92 (3,398.33)** | **4.18×** | **4.56×** (`15,637.38`) |
+| **`smatvec4s` `1024×2048` zero %0** | 2,099.30 | 2,088.61 | **1,993.36 (1,909.83)** | 1.05× | 0.95× |
+| **`smatvec4s` `1024×2048` zero %68** | 629.41 | 665.36 | **623.93 (612.52)** | *(and7 geri alındı)* | **3.05×** (`1,900.02`) |
+| **`smatvec4s` `1024×2048` zero %81** | 387.14 | 432.51 | **421.29 (393.17)** | *(and7 geri alındı)* | **4.51×** (`1,900.02`) |
+| **`moe_8×512×512` `top2` vs `all8`** | 229.41 / 982.35 | 310.94 / 944.89 | **229.34 / 995.58** | **`4.34× wall / 4.24× cpu`** | — |
+| **Bağımsız W^X ELF (`jypack`)** | 455,680 B, 31.74 ms | 459,776 B, 24.13 ms | **459,776 B, 31.75 ms** | **29/29 PASS** | — |
+
+#### Çift Büyük Çekirdek (`CPU 6,7`, Cortex-A75) Bonus `matmul4s` Sonuçları (`a5466169`)
+
+| Matris & Batch | `T=2` Toplam Duvar | **Token Başına Duvar** | CPU Toplam | vs `numpy fp32` (`T=1`, tek çekirdek) | vs `q15 mv_T1` |
+|---|---:|---:|---:|---:|---:|
+| `1024×2048`, `B=4`, `T=2` | 2,111.54 us | 527.88 us/tok | 2,916.00 us | **3.60×** (`1,900.02 us`) | 1.48× |
+| **`2048×4096`, `B=4`, `T=2`** | **5,154.18 us** | **1,288.55 us/tok** | 8,013.50 us | **5.96×** (`7,679.07 us`) | **2.28×** |
+| **`4096×4096`, `B=4`, `T=2`** | **11,116.99 us** | **2,779.25 us/tok** | 16,164.00 us | **5.63×** (`15,637.38 us`) | **2.11×** |
+| **`4096×4096`, `B=8`, `T=2`** | **15,444.43 us** | **1,930.55 us/tok** | 28,327.75 us | **8.10×** (`15,637.38 us`) | **3.04×** |
+
+*(8 token `4096×4096` `T=2` toplam duvar süresi `15.44 ms`, tek çekirdek `numpy fp32`'nin **1 token** süresinden (`15.64 ms`) bile kısadır!)*
+
+### 3D. Tarihsel ARM64 BQ Telefon Logları (`sonuc/` zip'ten — Önceki Oturum)
 - `bench.log`: `t25` native `234.0 us` vs `numpy_fp32` `682.4 us` (`2.92×`).
 - `bench_matched.log` (cpu 0, 4000 geçiş): native `415.1 us` vs `model_q` dense FP32 `1983.0 us` (**4.78×**) ve decoded Q4 dense `2027.8 us` (**4.89×**).
 - `holdout_native_report.json` (641.636 B): native Q15 `2.116505 bpc` vs `model_f` `2.111137` (`+0.005367`), `model_q` `2.121738` (`-0.005233`), `cos = 0.999569`, `top1 = 93.97%`.
@@ -141,11 +182,11 @@ Boyut: 4 katman × `(2048 × 4096)` = **33,55M parametre** (`128.00 MiB` FP32 vs
 
 | Kaldıraç | Kalite Etkisi (`bpc`) | Ölçülen Bayt Azalması | Ölçülen Hızlanma (Kendi Baseline'ına Göre) |
 |---|---|---|---|
-| `q15 TABLO` (4.5b vs FP32) | `+0.0089 bpc` (0 değil, ~%0.45) | **7.1×** (FP32'ye göre) | `4.78×` tarihsel ARM64 / `3.13×` x86_64 DRAM / `1.10×` x86_64 L2 |
-| `matmul4s` (`B=4`, çok-token) | **0 (kayıpsız, bit-birebir)** | **4.00×** (token başına) | `1.28×` L2 / `1.62×` DRAM (vs `q15 B=1`) |
-| `smatvec4s` (hibrit L2/L3 seyrek) | `+0.0183` PTQ *(yeniden QAT ile kapanıyor)* | **1.75×–1.77×** (tüm ağ) | `1.61×` (L2 tüm ağ); tek katman DRAM `3.79×`–`6.72×` |
+| `q15 TABLO` (4.5b vs FP32) | `+0.0089 bpc` (0 değil, ~%0.45) | **7.1×** (FP32'ye göre) | **Canlı ARM64 `t25` `3.57×` vs `numpy fp32`** (`2.62×–2.67×` büyük matris) / `4.78×` tarihsel ARM64 / `3.13×` x86_64 DRAM |
+| `matmul4s` (`B=4..8`, çok-token) | **0 (kayıpsız, bit-birebir)** | **4.00×–8.00×** (token başına) | **Canlı ARM64 `4096×4096`: `1.71×` (`B=4 T=1`), `3.04×` (`B=8 T=2`) vs `q15 mv_T1`; `8.10×` vs tek çekirdek `numpy fp32`!** (`1.28×` L2 / `1.62×` DRAM x86_64) |
+| `smatvec4s` (hibrit L2/L3 seyrek) | `+0.0183` PTQ *(yeniden QAT ile kapanıyor)* | **1.75×–1.77×** (tüm ağ) | **Canlı ARM64 `1024×2048` tek katman: `3.05×` (%68) / `4.51×` (%81) vs `numpy fp32`**; `1.61×` (L2 tüm ağ x86_64); tek katman DRAM `3.79×`–`6.72×` |
 | Speculative (`4-gram`, `K=4..8`) | **0 (kayıpsız, %100 exact)** | **3.05×–3.74×** | `1.50×` NumPy `K=1` / `0.78×` AVX2 L2 / `1.08×` AVX2 DRAM |
-| MoE (`top-2 / 8 uzman`) | Mimariye bağlı | **4.00×** | **`4.01×`** (8 uzman yoğununa göre) |
+| MoE (`top-2 / 8 uzman`) | Mimariye bağlı | **4.00×** | **Canlı ARM64 `4.34× wall / 4.24× cpu`** / `4.01×` x86_64 |
 | 64-sütun paylaşımlı `fp16` ölçek | `+0.0063` (vs 32'lik QAT) | Ölçekte **2.00×** | Ölçek yüklemesi %50 azalır |
 | Üçlü (`-1,0,+1`) 500-adım QAT | `+0.2604` (ağır kayıp) | ~1.8×–2.1× (vs 4.5b) | Henüz optimize edilmedi |
 
@@ -156,9 +197,9 @@ Boyut: 4 katman × `(2048 × 4096)` = **33,55M parametre** (`128.00 MiB` FP32 vs
 
 ## 6. Sınırlar ve Sonraki Yol Haritası
 
-1. **Gerçek ARM64 BQ telefon testi (kritik açık iş):** Bu ortamda ARM64 donanımı yok; yeni `matmul4s`, `smatvec4s`, `topk`, `matvec4e`, `jypack.py build-elf` ve `big_array_120k` ELF'lerinin gerçek donanımda (özellikle çok iş parçacıklı `clone`/`futex` yoluyla!) koşup süresinin ölçülmesi gerekiyor.
+1. **Canlı ARM64 doğrulaması tamamlandı (`bq-uni-termux`, 29/29 PASS):** Yeni çekirdekler (`matmul4s`, `smatvec4s`, `topk`, `matvec4e`), `big_array_120k`, çok iş parçacıklı `clone`/`futex` (`T=2,4`), bağımsız W^X `jypack` ELF ve L1D çakışma giderici `mm_xbuf` gerçek Cortex-A75 üzerinde doğrulandı.
 2. **Sütun-ana tam QAT eğitimi:** `L1` satır-ana + `L2/L3` sütun-ana hibrit eğitimle `+0.0183 bpc` yeniden niceleme farkını kapatmak.
 3. **`jyc2.py` dil açığı:** VM'de bulunan ondalık sayılar, vektörler, `sub_i <= 4000B` çerçevesi, `fn` <=8 parametre, ve `jyc.compile_code` monkeypatch temizliği.
-4. **Donanım `VNNI` / `SDOT` ve `ld2` + 64-sütun ölçek yolu:** AVX2'deki `abs+sign+maddubs+madd` darboğazını AVX-512 VNNI veya ARM64 `SDOT` + 64-sütun paylaşımlı ölçekle kırmak.
-5. **Üretim modeli ölçeği:** `100 MB+` gerçek Transformer / MoE mimarisiyle speculative decoding ve `matmul4s` kazançlarını DRAM duvarında yeniden ölçmek.
-6. **Bu oturumdaki `sonuc/` JSON/ikili çıktıları:** `.gitignore` kapsamında olduğu için repoya eklenmedi; `arac/eval_full_100k.py`, `arac/eval_speculative.py`, `arac/prep_bench_c.py`, `arac/jy_bench_c.c`, `arac/jy_bench_dram.c` ve `arac/test_v2_kernels.py` ile tamamı yeniden üretilebilir.
+4. **Küçük modelde çoklu iş parçacığı ek yükü + `64-sütun` ölçek yolu:** `t25` (`447 KB`) boyutunda `T=2` bariyer/futex maliyeti `1.77 ms` olduğundan `T=2` sadece `>= 4096×4096` / büyük modellerde kârlıdır; `64-sütun` paylaşımlı `fp16` ölçek (`4.25 bit`, `-0.0067 bpc` daha iyi vs 2-satır) ve AVX-512 `VNNI` yolu açık fırsattır.
+5. **Üretim modeli ölçeği & canlı speculative döngüsü:** `100 MB+` gerçek Transformer / MoE mimarisiyle `4-gram` taslak + `matmul4s` doğrulamasını gerçek ARM64 DRAM duvarında uçtan uca ölçmek.
+6. **Bu oturumdaki `sonuc/` JSON/ikili çıktıları:** `.gitignore` kapsamında olduğu için repoya eklenmedi; yerel testler `arac/*.py`, canlı ARM64 sonuçları `bq-uni-termux:~/jytron/sonuc/arm64_v2_{baseline,opt,opt2,final}.json` içindedir.

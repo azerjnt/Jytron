@@ -423,8 +423,8 @@ class AArch64Emu:
         if (w & 0xFFE0FC00) == 0x8A200000:
             self._sx(w & 0x1F, self._gx((w >> 5) & 0x1F) & (~self._gx((w >> 16) & 0x1F)))
             return
-        if (w & 0xFFFFFC00) in (0x92400000, 0x92400C00, 0x92401000):
-            mask = {0x92400000: 1, 0x92400C00: 15, 0x92401000: 31}[w & 0xFFFFFC00]
+        if (w & 0xFFFFFC00) in (0x92400000, 0x92400800, 0x92400C00, 0x92401000):
+            mask = {0x92400000: 1, 0x92400800: 7, 0x92400C00: 15, 0x92401000: 31}[w & 0xFFFFFC00]
             self._sx(w & 0x1F, self._gx((w >> 5) & 0x1F) & mask)
             return
         # UBFM (LSR / LSL immediate 64-bit)
@@ -492,6 +492,13 @@ class AArch64Emu:
             rm = (w >> 16) & 0x1F
             cond = (w >> 12) & 0xF
             self._sx(rd, self._gx(rn) if self._cond(cond) else (self._gx(rm) + 1))
+            return
+        # LDR X [xn, xm] (unscaled byte register offset)
+        if (w & 0xFFE0FC00) == 0xF8606800:
+            rt = w & 0x1F
+            rn = (w >> 5) & 0x1F
+            rm = (w >> 16) & 0x1F
+            self._sx(rt, self.mem.read_u64(self._gx(rn) + self._gx(rm)))
             return
         # LDADD (64-bit atomic add)
         if (w & 0xFFE0FC00) == 0xF8200000:
@@ -615,6 +622,41 @@ class AArch64Emu:
                 self.v[rt][:] = self.mem.read_bytes(addr, 16)
             else:
                 self.mem.write_bytes(addr, bytes(self.v[rt]))
+            return
+        # LDP/STP Qt1, Qt2, [xn, #imm] (signed offset, imm in -1024..1008 step 16)
+        if (w & 0xFFC00000) in (0xAD400000, 0xAD000000):
+            rt, rn = w & 0x1F, (w >> 5) & 0x1F
+            rt2 = (w >> 10) & 0x1F
+            imm7 = (w >> 15) & 0x7F
+            if imm7 & 0x40:
+                imm7 -= 0x80
+            addr = (self.x[rn] if rn == 31 else self._gx(rn)) + imm7 * 16
+            if w & 0x00400000:
+                self.v[rt][:] = self.mem.read_bytes(addr, 16)
+                self.v[rt2][:] = self.mem.read_bytes(addr + 16, 16)
+            else:
+                self.mem.write_bytes(addr, bytes(self.v[rt]))
+                self.mem.write_bytes(addr + 16, bytes(self.v[rt2]))
+            return
+        # LD2 {vt.4s, vt+1.4s}, [xn]
+        if (w & 0xFFFFFC00) == 0x4C408800:
+            rt, rn = w & 0x1F, (w >> 5) & 0x1F
+            raw = self.mem.read_bytes(self._gx(rn), 32)
+            a, b = bytearray(), bytearray()
+            for i in range(4):
+                a.extend(raw[8 * i:8 * i + 4])
+                b.extend(raw[8 * i + 4:8 * i + 8])
+            self.v[rt][:] = a
+            self.v[(rt + 1) & 31][:] = b
+            return
+        # UZP1 vd.8h, vn.8h, vm.8h
+        if (w & 0xFFE0FC00) == 0x4E401800:
+            rd, rn, rm = w & 0x1F, (w >> 5) & 0x1F, (w >> 16) & 0x1F
+            src = bytes(self.v[rn]) + bytes(self.v[rm])
+            out = bytearray()
+            for i in range(0, 16, 2):
+                out.extend(src[2 * i:2 * i + 2])
+            self.v[rd][:] = out
             return
         # LD1 {vt.16b}, [xn] / LD1 {vt..vt+3.16b}, [xn], #64 / LD1R
         if (w & 0xFFFFFC00) == 0x4C407000:

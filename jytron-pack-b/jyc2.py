@@ -98,8 +98,12 @@ def ldr_s_r(t, n, m): return 0xBC606800 | (m << 16) | (n << 5) | t
 
 def fsub_s(d, n, m): return _fp(0x1E203800, d, n, m)
 def fmla4s(d, n, m): return 0x4E20CC00 | (m << 16) | (n << 5) | d
-def fmla4s_e(d, n, m, idx): return 0x4F801000 | ((idx & 1) << 21) | ((idx >> 1) << 11) | (m << 16) | (n << 5) | d
-def fmul4s_e(d, n, m, idx): return 0x4F809000 | ((idx & 1) << 21) | ((idx >> 1) << 11) | (m << 16) | (n << 5) | d
+def fmla4s_e(d, n, m, idx): return 0x4F801000 | ((idx & 1) << 21) | ((m >> 4) << 20) | ((m & 15) << 16) | ((idx >> 1) << 11) | (n << 5) | d
+def fmul4s_e(d, n, m, idx): return 0x4F809000 | ((idx & 1) << 21) | ((m >> 4) << 20) | ((m & 15) << 16) | ((idx >> 1) << 11) | (n << 5) | d
+def ldp_q(t1, t2, n, off): return 0xAD400000 | (((off // 16) & 0x7F) << 15) | (t2 << 10) | (n << 5) | t1
+def stp_q(t1, t2, n, off): return 0xAD000000 | (((off // 16) & 0x7F) << 15) | (t2 << 10) | (n << 5) | t1
+def ld2_4s(t, n): return 0x4C408800 | (n << 5) | t
+def uzp1_8h(d, n, m): return 0x4E401800 | (m << 16) | (n << 5) | d
 def dup4s_w(d, n): return 0x4E040C00 | (n << 5) | d
 def sxtl8h(d, n): return 0x0F08A400 | (n << 5) | d
 def sxtl2_8h(d, n): return 0x4F08A400 | (n << 5) | d
@@ -241,6 +245,8 @@ def compile_code(code, funcs=None, embed=None):
             pt += (arg[1] + 15) // 16 * 16
     tabo = None
     syn = None
+    mm_xbuf = None
+    mm_xbuf_bytes = 262144
     sp_acc = None
     sp_acc_len = 0
     needs_tab = any(op in (J.NOKTA4, J.MATVEC4, J.MATMUL4, J.SMATVEC4, J.MATVEC4E) for op, arg in code)
@@ -251,6 +257,10 @@ def compile_code(code, funcs=None, embed=None):
     if needs_syn:
         syn = pt
         pt += 4256
+    if any(op == J.MATMUL4 for op, arg in code):
+        pt = (pt + 63) & ~63
+        mm_xbuf = pt
+        pt += mm_xbuf_bytes
     if any(op == J.SMATVEC4 for op, arg in code):
         for op, arg in code:
             if op == J.SMATVEC4 and arg[3] in arr:
@@ -662,7 +672,7 @@ def compile_code(code, funcs=None, embed=None):
                 a.bl(lb + "w")
                 a.e(DMB_ISH); a.e(A.movz(0, 0)); a.e(A.movz(8, 93)); a.e(A.SVC)
             wS, wK, wR, wG, wO, wC, wP, wT1, wT2 = 0, 1, 2, 3, 4, 5, 6, 7, 8
-            wW, wX, wB, wD, wN, wQ, wA = 9, 10, 11, 12, 13, 14, 15
+            wW, wX, wB, wD, wN, wQ, wA, wW1, wP1 = 9, 10, 11, 12, 13, 14, 15, 16, 17
             a.label(lb + "w")
             load_imm(a, wS, syn); a.e(A.add_r(wS, wS, 28))
             a.e(ldr_o(wK, wS, 48)); a.e(ldr_o(wR, wS, 40)); a.e(ldr_o(wG, wS, 56))
@@ -681,6 +691,76 @@ def compile_code(code, funcs=None, embed=None):
             a.e(lsl_i(wT1, wO, 3)); a.e(ldr_o(wD, wS, 32)); a.e(A.add_r(wD, wD, wT1))
             if prs:
                 a.e(ldr_o(wB, wS, 24)); a.e(mul_x(wT1, wO, wN)); a.e(lsl_i(wT1, wT1, 3)); a.e(A.add_r(wB, wB, wT1))
+            if flt:
+                # 2-row tiled SIMD kernel: load 64B of activations ONCE for 2 rows, batch 4 f16 scales with ld2+uzp1+fcvtl, fuse fmla4s_e.
+                a.label(lb + "r2")
+                a.e(A.cmp_i(wC, 2)); a.bcond(3, lb + "r1ck")
+                a.e(lsr_i(wT1, wK, 1)); a.e(A.add_r(wW1, wW, wT1))
+                a.e(A.mov(wA, wX)); a.e(A.mov(wP, wB))
+                if prs:
+                    a.e(lsl_i(wT1, wN, 3)); a.e(A.add_r(wP1, wB, wT1))
+                a.e(lsr_i(wQ, wN, 2))
+                a.e(lsl_i(wT2, wQ, 2)); a.e(A.sub_r(wT2, wN, wT2))
+                for r in (20, 21, 22, 23, 28, 29, 30, 31):
+                    a.e(eor16(r, r, r))
+                s1 = 15 if prs else 14
+                a.cbz(wQ, lb + "t2")
+                a.label(lb + "q2")
+                a.e(ld2_4s(0, wP)); a.e(uzp1_8h(14, 0, 0)); a.e(fcvtl4s(14, 14)); a.e(A.add_i(wP, wP, 32))
+                if prs:
+                    a.e(ld2_4s(0, wP1)); a.e(uzp1_8h(15, 0, 0)); a.e(fcvtl4s(15, 15)); a.e(A.add_i(wP1, wP1, 32))
+                for pair in range(2):
+                    xo, wo = 64 * pair, 32 * pair
+                    a.e(ldp_q(24, 25, wA, xo)); a.e(ldp_q(26, 27, wA, xo + 32))
+                    a.e(ldp_q(0, 1, wW, wo)); a.e(ldp_q(2, 3, wW1, wo))
+                    for k in range(4):
+                        a.e(and16(4 + k, k, 18)); a.e(ushr4(8 + k, k))
+                    for k in range(4):
+                        a.e(tbl(4 + k, 17, 4 + k)); a.e(tbl(8 + k, 17, 8 + k))
+                    a.e(eor16(12, 12, 12)); a.e(eor16(13, 13, 13))
+                    a.e(eor16(0, 0, 0)); a.e(eor16(1, 1, 1))
+                    a.e(sdot(12, 4, 24)); a.e(sdot(12, 8, 25))
+                    a.e(sdot(13, 5, 26)); a.e(sdot(13, 9, 27))
+                    a.e(sdot(0, 6, 24)); a.e(sdot(0, 10, 25))
+                    a.e(sdot(1, 7, 26)); a.e(sdot(1, 11, 27))
+                    a.e(scvtf4s(12, 12)); a.e(scvtf4s(13, 13))
+                    a.e(scvtf4s(0, 0)); a.e(scvtf4s(1, 1))
+                    b0 = 2 * pair
+                    a.e(fmla4s_e(20 + b0, 12, 14, b0)); a.e(fmla4s_e(21 + b0, 13, 14, b0 + 1))
+                    a.e(fmla4s_e(28 + b0, 0, s1, b0)); a.e(fmla4s_e(29 + b0, 1, s1, b0 + 1))
+                a.e(A.add_i(wA, wA, 128)); a.e(A.add_i(wW, wW, 64)); a.e(A.add_i(wW1, wW1, 64))
+                a.e(subs_i(wQ, wQ, 1)); a.bcond(1, lb + "q2")
+                a.label(lb + "t2")
+                a.cbz(wT2, lb + "e2")
+                a.label(lb + "b2")
+                a.e(ld1_1(24, wA)); a.e(A.add_i(wA, wA, 16))
+                a.e(ld1_1(25, wA)); a.e(A.add_i(wA, wA, 16))
+                a.e(ld1_1(0, wW)); a.e(A.add_i(wW, wW, 16))
+                a.e(ld1_1(1, wW1)); a.e(A.add_i(wW1, wW1, 16))
+                a.e(and16(4, 0, 18)); a.e(ushr4(8, 0))
+                a.e(and16(5, 1, 18)); a.e(ushr4(9, 1))
+                a.e(tbl(4, 17, 4)); a.e(tbl(8, 17, 8))
+                a.e(tbl(5, 17, 5)); a.e(tbl(9, 17, 9))
+                a.e(eor16(12, 12, 12)); a.e(eor16(13, 13, 13))
+                a.e(sdot(12, 4, 24)); a.e(sdot(12, 8, 25))
+                a.e(sdot(13, 5, 24)); a.e(sdot(13, 9, 25))
+                a.e(ld1r8h(14, wP)); a.e(fcvtl4s(14, 14)); a.e(A.add_i(wP, wP, 8))
+                if prs:
+                    a.e(ld1r8h(15, wP1)); a.e(fcvtl4s(15, 15)); a.e(A.add_i(wP1, wP1, 8))
+                a.e(scvtf4s(12, 12)); a.e(scvtf4s(13, 13))
+                a.e(fmla4s_e(20, 12, 14, 0)); a.e(fmla4s_e(28, 13, s1, 0))
+                a.e(subs_i(wT2, wT2, 1)); a.bcond(1, lb + "b2")
+                a.label(lb + "e2")
+                a.e(fadd4s(20, 20, 21)); a.e(fadd4s(22, 22, 23)); a.e(fadd4s(20, 20, 22))
+                a.e(faddp4s(20, 20, 20)); a.e(faddps(20, 20)); a.e(fcvtns_w(wT1, 20)); a.e(sxtw_x(wT1, wT1)); a.e(str_post_x(wT1, wD))
+                a.e(fadd4s(28, 28, 29)); a.e(fadd4s(30, 30, 31)); a.e(fadd4s(28, 28, 30))
+                a.e(faddp4s(28, 28, 28)); a.e(faddps(28, 28)); a.e(fcvtns_w(wT1, 28)); a.e(sxtw_x(wT1, wT1)); a.e(str_post_x(wT1, wD))
+                a.e(A.mov(wW, wW1))
+                if prs:
+                    a.e(A.mov(wB, wP1))
+                a.e(A.sub_i(wC, wC, 2)); a.b(lb + "r2")
+                a.label(lb + "r1ck")
+                a.cbz(wC, lb + "g")
             a.label(lb + "r")
             a.e(A.add_i(wA, wX, 0)); a.e(A.add_i(wP, wB, 0)); a.e(lsr_i(wQ, wN, 2))
             a.e(lsl_i(wT2, wQ, 2)); a.e(A.sub_r(wT2, wN, wT2))
@@ -688,20 +768,38 @@ def compile_code(code, funcs=None, embed=None):
                 a.e(eor16(r, r, r))
             a.cbz(wQ, lb + "t")
             a.label(lb + "q")
-            a.e(ld1x4(0, wW))
-            a.e(ld1x4(24, wA)); a.e(ld1x4(28, wA))
-            for k in range(4):
-                a.e(and16(4 + k, k, 18)); a.e(ushr4(8 + k, k))
-            for k in range(4):
-                a.e(tbl(4 + k, 17, 4 + k)); a.e(tbl(8 + k, 17, 8 + k))
-            for k in range(4):
-                a.e(eor16(12 + k, 12 + k, 12 + k))
-            for k in range(4):
-                a.e(sdot(12 + k, 4 + k, 24 + 2 * k)); a.e(sdot(12 + k, 8 + k, 25 + 2 * k))
-            for k in range(4):
-                sc_ldf(a, k, 12 + k, wP) if flt else a.e(ld1r4s(k, wP)); a.e(A.add_i(wP, wP, 8))
-            for k in range(4):
-                a.e(fadd4s(20 + k, 20 + k, 12 + k) if flt else mla4s(20 + k, 12 + k, k))
+            if flt:
+                a.e(ldp_q(0, 1, wW, 0)); a.e(ldp_q(2, 3, wW, 32)); a.e(A.add_i(wW, wW, 64))
+                a.e(ldp_q(24, 25, wA, 0)); a.e(ldp_q(26, 27, wA, 32))
+                a.e(ldp_q(28, 29, wA, 64)); a.e(ldp_q(30, 31, wA, 96)); a.e(A.add_i(wA, wA, 128))
+                for k in range(4):
+                    a.e(and16(4 + k, k, 18)); a.e(ushr4(8 + k, k))
+                for k in range(4):
+                    a.e(tbl(4 + k, 17, 4 + k)); a.e(tbl(8 + k, 17, 8 + k))
+                a.e(ld2_4s(0, wP)); a.e(uzp1_8h(0, 0, 0)); a.e(fcvtl4s(0, 0)); a.e(A.add_i(wP, wP, 32))
+                for k in range(4):
+                    a.e(eor16(12 + k, 12 + k, 12 + k))
+                for k in range(4):
+                    a.e(sdot(12 + k, 4 + k, 24 + 2 * k)); a.e(sdot(12 + k, 8 + k, 25 + 2 * k))
+                for k in range(4):
+                    a.e(scvtf4s(12 + k, 12 + k))
+                for k in range(4):
+                    a.e(fmla4s_e(20 + k, 12 + k, 0, k))
+            else:
+                a.e(ld1x4(0, wW))
+                a.e(ld1x4(24, wA)); a.e(ld1x4(28, wA))
+                for k in range(4):
+                    a.e(and16(4 + k, k, 18)); a.e(ushr4(8 + k, k))
+                for k in range(4):
+                    a.e(tbl(4 + k, 17, 4 + k)); a.e(tbl(8 + k, 17, 8 + k))
+                for k in range(4):
+                    a.e(eor16(12 + k, 12 + k, 12 + k))
+                for k in range(4):
+                    a.e(sdot(12 + k, 4 + k, 24 + 2 * k)); a.e(sdot(12 + k, 8 + k, 25 + 2 * k))
+                for k in range(4):
+                    a.e(ld1r4s(k, wP)); a.e(A.add_i(wP, wP, 8))
+                for k in range(4):
+                    a.e(mla4s(20 + k, 12 + k, k))
             a.e(subs_i(wQ, wQ, 1)); a.bcond(1, lb + "q")
             a.label(lb + "t")
             a.cbz(wT2, lb + "e")
@@ -768,6 +866,42 @@ def compile_code(code, funcs=None, embed=None):
             a.e(str_o(rw, sy, 8)); a.e(str_o(rx, sy, 16)); a.e(str_o(rs, sy, 24)); a.e(str_o(ry, sy, 32))
             a.e(str_o(rr, sy, 40)); a.e(str_o(kk, sy, 48)); a.e(str_o(tt, sy, 120)); a.e(str_o(bb, sy, 128))
             a.e(str_o(31, sy, 0)); a.e(A.movz(g, 1)); a.e(str_o(g, sy, 56))
+            # Pack 4-token groups into chunk-interleaved 512B tiles ([c: t0(128B),t1,t2,t3]) in mm_xbuf ONCE
+            # to completely eliminate Cortex-A75 2KB/4KB L1D cache-set conflict aliasing on power-of-2 K.
+            load_imm(a, 0, syn); a.e(A.add_r(0, 0, 28))
+            a.e(ldr_o(1, 0, 48))   # K
+            a.e(ldr_o(2, 0, 128))  # B
+            a.e(ldr_o(3, 0, 16))   # wX
+            load_imm(a, 4, mm_xbuf); a.e(A.add_r(4, 4, 28))
+            a.e(lsr_i(5, 2, 2)); a.e(lsl_i(5, 5, 2))  # B4
+            a.e(str_o(31, 0, 136))
+            a.cbz(5, lb + "pkd")
+            a.e(lsr_i(7, 1, 7))    # nc = K // 128
+            a.cbz(7, lb + "pkd")
+            a.e(umulh(6, 5, 1)); a.cbnz(6, lb + "pkd")
+            a.e(mul_x(6, 5, 1))
+            load_imm(a, 14, mm_xbuf_bytes); a.e(A.cmp_r(6, 14)); a.bcond(8, lb + "pkd")
+            a.e(str_o(4, 0, 136))
+            a.e(A.mov(8, 4))       # dst cursor
+            a.e(A.movz(9, 0))      # t0 = 0
+            a.label(lb + "pkt")
+            a.e(A.cmp_r(9, 5)); a.bcond(2, lb + "pkd")
+            a.e(A.movz(10, 0))     # c = 0
+            a.label(lb + "pkc")
+            a.e(A.cmp_r(10, 7)); a.bcond(2, lb + "pktn")
+            a.e(lsl_i(11, 10, 7))  # c * 128
+            a.e(mul_x(12, 9, 1)); a.e(A.add_r(12, 12, 11)); a.e(A.add_r(12, 3, 12))
+            for tok in range(4):
+                for off in (0, 32, 64, 96):
+                    a.e(ldp_q(0, 1, 12, off))
+                    a.e(stp_q(0, 1, 8, off))
+                a.e(A.add_i(8, 8, 128))
+                if tok < 3:
+                    a.e(A.add_r(12, 12, 1))
+            a.e(A.add_i(10, 10, 1)); a.b(lb + "pkc")
+            a.label(lb + "pktn")
+            a.e(A.add_i(9, 9, 4)); a.b(lb + "pkt")
+            a.label(lb + "pkd")
             load_imm(a, 12, syn); a.e(A.add_r(12, 12, 28))
             a.e(ldr_o(11, 12, 120)); a.e(A.movz(10, 1))
             a.label(lb + "c")
@@ -832,22 +966,63 @@ def compile_code(code, funcs=None, embed=None):
             for r in range(16, 32):
                 a.e(eor16(r, r, r))
             a.cbz(wQ, lb + "4t")
-            a.label(lb + "4q")
+            a.e(ldr_o(wXp, wS, 136))
+            a.cbz(wXp, lb + "4q")
+            # Packed fast path: 4 tokens x 128B are contiguous in 512B chunks -> zero L1D aliasing, zero ptr adds!
+            a.e(lsr_i(wT1, wT0, 2)); a.e(mul_x(wT1, wT1, wQ)); a.e(lsl_i(wT1, wT1, 9))
+            a.e(A.add_r(wXp, wXp, wT1))
+            a.label(lb + "4qp")
+            a.e(ldp_q(0, 1, wW, 0)); a.e(ldp_q(2, 3, wW, 32)); a.e(A.add_i(wW, wW, 64))
             for k in range(4):
-                a.e(ld1_1(0, wW)); a.e(A.add_i(wW, wW, 16))
-                a.e(and16(1, 0, 15)); a.e(ushr4(2, 0))
-                a.e(tbl(1, 14, 1)); a.e(tbl(2, 14, 2))
-                a.e(ld1r8h(3, wP)); a.e(fcvtl4s(3, 3)); a.e(A.add_i(wP, wP, 8))
-                a.e(A.add_r(wXp, wX, wBoff))
-                for tok in range(4):
-                    a.e(ld1_1(4, wXp)); a.e(A.add_i(wT1, wXp, 16)); a.e(ld1_1(5, wT1))
-                    a.e(eor16(6, 6, 6))
-                    a.e(sdot(6, 1, 4)); a.e(sdot(6, 2, 5))
-                    a.e(scvtf4s(6, 6)); a.e(fmul4s(6, 6, 3))
-                    a.e(fadd4s(16 + 4 * tok + k, 16 + 4 * tok + k, 6))
-                    if tok < 3:
-                        a.e(A.add_r(wXp, wXp, wK))
-                a.e(A.add_i(wBoff, wBoff, 32))
+                a.e(and16(4 + k, k, 15)); a.e(ushr4(8 + k, k))
+            for k in range(4):
+                a.e(tbl(4 + k, 14, 4 + k)); a.e(tbl(8 + k, 14, 8 + k))
+            a.e(ld2_4s(0, wP)); a.e(uzp1_8h(0, 0, 0)); a.e(fcvtl4s(0, 0)); a.e(A.add_i(wP, wP, 32))
+            for tok in range(4):
+                bo = 128 * tok
+                a.e(ldp_q(1, 2, wXp, bo)); a.e(eor16(12, 12, 12))
+                a.e(ldp_q(3, 13, wXp, bo + 32))
+                a.e(sdot(12, 4, 1)); a.e(sdot(12, 8, 2))
+                a.e(eor16(1, 1, 1)); a.e(sdot(1, 5, 3)); a.e(sdot(1, 9, 13))
+                a.e(scvtf4s(12, 12)); a.e(scvtf4s(1, 1))
+                a.e(fmla4s_e(16 + 4 * tok, 12, 0, 0)); a.e(fmla4s_e(16 + 4 * tok + 1, 1, 0, 1))
+                a.e(ldp_q(1, 2, wXp, bo + 64)); a.e(eor16(12, 12, 12))
+                a.e(ldp_q(3, 13, wXp, bo + 96))
+                a.e(sdot(12, 6, 1)); a.e(sdot(12, 10, 2))
+                a.e(eor16(1, 1, 1)); a.e(sdot(1, 7, 3)); a.e(sdot(1, 11, 13))
+                a.e(scvtf4s(12, 12)); a.e(scvtf4s(1, 1))
+                a.e(fmla4s_e(16 + 4 * tok + 2, 12, 0, 2)); a.e(fmla4s_e(16 + 4 * tok + 3, 1, 0, 3))
+            a.e(A.add_i(wXp, wXp, 512))
+            a.e(subs_i(wQ, wQ, 1)); a.bcond(1, lb + "4qp")
+            a.e(lsr_i(wBoff, wN, 2)); a.e(lsl_i(wBoff, wBoff, 7))
+            a.b(lb + "4t")
+            a.label(lb + "4q")
+            # Decode 4 weight blocks (64B = 128 weights) + 4 fp16 scales ONCE across all 4 tokens!
+            # v14=TABLO, v15=0x0F, v16..v31 = 4 tokens x 4 slots (bit-exact order vs matvec4s).
+            a.e(ldp_q(0, 1, wW, 0)); a.e(ldp_q(2, 3, wW, 32)); a.e(A.add_i(wW, wW, 64))
+            for k in range(4):
+                a.e(and16(4 + k, k, 15)); a.e(ushr4(8 + k, k))
+            for k in range(4):
+                a.e(tbl(4 + k, 14, 4 + k)); a.e(tbl(8 + k, 14, 8 + k))
+            a.e(ld2_4s(0, wP)); a.e(uzp1_8h(0, 0, 0)); a.e(fcvtl4s(0, 0)); a.e(A.add_i(wP, wP, 32))
+            a.e(A.add_r(wXp, wX, wBoff))
+            for tok in range(4):
+                # Read 128 contiguous bytes per token with dual-buffered (v1,v2,v12) and (v3,v13,v1) for ILP.
+                a.e(ldp_q(1, 2, wXp, 0)); a.e(eor16(12, 12, 12))
+                a.e(ldp_q(3, 13, wXp, 32))
+                a.e(sdot(12, 4, 1)); a.e(sdot(12, 8, 2))
+                a.e(eor16(1, 1, 1)); a.e(sdot(1, 5, 3)); a.e(sdot(1, 9, 13))
+                a.e(scvtf4s(12, 12)); a.e(scvtf4s(1, 1))
+                a.e(fmla4s_e(16 + 4 * tok, 12, 0, 0)); a.e(fmla4s_e(16 + 4 * tok + 1, 1, 0, 1))
+                a.e(ldp_q(1, 2, wXp, 64)); a.e(eor16(12, 12, 12))
+                a.e(ldp_q(3, 13, wXp, 96))
+                a.e(sdot(12, 6, 1)); a.e(sdot(12, 10, 2))
+                a.e(eor16(1, 1, 1)); a.e(sdot(1, 7, 3)); a.e(sdot(1, 11, 13))
+                a.e(scvtf4s(12, 12)); a.e(scvtf4s(1, 1))
+                a.e(fmla4s_e(16 + 4 * tok + 2, 12, 0, 2)); a.e(fmla4s_e(16 + 4 * tok + 3, 1, 0, 3))
+                if tok < 3:
+                    a.e(A.add_r(wXp, wXp, wK))
+            a.e(A.add_i(wBoff, wBoff, 128))
             a.e(subs_i(wQ, wQ, 1)); a.bcond(1, lb + "4q")
             a.label(lb + "4t")
             a.cbz(wT2, lb + "4e")
@@ -893,17 +1068,22 @@ def compile_code(code, funcs=None, embed=None):
                 a.e(eor16(r, r, r))
             a.cbz(wQ, lb + "1t")
             a.label(lb + "1q")
+            a.e(ldp_q(0, 1, wW, 0)); a.e(ldp_q(2, 3, wW, 32)); a.e(A.add_i(wW, wW, 64))
             for k in range(4):
-                a.e(ld1_1(0, wW)); a.e(A.add_i(wW, wW, 16))
-                a.e(and16(1, 0, 15)); a.e(ushr4(2, 0))
-                a.e(tbl(1, 14, 1)); a.e(tbl(2, 14, 2))
-                a.e(ld1r8h(3, wP)); a.e(fcvtl4s(3, 3)); a.e(A.add_i(wP, wP, 8))
-                a.e(ld1_1(4, wXp)); a.e(A.add_i(wXp, wXp, 16))
-                a.e(ld1_1(5, wXp)); a.e(A.add_i(wXp, wXp, 16))
-                a.e(eor16(6, 6, 6))
-                a.e(sdot(6, 1, 4)); a.e(sdot(6, 2, 5))
-                a.e(scvtf4s(6, 6)); a.e(fmul4s(6, 6, 3))
-                a.e(fadd4s(16 + k, 16 + k, 6))
+                a.e(and16(4 + k, k, 15)); a.e(ushr4(8 + k, k))
+            for k in range(4):
+                a.e(tbl(4 + k, 14, 4 + k)); a.e(tbl(8 + k, 14, 8 + k))
+            a.e(ld2_4s(0, wP)); a.e(uzp1_8h(0, 0, 0)); a.e(fcvtl4s(0, 0)); a.e(A.add_i(wP, wP, 32))
+            a.e(ldp_q(24, 25, wXp, 0)); a.e(ldp_q(26, 27, wXp, 32))
+            a.e(ldp_q(28, 29, wXp, 64)); a.e(ldp_q(30, 31, wXp, 96)); a.e(A.add_i(wXp, wXp, 128))
+            for k in range(4):
+                a.e(eor16(20 + k, 20 + k, 20 + k))
+            for k in range(4):
+                a.e(sdot(20 + k, 4 + k, 24 + 2 * k)); a.e(sdot(20 + k, 8 + k, 25 + 2 * k))
+            for k in range(4):
+                a.e(scvtf4s(20 + k, 20 + k))
+            for k in range(4):
+                a.e(fmla4s_e(16 + k, 20 + k, 0, k))
             a.e(subs_i(wQ, wQ, 1)); a.bcond(1, lb + "1q")
             a.label(lb + "1t")
             a.cbz(wT2, lb + "1e")

@@ -53,9 +53,9 @@
 
 ## Acik isler (2026-12-19 guncellendi)
 1. [TAMAMLANDI] Baslatilmamis paket hucresi zaten `0x77` (kod 7 = deger 0) ile baslatiliyor (`jytron.py` ve `jyc2.py`).
-2. [TAMAMLANDI - X86_64/EMU] Cekirdek genisletmesi + cok-token `matmul4s` (`B`-token agirlik/olcek paylasimi), sutun-ana seyrek `smatvec4s`, MoE `topk`/`topkf`/`matvec4e`, `65.536` dizi siniri kaldirildi (`x28` `mmap` arena, 1M eleman / 512 MB), `jypack.py` tek dosya W^X gomulu ELF ve `.jypkg` paketleyici, `--metrics` sayaci.
-   NOT: ARM64 BQ telefon uzerinde canli olcum henuz yeniden kosulmadi; bu calismadaki dogrulama `arac/arm64_emu.py` (gercek makine kodu emulasyonu) ve `x86_64` C/AVX2/NumPy uzerinden yapildi. Detaylar: `RAPOR_TR.md`.
+2. [TAMAMLANDI - CANLI ARM64 29/29 PASS] Cekirdek genisletmesi + cok-token `matmul4s` (`B`-token agirlik/olcek paylasimi + `ld2+uzp1+fcvtl+fmla4s_e` + 256 KB `mm_xbuf` L1D cakisma giderici), sutun-ana seyrek `smatvec4s` (8B `and7` denendi, %10.5 yavaslattigi icin geri alindi), MoE `topk`/`topkf`/`matvec4e`, `65.536` dizi siniri kaldirildi (`x28` `mmap` arena, 1M eleman / 512 MB), `jypack.py` tek dosya W^X gomulu ELF (459.776 B, 31.75 ms) ve `.jypkg` paketleyici, `--metrics` sayaci.
+   Canli `bq-uni-termux` (`6x A55 + 2x A75`): `t25` `mv_T1` `231.5 us` (`opt2` `208.4 us`), `hybrid` `225.2 us`, `mm_B8` `143.7 us/tok` (**5.76x** vs `numpy fp32`), `4096x4096` `mm_B4` `14.34 -> 3.43 ms/tok` (**4.18x** vs baseline, **4.56x** vs `numpy`), `4096x4096` `mm_B8_T2` (`cpu 6,7`) **`1.93 ms/tok`** (**8.10x** vs tek cekirdek `numpy`), `smatvec4s` %81 sifir `421.3 us` (`393.2 cpu`, **4.51x** vs `numpy`), `moe top2` **`4.34x`**. Detaylar: `RAPOR_TR.md`.
 3. [TAMAMLANDI] Sutun-ana seyrek cekirdek (`smatvec4s`, `disa_col.py`) + 500 adim sutun-ana QAT denemesi (`+0.0273 -> +0.0215 bpc`).
 4. [TAMAMLANDI] Ucli (`-1,0,+1`), 2-bit ve paylasimli olcek (`2-row`, `64-col`, `128-col`, `4-row`) 100.000 ornek degerlendirmesi.
-5. [ACIK] Gercek ARM64 BQ telefonda `arac/test_v2_kernels.py` karsiligi canli kosu, sutun-ana tam QAT egitimi, `jyc2.py`'ye float/vektor/2-satir shared-scale + `AVX-512`/`SDOT` dispatches eklenmesi.
+5. [ACIK] Sutun-ana tam QAT egitimi, `jyc2.py`'ye float/vektor/64-sutun shared-scale + `AVX-512` dispatches eklenmesi, buyuk DRAM modelde uctan uca ARM64 speculative dongusu.
 6. Yeni kod her zaman -7..+7 kuralina uymali (`15` ayrilmis gecersiz kod).
