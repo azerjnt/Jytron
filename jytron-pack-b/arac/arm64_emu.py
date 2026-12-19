@@ -401,6 +401,16 @@ class AArch64Emu:
             else:
                 self.x[rd] = res & MASK64
             return
+        # ADD / SUB extended register (SP, UXTX #0): 0x8B206000 / 0xCB206000
+        if (w & 0xFFE0FC00) in (0x8B206000, 0xCB206000):
+            rd = w & 0x1F
+            rn = (w >> 5) & 0x1F
+            rm = (w >> 16) & 0x1F
+            a = self.x[rn] if rn == 31 else self._gx(rn)
+            b = self._gx(rm)
+            res = ((a - b) if (w & 0x40000000) else (a + b)) & MASK64
+            self.x[rd] = res
+            return
         # ADD / SUB / SUBS / CMP (shifted register, 64-bit, shift=0)
         if (w & 0x9F20FC00) in (0x8B000000, 0xCB000000, 0xEB000000):
             rd = w & 0x1F
@@ -423,8 +433,8 @@ class AArch64Emu:
         if (w & 0xFFE0FC00) == 0x8A200000:
             self._sx(w & 0x1F, self._gx((w >> 5) & 0x1F) & (~self._gx((w >> 16) & 0x1F)))
             return
-        if (w & 0xFFFFFC00) in (0x92400000, 0x92400800, 0x92400C00, 0x92401000):
-            mask = {0x92400000: 1, 0x92400800: 7, 0x92400C00: 15, 0x92401000: 31}[w & 0xFFFFFC00]
+        if (w & 0xFFFFFC00) in (0x92400000, 0x92400800, 0x92400C00, 0x92401000, 0x92401400):
+            mask = {0x92400000: 1, 0x92400800: 7, 0x92400C00: 15, 0x92401000: 31, 0x92401400: 63}[w & 0xFFFFFC00]
             self._sx(w & 0x1F, self._gx((w >> 5) & 0x1F) & mask)
             return
         # UBFM (LSR / LSL immediate 64-bit)
@@ -680,6 +690,79 @@ class AArch64Emu:
             val = self.mem.read_bytes(self._gx(rn), 2)
             self.v[rt][:] = val * 8
             return
+        # Scalar FP f64 (double) ops
+        if (w & 0xFFE0FC00) in (0x1E600800, 0x1E601800, 0x1E602800, 0x1E603800):
+            rd, rn, rm = w & 0x1F, (w >> 5) & 0x1F, (w >> 16) & 0x1F
+            a = struct.unpack_from("<d", self.v[rn], 0)[0]
+            b = struct.unpack_from("<d", self.v[rm], 0)[0]
+            op = w & 0xFFE0FC00
+            if op == 0x1E600800: r = a * b
+            elif op == 0x1E601800:
+                if b == 0.0:
+                    r = math.copysign(math.inf, a) if a != 0.0 else math.nan
+                else:
+                    r = a / b
+            elif op == 0x1E602800: r = a + b
+            else: r = a - b
+            self.v[rd][:] = struct.pack("<d", r) + bytes(8)
+            return
+        if (w & 0xFFFFFC00) == 0x1E614000:  # fneg d
+            rd, rn = w & 0x1F, (w >> 5) & 0x1F
+            u = struct.unpack_from("<Q", self.v[rn], 0)[0] ^ (1 << 63)
+            self.v[rd][:] = struct.pack("<Q", u) + bytes(8)
+            return
+        if (w & 0xFFFFFC00) == 0x1E60C000:  # fabs d
+            rd, rn = w & 0x1F, (w >> 5) & 0x1F
+            u = struct.unpack_from("<Q", self.v[rn], 0)[0] & ((1 << 63) - 1)
+            self.v[rd][:] = struct.pack("<Q", u) + bytes(8)
+            return
+        if (w & 0xFFFFFC00) == 0x1E604000:  # fmov d, d
+            rd, rn = w & 0x1F, (w >> 5) & 0x1F
+            self.v[rd][:] = bytes(self.v[rn][:8]) + bytes(8)
+            return
+        if (w & 0xFFFFFC00) == 0x9E670000:  # fmov d, x
+            rd, rn = w & 0x1F, (w >> 5) & 0x1F
+            self.v[rd][:] = struct.pack("<Q", self._gx(rn)) + bytes(8)
+            return
+        if (w & 0xFFFFFC00) == 0x9E660000:  # fmov x, d
+            rd, rn = w & 0x1F, (w >> 5) & 0x1F
+            self._sx(rd, struct.unpack_from("<Q", self.v[rn], 0)[0])
+            return
+        if (w & 0xFFFFFC00) == 0x9E620000:  # scvtf d, x
+            rd, rn = w & 0x1F, (w >> 5) & 0x1F
+            self.v[rd][:] = struct.pack("<d", float(s64(self._gx(rn)))) + bytes(8)
+            return
+        if (w & 0xFFFFFC00) == 0x9E780000:  # fcvtzs x, d
+            rd, rn = w & 0x1F, (w >> 5) & 0x1F
+            d = struct.unpack_from("<d", self.v[rn], 0)[0]
+            if math.isnan(d): iv = 0
+            elif d >= float(2**63 - 1): iv = 2**63 - 1
+            elif d <= float(-(2**63)): iv = -(2**63)
+            else: iv = int(d)
+            self._sx(rd, iv & MASK64)
+            return
+        if (w & 0xFFFFFC00) == 0x9E600000:  # fcvtns x, d
+            rd, rn = w & 0x1F, (w >> 5) & 0x1F
+            d = struct.unpack_from("<d", self.v[rn], 0)[0]
+            if math.isnan(d): iv = 0
+            elif d >= float(2**63 - 1): iv = 2**63 - 1
+            elif d <= float(-(2**63)): iv = -(2**63)
+            else: iv = round(d)
+            self._sx(rd, iv & MASK64)
+            return
+        if (w & 0xFFE0FC00) == 0x1E602000 or (w & 0xFFFFFC00) == 0x1E602008:  # fcmp d, d / #0.0
+            rn = (w >> 5) & 0x1F
+            a = struct.unpack_from("<d", self.v[rn], 0)[0]
+            b = 0.0 if (w & 8) else struct.unpack_from("<d", self.v[(w >> 16) & 0x1F], 0)[0]
+            if math.isnan(a) or math.isnan(b):
+                self.N, self.Z, self.C, self.V = 0, 0, 1, 1
+            elif a == b:
+                self.N, self.Z, self.C, self.V = 0, 1, 1, 0
+            elif a < b:
+                self.N, self.Z, self.C, self.V = 1, 0, 0, 0
+            else:
+                self.N, self.Z, self.C, self.V = 0, 0, 1, 0
+            return
         # Scalar FP ops
         if (w & 0xFFE0FC00) in (0x1E200800, 0x1E201800, 0x1E202800, 0x1E203800, 0x1E204800, 0x1E205800):
             rd, rn, rm = w & 0x1F, (w >> 5) & 0x1F, (w >> 16) & 0x1F
@@ -824,7 +907,7 @@ class AArch64Emu:
             d, a, b = self._vf32(rd), self._vf32(rn), self._vf32(rm)
             self._set_vf32(rd, [math.fma(a[i], b[i], d[i]) if hasattr(math, "fma") else (d[i] + a[i] * b[i]) for i in range(4)])
             return
-        if (w & 0xFFD0F400) == 0x4F801000:  # fmla vd.4s, vn.4s, vm.s[idx]
+        if (w & 0xFFC0F400) == 0x4F801000:  # fmla vd.4s, vn.4s, vm.s[idx] (M=bit20 is Rm[4])
             rd, rn = w & 0x1F, (w >> 5) & 0x1F
             rm = (w >> 16) & 0x1F
             idx = (((w >> 11) & 1) << 1) | ((w >> 21) & 1)

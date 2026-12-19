@@ -103,7 +103,7 @@ def compile_code(code, funcs=None):
     a.link()
     return a.w
 
-def main():
+def main(compile_fn=None):
     if len(sys.argv) != 2:
         print("kullanim: python jyc.py dosya.jy")
         return
@@ -118,8 +118,9 @@ def main():
             sys.exit(f"Satir {no}: sozdizimi hatasi: {e}")
     if blocks:
         sys.exit("Hata: son ile kapatilmamis blok var")
+    fn = compile_code if compile_fn is None else compile_fn
     try:
-        words = compile_code(code, funcs)
+        words = fn(code, funcs)
     except ValueError as e:
         sys.exit(f"Derleme hatasi: {e}")
     out = os.path.splitext(sys.argv[1])[0]

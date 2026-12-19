@@ -40,6 +40,8 @@ def pidx(a, i, off):
 
 def ldr_x(t, n, m): return 0xF8607800 | (m << 16) | (n << 5) | t
 def str_x(t, n, m): return 0xF8207800 | (m << 16) | (n << 5) | t
+def ldr_x_b_tmp(t, n, m): return 0xF8606800 | (m << 16) | (n << 5) | t
+def str_x_b_tmp(t, n, m): return 0xF8206800 | (m << 16) | (n << 5) | t
 assert ldr_x(0, 1, 2) == 0xF8627820 and str_x(0, 1, 2) == 0xF8227820
 
 def tmp(vs):
@@ -120,6 +122,120 @@ def mov_s(d, n): return 0x1E204000 | (n << 5) | d
 def ldr_sb_r(t, n, m): return ldrsb_r(t, n, m)
 def fmov_sx(d, n): return 0x9E270000 | (n << 5) | d
 def scvtf_sx(d, n): return 0x9E220000 | (n << 5) | d
+def and63(d, n): return 0x92401400 | (n << 5) | d
+def fadd_d(d, n, m): return _fp(0x1E602800, d, n, m)
+def fsub_d(d, n, m): return _fp(0x1E603800, d, n, m)
+def fmul_d(d, n, m): return _fp(0x1E600800, d, n, m)
+def fdiv_d(d, n, m): return _fp(0x1E601800, d, n, m)
+def fneg_d(d, n): return _fp(0x1E614000, d, n)
+def fabs_d(d, n): return _fp(0x1E60C000, d, n)
+def fmov_dd(d, n): return _fp(0x1E604000, d, n)
+def fmov_dx(d, n): return _fp(0x9E670000, d, n)
+def fmov_xd(d, n): return _fp(0x9E660000, d, n)
+def scvtf_dx(d, n): return _fp(0x9E620000, d, n)
+def fcvtzs_xd(d, n): return _fp(0x9E780000, d, n)
+def fcvtns_xd(d, n): return _fp(0x9E600000, d, n)
+def fcmp_d(n, m): return 0x1E602000 | (m << 16) | (n << 5)
+def fcmp0_d(n): return 0x1E602008 | (n << 5)
+def add_sp_x(d, n, m): return 0x8B206000 | (m << 16) | (n << 5) | d
+def sub_sp_x(d, n, m): return 0xCB206000 | (m << 16) | (n << 5) | d
+def _sp_add(a, imm):
+    if imm == 0:
+        return
+    if imm <= 4000:
+        a.e(A.add_i(31, 31, imm))
+    else:
+        load_imm(a, 17, imm)
+        a.e(add_sp_x(31, 31, 17))
+def _sp_sub(a, imm):
+    if imm == 0:
+        return
+    if imm <= 4000:
+        a.e(A.sub_i(31, 31, imm))
+    else:
+        load_imm(a, 17, imm)
+        a.e(sub_sp_x(31, 31, 17))
+def _ldr_off(a, rt, base, off):
+    if 0 <= off <= 32760 and off % 8 == 0:
+        a.e(A.ldr(rt, base, off))
+    else:
+        load_imm(a, 17, off)
+        a.e(add_sp_x(17, base, 17) if base == 31 else A.add_r(17, base, 17))
+        a.e(A.ldr(rt, 17, 0))
+def _str_off(a, rt, base, off):
+    if 0 <= off <= 32760 and off % 8 == 0:
+        a.e(A.str_(rt, base, off))
+    else:
+        load_imm(a, 17, off)
+        a.e(add_sp_x(17, base, 17) if base == 31 else A.add_r(17, base, 17))
+        a.e(A.str_(rt, 17, 0))
+def print_float(a):
+    """Print IEEE-754 double in x0 as [-]int.frac\\n (6 decimal places, trailing zeros trimmed)."""
+    import struct as _st
+    a.label("print_float")
+    _sp_sub(a, 64)
+    a.e(A.add_i(9, 31, 63))
+    a.e(A.movz(10, 10)); a.e(A.strb(10, 9))
+    a.e(fmov_dx(0, 0))
+    # NaN check
+    a.e(A.movz(13, 0))
+    a.e(fcmp_d(0, 0)); a.bcond(6, "pf_nan")
+    # Extract sign bit
+    a.e(lsr_i(13, 0, 63))
+    a.e(fabs_d(0, 0))
+    # Guard huge values (> 1e15) -> print "inf\n"
+    lim_bits = _st.unpack("<Q", _st.pack("<d", 1e15))[0]
+    load_imm(a, 10, lim_bits); a.e(fmov_dx(1, 10))
+    a.e(fcmp_d(0, 1)); a.bcond(A.GT, "pf_inf")
+    # ip = trunc(x), frac = round((x - ip) * 1_000_000.0)
+    a.e(fcvtzs_xd(14, 0))       # ip
+    a.e(scvtf_dx(1, 14))
+    a.e(fsub_d(2, 0, 1))
+    mil_bits = _st.unpack("<Q", _st.pack("<d", 1000000.0))[0]
+    load_imm(a, 10, mil_bits); a.e(fmov_dx(3, 10))
+    a.e(fmul_d(2, 2, 3))
+    a.e(fcvtns_xd(15, 2))       # frac in 0..1000000
+    load_imm(a, 10, 1000000)
+    a.e(A.cmp_r(15, 10)); a.bcond(3, "pf_nc")
+    a.e(A.add_i(14, 14, 1)); a.e(A.movz(15, 0))
+    a.label("pf_nc")
+    # Format 6 fractional digits reversed from buf[62] backwards, trimming trailing zeros down to 1 digit
+    a.e(A.mov(12, 9)); a.e(A.movz(11, 10)); a.e(A.movz(16, 6)); a.e(A.movz(17, 0))
+    a.label("pf_fl")
+    a.e(A.udiv(1, 15, 11)); a.e(A.msub(2, 1, 11, 15)); a.e(A.mov(15, 1))
+    a.cbnz(17, "pf_em")
+    a.cbnz(2, "pf_em")
+    a.e(A.cmp_i(16, 1)); a.bcond(A.EQ, "pf_em")
+    a.b("pf_sk")
+    a.label("pf_em")
+    a.e(A.movz(17, 1))
+    a.e(A.add_i(2, 2, 48)); a.e(A.sub_i(12, 12, 1)); a.e(A.strb(2, 12))
+    a.label("pf_sk")
+    a.e(A.sub_i(16, 16, 1)); a.cbnz(16, "pf_fl")
+    # Decimal point '.'
+    a.e(A.movz(2, 46)); a.e(A.sub_i(12, 12, 1)); a.e(A.strb(2, 12))
+    # Format integer part ip (x14)
+    a.label("pf_il")
+    a.e(A.udiv(1, 14, 11)); a.e(A.msub(2, 1, 11, 14)); a.e(A.mov(14, 1))
+    a.e(A.add_i(2, 2, 48)); a.e(A.sub_i(12, 12, 1)); a.e(A.strb(2, 12))
+    a.cbnz(14, "pf_il")
+    a.cbz(13, "pf_ns")
+    a.e(A.movz(2, 45)); a.e(A.sub_i(12, 12, 1)); a.e(A.strb(2, 12))
+    a.label("pf_ns")
+    a.e(A.movz(0, 1)); a.e(A.mov(1, 12)); a.e(A.sub_r(2, 9, 12)); a.e(A.add_i(2, 2, 1))
+    a.e(A.movz(8, 64)); a.e(A.SVC)
+    _sp_add(a, 64); a.e(A.RET)
+    a.label("pf_nan")
+    a.e(A.movz(2, 110)); a.e(A.sub_i(12, 9, 1)); a.e(A.strb(2, 12))
+    a.e(A.movz(2, 97)); a.e(A.sub_i(12, 12, 1)); a.e(A.strb(2, 12))
+    a.e(A.movz(2, 110)); a.e(A.sub_i(12, 12, 1)); a.e(A.strb(2, 12))
+    a.b("pf_ns")
+    a.label("pf_inf")
+    a.e(A.mov(12, 9))
+    a.e(A.movz(2, 102)); a.e(A.sub_i(12, 12, 1)); a.e(A.strb(2, 12))
+    a.e(A.movz(2, 110)); a.e(A.sub_i(12, 12, 1)); a.e(A.strb(2, 12))
+    a.e(A.movz(2, 105)); a.e(A.sub_i(12, 12, 1)); a.e(A.strb(2, 12))
+    a.b("pf_ns")
 def abase(a, off):
     # All arrays (`dizi`) live in the RW mmap arena anchored at x28 (no stack overflow risk).
     load_imm(a, 9, off)
@@ -134,8 +250,6 @@ def compile_code(code, funcs=None, embed=None):
     for fname, (entry, params) in funcs.items():
         if not isinstance(entry, int) or entry <= 0 or entry >= len(code):
             raise ValueError(f"fn '{fname}': invalid entry")
-        if len(params) > 8:
-            raise ValueError(f"fn '{fname}': native ABI supports at most 8 parameters")
         if len(set(params)) != len(params):
             raise ValueError(f"fn '{fname}': duplicate parameters")
         skip_op, end = code[entry - 1]
@@ -173,8 +287,6 @@ def compile_code(code, funcs=None, embed=None):
         lreg = {n: 20 + i for i, n in enumerate(local_names[:NREG])}
         lmem = {n: 80 + 8 * i for i, n in enumerate(local_names[NREG:])}
         frame_size = (80 + 8 * len(lmem) + 15) // 16 * 16
-        if frame_size > 4000:
-            raise ValueError(f"fn '{fname}': local frame exceeds 4000 bytes")
         fn_scopes[fname] = {"locals": local_names, "reg": lreg, "mem": lmem,
                             "params": params, "frame": frame_size}
     def validate_local_reads(fname, info, scope):
@@ -249,8 +361,14 @@ def compile_code(code, funcs=None, embed=None):
     mm_xbuf_bytes = 262144
     sp_acc = None
     sp_acc_len = 0
+    vec_cur = None
+    vec_heap = None
+    vec_heap_bytes = 1048576
+    expr_spill = None
     needs_tab = any(op in (J.NOKTA4, J.MATVEC4, J.MATMUL4, J.SMATVEC4, J.MATVEC4E) for op, arg in code)
     needs_syn = any(op in (J.MATVEC4, J.MATMUL4, J.MATVEC4E) for op, arg in code)
+    needs_vec = any(op == J.VEC for op, arg in code)
+    needs_spill = any(op == J.CALL and arg[1] > 7 for op, arg in code)
     if needs_tab:
         tabo = pt
         pt += 16
@@ -267,6 +385,16 @@ def compile_code(code, funcs=None, embed=None):
                 sp_acc_len = max(sp_acc_len, arr[arg[3]][1])
         sp_acc = pt
         pt += (sp_acc_len * 4 + 15) // 16 * 16
+    if needs_vec:
+        pt = (pt + 15) & ~15
+        vec_cur = pt
+        pt += 16
+        vec_heap = pt
+        pt += vec_heap_bytes
+    if needs_spill:
+        pt = (pt + 15) & ~15
+        expr_spill = pt
+        pt += 512
     strs = {}
     for op, arg in code:
         if op == J.PRINTS and arg not in strs:
@@ -276,20 +404,13 @@ def compile_code(code, funcs=None, embed=None):
     if pt > 512 * 1024 * 1024:
         raise ValueError("toplam bellek alani 512 MB sinirini asiyor")
     frame = (varb + 15) // 16 * 16
-    if varb > 4000:
-        raise ValueError("cok fazla degisken")
     a = A.Asm()
-    if frame:
-        if frame <= 4000:
-            a.e(A.sub_i(31, 31, frame))
-        else:
-            load_imm(a, 17, frame)
-            a.e(A.add_i(16, 31, 0)); a.e(A.sub_r(16, 16, 17)); a.e(A.add_i(31, 16, 0))
+    _sp_sub(a, frame)
     a.e(A.add_i(19, 31, 0))
     for r in reg.values():
         a.e(A.movz(r, 0))
     for off in mem.values():
-        a.e(A.str_(31, 19, off))
+        _str_off(a, 31, 19, off)
     # Arrays (`dizi`) live in MAP_ANONYMOUS mmap memory, which Linux zero-initializes.
     if pt:
         load_imm(a, 1, pt)
@@ -297,6 +418,12 @@ def compile_code(code, funcs=None, embed=None):
         a.e(movn0(4)); a.e(A.movz(5, 0)); a.e(A.movz(8, 222)); a.e(A.SVC)
         a.e(A.cmp_i(0, 0)); a.bcond(4, "mfail")
         a.e(A.mov(28, 0))
+        if vec_cur is not None:
+            load_imm(a, 9, vec_cur); a.e(A.add_r(9, 9, 28))
+            load_imm(a, 10, vec_heap); a.e(A.add_r(10, 10, 28))
+            a.e(str_o(10, 9, 0))
+            load_imm(a, 10, vec_heap + vec_heap_bytes); a.e(A.add_r(10, 10, 28))
+            a.e(str_o(10, 9, 8))
         # Initialize every logical packed cell to zero (code 7 in each nibble).
         # Fill full words first, then the exact byte tail; payload loads overwrite this later.
         for nm, (off, n) in pks.items():
@@ -326,32 +453,200 @@ def compile_code(code, funcs=None, embed=None):
             Y.init(a, ykl)
         for txt, off in strs.items():
             Y.put(a, off, txt.encode())
-    vs = []
+    # Static value-type inference ("i" | "f" | "vi" | "vf") for native f64, vectors, and print_float.
+    # Pure integer programs stay strictly "i" with zero overhead or behavior change.
+    import struct as _struct
+    needs_fprint = False
+    g_types = {n: "i" for n in global_names}
+    fn_ptypes = {fn: ["i"] * len(info["params"]) for fn, info in functions.items()}
+    fn_rtypes = {fn: "i" for fn in functions}
+    fn_ltypes = {fn: {n: "i" for n in sc["locals"]} for fn, sc in fn_scopes.items()}
+    def _join_t(t1, t2):
+        if t1 == t2: return t1
+        if t1 in ("i", "f") and t2 in ("i", "f"): return "f"
+        if t1 in ("vi", "vf") and t2 in ("vi", "vf"): return "vf"
+        if t1 in ("vi", "vf") and t2 in ("i", "f"): return "vf" if (t1 == "vf" or t2 == "f") else "vi"
+        if t2 in ("vi", "vf") and t1 in ("i", "f"): return "vf" if (t2 == "vf" or t1 == "f") else "vi"
+        return t2
     fn_start = {info["entry"]: name for name, info in functions.items()}
     fn_end = {info["end"]: name for name, info in functions.items()}
+    def _infer_pass():
+        changed = False
+        cur_f = None
+        ts = []
+        for idx_i, (op, arg) in enumerate(code):
+            if idx_i in fn_end:
+                cur_f = None; ts = []
+            if idx_i in fn_start:
+                cur_f = fn_start[idx_i]; ts = []
+                for pi, pn in enumerate(fn_scopes[cur_f]["params"]):
+                    if fn_ltypes[cur_f][pn] != fn_ptypes[cur_f][pi]:
+                        fn_ltypes[cur_f][pn] = _join_t(fn_ltypes[cur_f][pn], fn_ptypes[cur_f][pi])
+                        changed = True
+            if op == J.PUSH:
+                ts.append("f" if isinstance(arg, float) else "i")
+            elif op == J.LOAD:
+                if cur_f is not None and arg in fn_ltypes[cur_f]:
+                    ts.append(fn_ltypes[cur_f][arg])
+                else:
+                    ts.append(g_types.get(arg, "i"))
+            elif op == J.STORE:
+                t = ts.pop() if ts else "i"
+                if cur_f is not None and arg in fn_ltypes[cur_f]:
+                    nt = _join_t(fn_ltypes[cur_f][arg], t)
+                    if nt != fn_ltypes[cur_f][arg]:
+                        fn_ltypes[cur_f][arg] = nt; changed = True
+                elif arg in g_types:
+                    nt = _join_t(g_types[arg], t)
+                    if nt != g_types[arg]:
+                        g_types[arg] = nt; changed = True
+            elif op == J.VEC:
+                cnt = arg
+                ets = ts[-cnt:] if cnt else []
+                if cnt: ts = ts[:-cnt]
+                ts.append("vf" if any(x == "f" for x in ets) else "vi")
+            elif op in BIN:
+                tb = ts.pop() if ts else "i"
+                ta = ts.pop() if ts else "i"
+                ts.append(_join_t(ta, tb))
+            elif op == J.NEG:
+                ta = ts.pop() if ts else "i"
+                ts.append(ta)
+            elif op in CMP:
+                if ts: ts.pop()
+                if ts: ts.pop()
+                ts.append("i")
+            elif op == J.ALOAD:
+                if ts: ts.pop()
+                if arg in pks or arg in i8m or arg in arr:
+                    ts.append("i")
+                else:
+                    vt = (fn_ltypes[cur_f].get(arg) if cur_f is not None else None) or g_types.get(arg, "vi")
+                    ts.append("f" if vt == "vf" else "i")
+            elif op == J.ASTORE:
+                if ts: ts.pop()
+                if ts: ts.pop()
+            elif op == J.CALL:
+                fn, argc = arg
+                ats = ts[-argc:] if argc else []
+                if argc: ts = ts[:-argc]
+                if fn == "float":
+                    ts.append("f")
+                elif fn in ("int", "uzunluk"):
+                    ts.append("i")
+                elif fn == "topla":
+                    ts.append("f" if (ats and ats[0] == "vf") else "i")
+                elif fn == "nokta":
+                    ts.append("f" if any(x in ("vf", "f") for x in ats) else "i")
+                elif fn in functions:
+                    for pi in range(min(argc, len(fn_ptypes[fn]))):
+                        nt = _join_t(fn_ptypes[fn][pi], ats[pi])
+                        if nt != fn_ptypes[fn][pi]:
+                            fn_ptypes[fn][pi] = nt; changed = True
+                    ts.append(fn_rtypes[fn])
+                else:
+                    ts.append("i")
+            elif op == J.RET:
+                rt = ts.pop() if ts else "i"
+                if cur_f is not None:
+                    nt = _join_t(fn_rtypes[cur_f], rt)
+                    if nt != fn_rtypes[cur_f]:
+                        fn_rtypes[cur_f] = nt; changed = True
+            elif op == J.NOKTA4:
+                for _ in range(3):
+                    if ts: ts.pop()
+                ts.append("i")
+            elif op in (J.MATVEC4, J.SMATVEC4, J.TOPK):
+                cnt = 3 if op == J.MATVEC4 else 2
+                for _ in range(cnt):
+                    if ts: ts.pop()
+            elif op in (J.MATMUL4, J.MATVEC4E):
+                for _ in range(4):
+                    if ts: ts.pop()
+            elif op in (J.KATMAN4F, J.KAT2):
+                if ts: ts.pop()
+            elif op in (J.JZ, J.PRINT, J.PUTB):
+                if ts: ts.pop()
+            elif op in (J.JMP, J.DIM, J.PDIM, J.I8DIM, J.YUKLE, J.PRINTS):
+                if op == J.JMP: ts = []
+        return changed
+    for _ in range(8):
+        if not _infer_pass():
+            break
+    needs_fprint = (
+        any(op == J.PUSH and isinstance(arg, float) for op, arg in code)
+        or any(op == J.CALL and arg[0] == "float" for op, arg in code)
+    )
+    vs = []
+    vtypes = []
     current_fn = None
+    def _var_type_of(name):
+        if current_fn is not None and name in fn_ltypes[current_fn]:
+            return fn_ltypes[current_fn][name]
+        return g_types.get(name, "i")
+    def _spill_addr(slot, scratch=14):
+        load_imm(a, scratch, expr_spill + 8 * slot)
+        a.e(A.add_r(scratch, scratch, 28))
+    def _alloc_tmp():
+        for r in range(8):
+            if r not in vs:
+                return r
+        if expr_spill is None:
+            raise ValueError("ifade cok karmasik")
+        used = {x[1] for x in vs if isinstance(x, tuple)}
+        slot = next((s for s in range(64) if s not in used), None)
+        if slot is None:
+            raise ValueError("ifade cok karmasik")
+        for idx, x in enumerate(vs):
+            if isinstance(x, int) and 0 <= x < 8:
+                _spill_addr(slot, 14)
+                a.e(str_o(x, 14, 0))
+                vs[idx] = ("sp", slot)
+                return x
+        raise ValueError("ifade cok karmasik")
+    def _emit_to_f64_reg(dreg, gpr, ttag):
+        if ttag == "f":
+            a.e(fmov_dx(dreg, gpr))
+        else:
+            a.e(scvtf_dx(dreg, gpr))
+    def _emit_vec_alloc(len_reg, etype_imm):
+        # Allocates (len + 2)*8 bytes from vec_heap, writes [len, etype], returns ptr in x16.
+        a.e(A.add_i(14, len_reg, 2)); a.e(lsl_i(14, 14, 3))
+        load_imm(a, 13, vec_cur); a.e(A.add_r(13, 13, 28))
+        a.e(ldr_o(16, 13, 0))
+        a.e(ldr_o(15, 13, 8))
+        a.e(A.add_r(17, 16, 14))
+        a.e(A.cmp_r(17, 15)); a.bcond(8, "oob")
+        a.e(str_o(17, 13, 0))
+        a.e(str_o(len_reg, 16, 0))
+        a.e(A.movz(17, etype_imm)); a.e(str_o(17, 16, 8))
     def enter_function(name):
         scope = fn_scopes[name]; frame_size = scope["frame"]
-        a.e(A.sub_i(31, 31, frame_size))
+        _sp_sub(a, frame_size)
         for k, r in enumerate(range(20, 28)):
-            a.e(A.str_(r, 31, 8 * k))
-        a.e(A.str_(29, 31, 64)); a.e(A.str_(30, 31, 72))
+            _str_off(a, r, 31, 8 * k)
+        _str_off(a, 29, 31, 64); _str_off(a, 30, 31, 72)
         a.e(A.add_i(29, 31, 0))
         for k, param in enumerate(scope["params"]):
+            if k < 8:
+                src = k
+            else:
+                _ldr_off(a, 16, 29, frame_size + 8 * (k - 8))
+                src = 16
             if param in scope["reg"]:
                 dst = scope["reg"][param]
-                if dst != k: a.e(A.mov(dst, k))
+                if dst != src: a.e(A.mov(dst, src))
             else:
-                a.e(A.str_(k, 29, scope["mem"][param]))
-        params_set=set(scope["params"])
+                _str_off(a, src, 29, scope["mem"][param])
+        params_set = set(scope["params"])
         for local in scope["locals"]:
             if local in params_set: continue
-            if local in mem: a.e(A.ldr(16, 19, mem[local]))
+            if local in mem: _ldr_off(a, 16, 19, mem[local])
             else: a.e(A.movz(16, 0))
             if local in scope["reg"]:
                 if scope["reg"][local] != 16: a.e(A.mov(scope["reg"][local], 16))
             else:
-                a.e(A.str_(16, 29, scope["mem"][local]))
+                _str_off(a, 16, 29, scope["mem"][local])
     for i, (op, arg) in enumerate(code):
         if i in fn_end:
             if current_fn != fn_end[i] or vs:
@@ -365,65 +660,138 @@ def compile_code(code, funcs=None, embed=None):
             enter_function(current_fn)
         a.label(f"b{i}")
         if op == J.PUSH:
-            if not isinstance(arg, int) or arg >= 2 ** 63:
-                raise ValueError("su an sadece tam sayilar destekleniyor")
-            d = tmp(vs)
-            load_imm(a, d, arg)
-            vs.append(d)
+            d = _alloc_tmp()
+            if isinstance(arg, float):
+                bits = _struct.unpack("<Q", _struct.pack("<d", arg))[0]
+                load_imm(a, d, bits)
+                vs.append(d); vtypes.append("f")
+            elif isinstance(arg, int) and -2**63 <= arg < 2**63:
+                load_imm(a, d, arg & ((1 << 64) - 1))
+                vs.append(d); vtypes.append("i")
+            else:
+                raise ValueError("desteklenmeyen sabit: " + repr(arg))
         elif op == J.LOAD:
+            vt = _var_type_of(arg)
             if current_fn is not None:
                 scope = fn_scopes[current_fn]
                 if arg in scope["reg"]:
-                    vs.append(scope["reg"][arg])
+                    vs.append(scope["reg"][arg]); vtypes.append(vt)
                 elif arg in scope["mem"]:
-                    d = tmp(vs); a.e(A.ldr(d, 29, scope["mem"][arg])); vs.append(d)
+                    d = _alloc_tmp(); _ldr_off(a, d, 29, scope["mem"][arg]); vs.append(d); vtypes.append(vt)
                 elif arg in mem:
-                    d = tmp(vs); a.e(A.ldr(d, 19, mem[arg])); vs.append(d)
+                    d = _alloc_tmp(); _ldr_off(a, d, 19, mem[arg]); vs.append(d); vtypes.append(vt)
                 else:
                     raise ValueError(f"'{arg}' tanimli degil")
             elif arg in reg:
-                vs.append(reg[arg])
+                vs.append(reg[arg]); vtypes.append(vt)
             elif arg in mem:
-                d = tmp(vs); a.e(A.ldr(d, 19, mem[arg])); vs.append(d)
+                d = _alloc_tmp(); _ldr_off(a, d, 19, mem[arg]); vs.append(d); vtypes.append(vt)
             else:
                 raise ValueError(f"'{arg}' tanimli degil")
         elif op == J.STORE:
             r = vs.pop()
+            rt = vtypes.pop()
+            vt = _var_type_of(arg)
+            if vt == "f" and rt == "i":
+                a.e(scvtf_dx(0, r)); a.e(fmov_xd(16, 0)); r = 16
             if current_fn is not None:
                 scope = fn_scopes[current_fn]
                 if arg in scope["reg"]:
                     if r != scope["reg"][arg]: a.e(A.mov(scope["reg"][arg], r))
                 elif arg in scope["mem"]:
-                    a.e(A.str_(r, 29, scope["mem"][arg]))
+                    _str_off(a, r, 29, scope["mem"][arg])
                 else:
                     raise ValueError(f"fn '{current_fn}': local '{arg}' missing")
             elif arg in reg:
                 if r != reg[arg]: a.e(A.mov(reg[arg], r))
             elif arg in mem:
-                a.e(A.str_(r, 19, mem[arg]))
+                _str_off(a, r, 19, mem[arg])
             else:
                 raise ValueError(f"'{arg}' tanimli degil")
+        elif op == J.VEC:
+            cnt = arg
+            if cnt > len(vs):
+                raise ValueError("ic hata: vektor arguman yetersiz")
+            elems = vs[-cnt:] if cnt else []
+            ets = vtypes[-cnt:] if cnt else []
+            if cnt:
+                vs = vs[:-cnt]; vtypes = vtypes[:-cnt]
+            is_flt = any(t == "f" for t in ets)
+            a.e(A.movz(12, cnt))
+            _emit_vec_alloc(12, 1 if is_flt else 0)
+            for k, (er, et) in enumerate(zip(elems, ets)):
+                if is_flt and et == "i":
+                    a.e(scvtf_dx(0, er)); a.e(fmov_xd(14, 0)); a.e(str_o(14, 16, 16 + 8 * k))
+                else:
+                    a.e(str_o(er, 16, 16 + 8 * k))
+            d = tmp(vs); a.e(A.mov(d, 16))
+            vs.append(d); vtypes.append("vf" if is_flt else "vi")
         elif op in BIN:
-            y = vs.pop()
-            x = vs.pop()
+            y = vs.pop(); ty = vtypes.pop()
+            x = vs.pop(); tx = vtypes.pop()
             d = tmp(vs)
-            if op == J.DIV: a.cbz(y, "oob")
-            a.e(BIN[op](d, x, y))
-            vs.append(d)
+            if tx in ("vi", "vf") or ty in ("vi", "vf"):
+                if vec_cur is None:
+                    raise ValueError("vektor aritmetigi icin vektor tanimi gerekli")
+                lbv = "vb" + str(len(a.w))
+                out_f = (tx == "vf" or ty == "vf" or tx == "f" or ty == "f")
+                # Load vector length into x12; check matching lengths if both are vectors.
+                if tx in ("vi", "vf") and ty in ("vi", "vf"):
+                    a.e(ldr_o(12, x, 0)); a.e(ldr_o(14, y, 0))
+                    a.e(A.cmp_r(12, 14)); a.bcond(A.NE, "oob")
+                elif tx in ("vi", "vf"):
+                    a.e(ldr_o(12, x, 0))
+                else:
+                    a.e(ldr_o(12, y, 0))
+                # Save x, y, len before _emit_vec_alloc (uses x13..x17)
+                _sp_sub(a, 32); _str_off(a, x, 31, 0); _str_off(a, y, 31, 8); _str_off(a, 12, 31, 16)
+                _emit_vec_alloc(12, 1 if out_f else 0)
+                _ldr_off(a, 9, 31, 0); _ldr_off(a, 10, 31, 8); _ldr_off(a, 12, 31, 16); _sp_add(a, 32)
+                a.e(A.mov(11, 16)); a.e(A.movz(13, 0))
+                a.label(lbv)
+                a.e(A.cmp_r(13, 12)); a.bcond(2, lbv + "e")
+                a.e(lsl_i(14, 13, 3)); a.e(A.add_i(14, 14, 16))
+                if tx in ("vi", "vf"): a.e(ldr_x_b_tmp(15, 9, 14))
+                else: a.e(A.mov(15, 9))
+                if ty in ("vi", "vf"): a.e(ldr_x_b_tmp(17, 10, 14))
+                else: a.e(A.mov(17, 10))
+                if out_f:
+                    _emit_to_f64_reg(0, 15, "f" if tx in ("f", "vf") else "i")
+                    _emit_to_f64_reg(1, 17, "f" if ty in ("f", "vf") else "i")
+                    fop = {J.ADD: fadd_d, J.SUB: fsub_d, J.MUL: fmul_d, J.DIV: fdiv_d}[op]
+                    a.e(fop(0, 0, 1)); a.e(fmov_xd(15, 0))
+                else:
+                    if op == J.DIV: a.cbz(17, "oob")
+                    a.e(BIN[op](15, 15, 17))
+                a.e(str_x_b_tmp(15, 11, 14))
+                a.e(A.add_i(13, 13, 1)); a.b(lbv)
+                a.label(lbv + "e")
+                a.e(A.mov(d, 11)); vs.append(d); vtypes.append("vf" if out_f else "vi")
+            elif tx == "f" or ty == "f":
+                _emit_to_f64_reg(0, x, tx)
+                _emit_to_f64_reg(1, y, ty)
+                fop = {J.ADD: fadd_d, J.SUB: fsub_d, J.MUL: fmul_d, J.DIV: fdiv_d}[op]
+                a.e(fop(0, 0, 1))
+                a.e(fmov_xd(d, 0))
+                vs.append(d); vtypes.append("f")
+            else:
+                if op == J.DIV: a.cbz(y, "oob")
+                a.e(BIN[op](d, x, y))
+                vs.append(d); vtypes.append("i")
         elif op in (J.DIM, J.PDIM, J.I8DIM):
             pass
         elif op == J.ALOAD and arg in i8m:
-            i = vs.pop()
+            i = vs.pop(); vtypes.pop()
             off, n = i8m[arg]
             load_imm(a, 12, n)
             a.e(A.cmp_r(i, 12)); a.bcond(2, "oob")
             load_imm(a, 14, off); a.e(A.add_r(14, 14, 28))
             d = tmp(vs)
             a.e(ldrsb_r(d, 14, i))
-            vs.append(d)
+            vs.append(d); vtypes.append("i")
         elif op == J.ASTORE and arg in i8m:
-            v = vs.pop()
-            i = vs.pop()
+            v = vs.pop(); vtypes.pop()
+            i = vs.pop(); vtypes.pop()
             off, n = i8m[arg]
             load_imm(a, 12, n)
             a.e(A.cmp_r(i, 12)); a.bcond(2, "oob")
@@ -434,7 +802,7 @@ def compile_code(code, funcs=None, embed=None):
             y, bi, sx, xo = arg
             if y not in arr or bi not in arr or sx not in arr or xo not in i8m:
                 raise ValueError("katman4f(dizi, dizi, dizi, int8, R) bekleniyordu")
-            rr = vs.pop()
+            rr = vs.pop(); vtypes.pop()
             if vs:
                 raise ValueError("ifade cok karmasik")
             offy, ny = arr[y]
@@ -519,7 +887,7 @@ def compile_code(code, funcs=None, embed=None):
             y, bi, sx, lg = arg[1:]
             if y not in arr or bi not in arr or sx not in arr or lg not in arr:
                 raise ValueError("cikti4f(dizi, dizi, dizi, dizi, R) bekleniyordu")
-            rr = vs.pop()
+            rr = vs.pop(); vtypes.pop()
             if vs:
                 raise ValueError("ifade cok karmasik")
             offy, ny = arr[y]
@@ -551,14 +919,15 @@ def compile_code(code, funcs=None, embed=None):
             a.e(A.add_i(o, o, 8)); a.e(A.cmp_r(o, lim)); a.bcond(3, lb + "L")
         elif op in (J.MATVEC4, J.MATVEC4E):
             if op == J.MATVEC4E:
-                w, x, sc, y = arg
+                w, x, sc, y = arg[:4]
+                s64 = "64" in arg[4:]
                 if w not in pks or x not in i8m or sc not in arr or y not in arr:
                     raise ValueError("matvec4e(paket, int8, dizi, dizi, R, K, eid, ne) bekleniyordu")
                 flt, prs = True, True
-                ne_r = vs.pop()
-                eid_r = vs.pop()
-                kk = vs.pop()
-                rr = vs.pop()
+                ne_r = vs.pop(); vtypes.pop()
+                eid_r = vs.pop(); vtypes.pop()
+                kk = vs.pop(); vtypes.pop()
+                rr = vs.pop(); vtypes.pop()
                 if vs:
                     raise ValueError("ifade cok karmasik")
                 busy = (rr, kk, eid_r, ne_r)
@@ -574,7 +943,7 @@ def compile_code(code, funcs=None, embed=None):
                 a.cbz(rr, "oob")
                 load_imm(a, t1, min(ny, 1048576)); a.e(A.cmp_r(rr, t1)); a.bcond(8, "oob")
                 a.cbz(kk, "oob")
-                a.e(and31(t1, kk)); a.cbnz(t1, "oob")
+                a.e((and63 if s64 else and31)(t1, kk)); a.cbnz(t1, "oob")
                 load_imm(a, t1, min(nx, 1048576)); a.e(A.cmp_r(kk, t1)); a.bcond(8, "oob")
                 a.e(umulh(t2, rr, kk)); a.cbnz(t2, "oob")
                 a.e(mul_x(t1, rr, kk))
@@ -582,12 +951,12 @@ def compile_code(code, funcs=None, embed=None):
                 a.e(umulh(t2, t1, ne_r)); a.cbnz(t2, "oob")
                 a.e(mul_x(t2, t1, ne_r))
                 load_imm(a, g, nw); a.e(A.cmp_r(t2, g)); a.bcond(8, "oob")
-                a.e(lsr_i(t2, t2, 5))
+                a.e(lsr_i(t2, t2, 6 if s64 else 5))
                 load_imm(a, g, ns); a.e(A.cmp_r(t2, g)); a.bcond(8, "oob")
                 load_imm(a, rw, offw); a.e(A.add_r(rw, rw, 28))
                 a.e(mul_x(t2, eid_r, t1)); a.e(lsr_i(t2, t2, 1)); a.e(A.add_r(rw, rw, t2))
                 load_imm(a, rs, offs); a.e(A.add_r(rs, rs, 28))
-                a.e(mul_x(t2, eid_r, t1)); a.e(lsr_i(t2, t2, 5)); a.e(lsl_i(t2, t2, 3)); a.e(A.add_r(rs, rs, t2))
+                a.e(mul_x(t2, eid_r, t1)); a.e(lsr_i(t2, t2, 6 if s64 else 5)); a.e(lsl_i(t2, t2, 3)); a.e(A.add_r(rs, rs, t2))
                 load_imm(a, rx, offx); a.e(A.add_r(rx, rx, 28))
                 load_imm(a, ry, offy); a.e(A.add_r(ry, ry, 28))
                 load_imm(a, sy, syn); a.e(A.add_r(sy, sy, 28))
@@ -597,12 +966,15 @@ def compile_code(code, funcs=None, embed=None):
                 a.bl(lb + "w")
                 a.b(lb + "z")
             else:
-                flt = len(arg) > 4; prs = len(arg) > 5; w, x, sc, y = arg[:4]
+                tags = set(arg[4:])
+                flt = "f" in tags; prs = "s" in tags; s64 = "64" in tags
+                blk = 64 if s64 else 32
+                w, x, sc, y = arg[:4]
                 if w not in pks or x not in i8m or sc not in arr or y not in arr:
                     raise ValueError("matvec4(paket, int8, dizi, dizi, R, K) bekleniyordu")
-                tt = vs.pop()
-                kk = vs.pop()
-                rr = vs.pop()
+                tt = vs.pop(); vtypes.pop()
+                kk = vs.pop(); vtypes.pop()
+                rr = vs.pop(); vtypes.pop()
                 if vs:
                     raise ValueError("ifade cok karmasik")
                 offw, nw = pks[w]
@@ -612,18 +984,24 @@ def compile_code(code, funcs=None, embed=None):
                 fr = [9, 10, 11, 12, 13, 14, 15] + [q for q in range(8) if q not in (tt, kk, rr)]
                 rw, rx, rs, ry, sy, t1, t2, g = fr[:8]
                 lb = "mv" + str(len(a.w))
-                a.cbz(tt, "oob"); a.e(A.cmp_i(tt, 8)); a.bcond(8, "oob")
+                a.e(A.cmp_i(tt, 8)); a.bcond(8, "oob")
                 a.cbz(rr, "oob")
                 load_imm(a, t1, min(ny, 1048576)); a.e(A.cmp_r(rr, t1)); a.bcond(8, "oob")
                 a.cbz(kk, "oob")
-                a.e(and31(t1, kk)); a.cbnz(t1, "oob")
-                load_imm(a, t1, min(nx, 1048576, ns * 32)); a.e(A.cmp_r(kk, t1)); a.bcond(8, "oob")
+                a.e((and63 if s64 else and31)(t1, kk)); a.cbnz(t1, "oob")
+                load_imm(a, t1, min(nx, 1048576, ns * blk)); a.e(A.cmp_r(kk, t1)); a.bcond(8, "oob")
                 a.e(umulh(t2, rr, kk)); a.cbnz(t2, "oob")
                 a.e(mul_x(t1, rr, kk))
                 load_imm(a, t2, 0x7FFFFFFF); a.e(A.cmp_r(t1, t2)); a.bcond(8, "oob")
                 load_imm(a, t2, nw); a.e(A.cmp_r(t1, t2)); a.bcond(8, "oob")
                 if prs:
-                    load_imm(a, t2, 32 * ns); a.e(A.cmp_r(t1, t2)); a.bcond(8, "oob")
+                    load_imm(a, t2, blk * ns); a.e(A.cmp_r(t1, t2)); a.bcond(8, "oob")
+                # Auto-thread heuristic when T == 0: avoid futex cliff on small models (<8M MACs -> T=1, else T=2).
+                a.cbnz(tt, lb + "th")
+                load_imm(a, t2, 8000000); a.e(A.cmp_r(t1, t2))
+                a.e(A.movz(tt, 1)); a.bcond(3, lb + "th")
+                a.e(A.movz(tt, 2))
+                a.label(lb + "th")
                 load_imm(a, rw, offw); a.e(A.add_r(rw, rw, 28))
                 load_imm(a, rx, offx); a.e(A.add_r(rx, rx, 28))
                 load_imm(a, rs, offs); a.e(A.add_r(rs, rs, 28))
@@ -690,15 +1068,24 @@ def compile_code(code, funcs=None, embed=None):
             a.e(mul_x(wT1, wO, wK)); a.e(lsr_i(wT1, wT1, 1)); a.e(ldr_o(wW, wS, 8)); a.e(A.add_r(wW, wW, wT1))
             a.e(lsl_i(wT1, wO, 3)); a.e(ldr_o(wD, wS, 32)); a.e(A.add_r(wD, wD, wT1))
             if prs:
-                a.e(ldr_o(wB, wS, 24)); a.e(mul_x(wT1, wO, wN)); a.e(lsl_i(wT1, wT1, 3)); a.e(A.add_r(wB, wB, wT1))
+                a.e(ldr_o(wB, wS, 24))
+                if s64:
+                    a.e(lsr_i(wT1, wK, 6)); a.e(mul_x(wT1, wO, wT1))
+                else:
+                    a.e(mul_x(wT1, wO, wN))
+                a.e(lsl_i(wT1, wT1, 3)); a.e(A.add_r(wB, wB, wT1))
             if flt:
-                # 2-row tiled SIMD kernel: load 64B of activations ONCE for 2 rows, batch 4 f16 scales with ld2+uzp1+fcvtl, fuse fmla4s_e.
+                # 2-row tiled SIMD kernel: load 64B of activations ONCE for 2 rows; s64 halves scale loads & bytes.
                 a.label(lb + "r2")
                 a.e(A.cmp_i(wC, 2)); a.bcond(3, lb + "r1ck")
                 a.e(lsr_i(wT1, wK, 1)); a.e(A.add_r(wW1, wW, wT1))
                 a.e(A.mov(wA, wX)); a.e(A.mov(wP, wB))
                 if prs:
-                    a.e(lsl_i(wT1, wN, 3)); a.e(A.add_r(wP1, wB, wT1))
+                    if s64:
+                        a.e(lsr_i(wT1, wK, 6)); a.e(lsl_i(wT1, wT1, 3))
+                    else:
+                        a.e(lsl_i(wT1, wN, 3))
+                    a.e(A.add_r(wP1, wB, wT1))
                 a.e(lsr_i(wQ, wN, 2))
                 a.e(lsl_i(wT2, wQ, 2)); a.e(A.sub_r(wT2, wN, wT2))
                 for r in (20, 21, 22, 23, 28, 29, 30, 31):
@@ -706,10 +1093,15 @@ def compile_code(code, funcs=None, embed=None):
                 s1 = 15 if prs else 14
                 a.cbz(wQ, lb + "t2")
                 a.label(lb + "q2")
-                a.e(ld2_4s(0, wP)); a.e(uzp1_8h(14, 0, 0)); a.e(fcvtl4s(14, 14)); a.e(A.add_i(wP, wP, 32))
-                if prs:
-                    a.e(ld2_4s(0, wP1)); a.e(uzp1_8h(15, 0, 0)); a.e(fcvtl4s(15, 15)); a.e(A.add_i(wP1, wP1, 32))
+                if not s64:
+                    a.e(ld2_4s(0, wP)); a.e(uzp1_8h(14, 0, 0)); a.e(fcvtl4s(14, 14)); a.e(A.add_i(wP, wP, 32))
+                    if prs:
+                        a.e(ld2_4s(0, wP1)); a.e(uzp1_8h(15, 0, 0)); a.e(fcvtl4s(15, 15)); a.e(A.add_i(wP1, wP1, 32))
                 for pair in range(2):
+                    if s64:
+                        a.e(ld1r8h(14, wP)); a.e(fcvtl4s(14, 14)); a.e(A.add_i(wP, wP, 8))
+                        if prs:
+                            a.e(ld1r8h(15, wP1)); a.e(fcvtl4s(15, 15)); a.e(A.add_i(wP1, wP1, 8))
                     xo, wo = 64 * pair, 32 * pair
                     a.e(ldp_q(24, 25, wA, xo)); a.e(ldp_q(26, 27, wA, xo + 32))
                     a.e(ldp_q(0, 1, wW, wo)); a.e(ldp_q(2, 3, wW1, wo))
@@ -726,12 +1118,16 @@ def compile_code(code, funcs=None, embed=None):
                     a.e(scvtf4s(12, 12)); a.e(scvtf4s(13, 13))
                     a.e(scvtf4s(0, 0)); a.e(scvtf4s(1, 1))
                     b0 = 2 * pair
-                    a.e(fmla4s_e(20 + b0, 12, 14, b0)); a.e(fmla4s_e(21 + b0, 13, 14, b0 + 1))
-                    a.e(fmla4s_e(28 + b0, 0, s1, b0)); a.e(fmla4s_e(29 + b0, 1, s1, b0 + 1))
+                    a.e(fmla4s_e(20 + b0, 12, 14, 0 if s64 else b0)); a.e(fmla4s_e(21 + b0, 13, 14, 0 if s64 else b0 + 1))
+                    a.e(fmla4s_e(28 + b0, 0, s1, 0 if s64 else b0)); a.e(fmla4s_e(29 + b0, 1, s1, 0 if s64 else b0 + 1))
                 a.e(A.add_i(wA, wA, 128)); a.e(A.add_i(wW, wW, 64)); a.e(A.add_i(wW1, wW1, 64))
                 a.e(subs_i(wQ, wQ, 1)); a.bcond(1, lb + "q2")
                 a.label(lb + "t2")
                 a.cbz(wT2, lb + "e2")
+                if s64:
+                    a.e(ld1r8h(14, wP)); a.e(fcvtl4s(14, 14)); a.e(A.add_i(wP, wP, 8))
+                    if prs:
+                        a.e(ld1r8h(15, wP1)); a.e(fcvtl4s(15, 15)); a.e(A.add_i(wP1, wP1, 8))
                 a.label(lb + "b2")
                 a.e(ld1_1(24, wA)); a.e(A.add_i(wA, wA, 16))
                 a.e(ld1_1(25, wA)); a.e(A.add_i(wA, wA, 16))
@@ -744,9 +1140,10 @@ def compile_code(code, funcs=None, embed=None):
                 a.e(eor16(12, 12, 12)); a.e(eor16(13, 13, 13))
                 a.e(sdot(12, 4, 24)); a.e(sdot(12, 8, 25))
                 a.e(sdot(13, 5, 24)); a.e(sdot(13, 9, 25))
-                a.e(ld1r8h(14, wP)); a.e(fcvtl4s(14, 14)); a.e(A.add_i(wP, wP, 8))
-                if prs:
-                    a.e(ld1r8h(15, wP1)); a.e(fcvtl4s(15, 15)); a.e(A.add_i(wP1, wP1, 8))
+                if not s64:
+                    a.e(ld1r8h(14, wP)); a.e(fcvtl4s(14, 14)); a.e(A.add_i(wP, wP, 8))
+                    if prs:
+                        a.e(ld1r8h(15, wP1)); a.e(fcvtl4s(15, 15)); a.e(A.add_i(wP1, wP1, 8))
                 a.e(scvtf4s(12, 12)); a.e(scvtf4s(13, 13))
                 a.e(fmla4s_e(20, 12, 14, 0)); a.e(fmla4s_e(28, 13, s1, 0))
                 a.e(subs_i(wT2, wT2, 1)); a.bcond(1, lb + "b2")
@@ -776,7 +1173,11 @@ def compile_code(code, funcs=None, embed=None):
                     a.e(and16(4 + k, k, 18)); a.e(ushr4(8 + k, k))
                 for k in range(4):
                     a.e(tbl(4 + k, 17, 4 + k)); a.e(tbl(8 + k, 17, 8 + k))
-                a.e(ld2_4s(0, wP)); a.e(uzp1_8h(0, 0, 0)); a.e(fcvtl4s(0, 0)); a.e(A.add_i(wP, wP, 32))
+                if s64:
+                    a.e(ld1r8h(0, wP)); a.e(fcvtl4s(0, 0)); a.e(A.add_i(wP, wP, 8))
+                    a.e(ld1r8h(1, wP)); a.e(fcvtl4s(1, 1)); a.e(A.add_i(wP, wP, 8))
+                else:
+                    a.e(ld2_4s(0, wP)); a.e(uzp1_8h(0, 0, 0)); a.e(fcvtl4s(0, 0)); a.e(A.add_i(wP, wP, 32))
                 for k in range(4):
                     a.e(eor16(12 + k, 12 + k, 12 + k))
                 for k in range(4):
@@ -784,7 +1185,7 @@ def compile_code(code, funcs=None, embed=None):
                 for k in range(4):
                     a.e(scvtf4s(12 + k, 12 + k))
                 for k in range(4):
-                    a.e(fmla4s_e(20 + k, 12 + k, 0, k))
+                    a.e(fmla4s_e(20 + k, 12 + k, (k >> 1) if s64 else 0, 0 if s64 else k))
             else:
                 a.e(ld1x4(0, wW))
                 a.e(ld1x4(24, wA)); a.e(ld1x4(28, wA))
@@ -803,6 +1204,8 @@ def compile_code(code, funcs=None, embed=None):
             a.e(subs_i(wQ, wQ, 1)); a.bcond(1, lb + "q")
             a.label(lb + "t")
             a.cbz(wT2, lb + "e")
+            if flt and s64:
+                a.e(ld1r8h(27, wP)); a.e(fcvtl4s(27, 27)); a.e(A.add_i(wP, wP, 8))
             a.label(lb + "b")
             a.e(ld1_1(0, wW)); a.e(A.add_i(wW, wW, 16))
             a.e(and16(4, 0, 18)); a.e(ushr4(8, 0))
@@ -811,27 +1214,37 @@ def compile_code(code, funcs=None, embed=None):
             a.e(ld1_1(25, wA)); a.e(A.add_i(wA, wA, 16))
             a.e(eor16(26, 26, 26))
             a.e(sdot(26, 4, 24)); a.e(sdot(26, 8, 25))
-            sc_ldf(a, 27, 26, wP) if flt else a.e(ld1r4s(27, wP)); a.e(A.add_i(wP, wP, 8))
-            a.e(fadd4s(20, 20, 26) if flt else mla4s(20, 26, 27))
+            if flt and s64:
+                a.e(scvtf4s(26, 26)); a.e(fmla4s_e(20, 26, 27, 0))
+            else:
+                sc_ldf(a, 27, 26, wP) if flt else a.e(ld1r4s(27, wP)); a.e(A.add_i(wP, wP, 8))
+                a.e(fadd4s(20, 20, 26) if flt else mla4s(20, 26, 27))
             a.e(subs_i(wT2, wT2, 1)); a.bcond(1, lb + "b")
             a.label(lb + "e")
             a.e((fadd4s if flt else add4s)(20, 20, 21)); a.e((fadd4s if flt else add4s)(22, 22, 23)); a.e((fadd4s if flt else add4s)(20, 20, 22))
             sc_fin(a, wT1) if flt else (a.e(addv_s(20, 20)), a.e(smov_x(wT1, 20))); a.e(str_post_x(wT1, wD))
             if prs:
-                a.e(lsl_i(wT1, wN, 3)); a.e(A.add_r(wB, wB, wT1))
+                if s64:
+                    a.e(lsr_i(wT1, wK, 6)); a.e(lsl_i(wT1, wT1, 3))
+                else:
+                    a.e(lsl_i(wT1, wN, 3))
+                a.e(A.add_r(wB, wB, wT1))
             a.e(subs_i(wC, wC, 1)); a.bcond(1, lb + "r")
             a.b(lb + "g")
             a.label(lb + "d")
             a.e(A.RET)
             a.label(lb + "z")
         elif op == J.MATMUL4:
-            prs = len(arg) > 5; w, x, sc, y = arg[:4]
+            tags = set(arg[4:])
+            prs = "s" in tags; s64 = "64" in tags
+            blk = 64 if s64 else 32
+            w, x, sc, y = arg[:4]
             if w not in pks or x not in i8m or sc not in arr or y not in arr:
                 raise ValueError("matmul4s(paket, int8, dizi, dizi, R, K, B[, T]) bekleniyordu")
-            tt = vs.pop()
-            bb = vs.pop()
-            kk = vs.pop()
-            rr = vs.pop()
+            tt = vs.pop(); vtypes.pop()
+            bb = vs.pop(); vtypes.pop()
+            kk = vs.pop(); vtypes.pop()
+            rr = vs.pop(); vtypes.pop()
             if vs:
                 raise ValueError("ifade cok karmasik")
             offw, nw = pks[w]
@@ -841,19 +1254,27 @@ def compile_code(code, funcs=None, embed=None):
             fr = [9, 10, 11, 12, 13, 14, 15] + [q for q in range(8) if q not in (tt, kk, rr, bb)]
             rw, rx, rs, ry, sy, t1, t2, g = fr[:8]
             lb = "mm" + str(len(a.w))
-            a.cbz(tt, "oob"); a.e(A.cmp_i(tt, 8)); a.bcond(8, "oob")
+            a.e(A.cmp_i(tt, 8)); a.bcond(8, "oob")
             a.cbz(bb, "oob"); load_imm(a, t1, 1024); a.e(A.cmp_r(bb, t1)); a.bcond(8, "oob")
             a.cbz(rr, "oob"); load_imm(a, t1, 1048576); a.e(A.cmp_r(rr, t1)); a.bcond(8, "oob")
-            a.cbz(kk, "oob"); a.e(and31(t1, kk)); a.cbnz(t1, "oob")
+            a.cbz(kk, "oob"); a.e((and63 if s64 else and31)(t1, kk)); a.cbnz(t1, "oob")
             load_imm(a, t1, 1048576); a.e(A.cmp_r(kk, t1)); a.bcond(8, "oob")
             a.e(umulh(t2, rr, kk)); a.cbnz(t2, "oob")
             a.e(mul_x(t1, rr, kk))
             load_imm(a, t2, 0x7FFFFFFF); a.e(A.cmp_r(t1, t2)); a.bcond(8, "oob")
             load_imm(a, t2, nw); a.e(A.cmp_r(t1, t2)); a.bcond(8, "oob")
             if prs:
-                load_imm(a, t2, 32 * ns); a.e(A.cmp_r(t1, t2)); a.bcond(8, "oob")
+                load_imm(a, t2, blk * ns); a.e(A.cmp_r(t1, t2)); a.bcond(8, "oob")
             else:
-                a.e(lsr_i(t2, kk, 5)); load_imm(a, g, ns); a.e(A.cmp_r(t2, g)); a.bcond(8, "oob")
+                a.e(lsr_i(t2, kk, 6 if s64 else 5)); load_imm(a, g, ns); a.e(A.cmp_r(t2, g)); a.bcond(8, "oob")
+            # Auto-thread heuristic when T == 0: T=2 if R*K*B >= 8M MACs else T=1.
+            a.cbnz(tt, lb + "th")
+            a.e(umulh(t2, t1, bb)); a.cbnz(t2, lb + "t2")
+            a.e(mul_x(t2, t1, bb)); load_imm(a, g, 8000000); a.e(A.cmp_r(t2, g))
+            a.e(A.movz(tt, 1)); a.bcond(3, lb + "th")
+            a.label(lb + "t2")
+            a.e(A.movz(tt, 2))
+            a.label(lb + "th")
             a.e(umulh(t2, bb, kk)); a.cbnz(t2, "oob")
             a.e(mul_x(t1, bb, kk)); load_imm(a, t2, nx); a.e(A.cmp_r(t1, t2)); a.bcond(8, "oob")
             a.e(umulh(t2, bb, rr)); a.cbnz(t2, "oob")
@@ -956,7 +1377,11 @@ def compile_code(code, funcs=None, embed=None):
             a.e(mul_x(wT1, wO, wK)); a.e(lsr_i(wT1, wT1, 1)); a.e(ldr_o(wW, wS, 8)); a.e(A.add_r(wW, wW, wT1))
             a.e(ldr_o(wB, wS, 24))
             if prs:
-                a.e(mul_x(wT1, wO, wN)); a.e(lsl_i(wT1, wT1, 3)); a.e(A.add_r(wB, wB, wT1))
+                if s64:
+                    a.e(lsr_i(wT1, wK, 6)); a.e(mul_x(wT1, wO, wT1))
+                else:
+                    a.e(mul_x(wT1, wO, wN))
+                a.e(lsl_i(wT1, wT1, 3)); a.e(A.add_r(wB, wB, wT1))
             a.e(mul_x(wT1, wT0, wK)); a.e(ldr_o(wX, wS, 16)); a.e(A.add_r(wX, wX, wT1))
             a.e(mul_x(wT1, wT0, wR)); a.e(A.add_r(wT1, wT1, wO)); a.e(lsl_i(wT1, wT1, 3))
             a.e(ldr_o(wD, wS, 32)); a.e(A.add_r(wD, wD, wT1))
@@ -977,60 +1402,97 @@ def compile_code(code, funcs=None, embed=None):
                 a.e(and16(4 + k, k, 15)); a.e(ushr4(8 + k, k))
             for k in range(4):
                 a.e(tbl(4 + k, 14, 4 + k)); a.e(tbl(8 + k, 14, 8 + k))
-            a.e(ld2_4s(0, wP)); a.e(uzp1_8h(0, 0, 0)); a.e(fcvtl4s(0, 0)); a.e(A.add_i(wP, wP, 32))
+            if s64:
+                a.e(ld1r8h(0, wP)); a.e(fcvtl4s(0, 0)); a.e(A.add_i(wP, wP, 8))
+                a.e(ld1r8h(3, wP)); a.e(fcvtl4s(3, 3)); a.e(A.add_i(wP, wP, 8))
+            else:
+                a.e(ld2_4s(0, wP)); a.e(uzp1_8h(0, 0, 0)); a.e(fcvtl4s(0, 0)); a.e(A.add_i(wP, wP, 32))
             for tok in range(4):
                 bo = 128 * tok
-                a.e(ldp_q(1, 2, wXp, bo)); a.e(eor16(12, 12, 12))
-                a.e(ldp_q(3, 13, wXp, bo + 32))
-                a.e(sdot(12, 4, 1)); a.e(sdot(12, 8, 2))
-                a.e(eor16(1, 1, 1)); a.e(sdot(1, 5, 3)); a.e(sdot(1, 9, 13))
-                a.e(scvtf4s(12, 12)); a.e(scvtf4s(1, 1))
-                a.e(fmla4s_e(16 + 4 * tok, 12, 0, 0)); a.e(fmla4s_e(16 + 4 * tok + 1, 1, 0, 1))
-                a.e(ldp_q(1, 2, wXp, bo + 64)); a.e(eor16(12, 12, 12))
-                a.e(ldp_q(3, 13, wXp, bo + 96))
-                a.e(sdot(12, 6, 1)); a.e(sdot(12, 10, 2))
-                a.e(eor16(1, 1, 1)); a.e(sdot(1, 7, 3)); a.e(sdot(1, 11, 13))
-                a.e(scvtf4s(12, 12)); a.e(scvtf4s(1, 1))
-                a.e(fmla4s_e(16 + 4 * tok + 2, 12, 0, 2)); a.e(fmla4s_e(16 + 4 * tok + 3, 1, 0, 3))
+                if s64:
+                    a.e(ldp_q(1, 2, wXp, bo)); a.e(eor16(12, 12, 12))
+                    a.e(sdot(12, 4, 1)); a.e(sdot(12, 8, 2))
+                    a.e(ldp_q(1, 2, wXp, bo + 32)); a.e(eor16(13, 13, 13))
+                    a.e(sdot(13, 5, 1)); a.e(sdot(13, 9, 2))
+                    a.e(scvtf4s(12, 12)); a.e(scvtf4s(13, 13))
+                    a.e(fmla4s_e(16 + 4 * tok, 12, 0, 0)); a.e(fmla4s_e(16 + 4 * tok + 1, 13, 0, 0))
+                    a.e(ldp_q(1, 2, wXp, bo + 64)); a.e(eor16(12, 12, 12))
+                    a.e(sdot(12, 6, 1)); a.e(sdot(12, 10, 2))
+                    a.e(ldp_q(1, 2, wXp, bo + 96)); a.e(eor16(13, 13, 13))
+                    a.e(sdot(13, 7, 1)); a.e(sdot(13, 11, 2))
+                    a.e(scvtf4s(12, 12)); a.e(scvtf4s(13, 13))
+                    a.e(fmla4s_e(16 + 4 * tok + 2, 12, 3, 0)); a.e(fmla4s_e(16 + 4 * tok + 3, 13, 3, 0))
+                else:
+                    a.e(ldp_q(1, 2, wXp, bo)); a.e(eor16(12, 12, 12))
+                    a.e(ldp_q(3, 13, wXp, bo + 32))
+                    a.e(sdot(12, 4, 1)); a.e(sdot(12, 8, 2))
+                    a.e(eor16(1, 1, 1)); a.e(sdot(1, 5, 3)); a.e(sdot(1, 9, 13))
+                    a.e(scvtf4s(12, 12)); a.e(scvtf4s(1, 1))
+                    a.e(fmla4s_e(16 + 4 * tok, 12, 0, 0)); a.e(fmla4s_e(16 + 4 * tok + 1, 1, 0, 1))
+                    a.e(ldp_q(1, 2, wXp, bo + 64)); a.e(eor16(12, 12, 12))
+                    a.e(ldp_q(3, 13, wXp, bo + 96))
+                    a.e(sdot(12, 6, 1)); a.e(sdot(12, 10, 2))
+                    a.e(eor16(1, 1, 1)); a.e(sdot(1, 7, 3)); a.e(sdot(1, 11, 13))
+                    a.e(scvtf4s(12, 12)); a.e(scvtf4s(1, 1))
+                    a.e(fmla4s_e(16 + 4 * tok + 2, 12, 0, 2)); a.e(fmla4s_e(16 + 4 * tok + 3, 1, 0, 3))
             a.e(A.add_i(wXp, wXp, 512))
             a.e(subs_i(wQ, wQ, 1)); a.bcond(1, lb + "4qp")
             a.e(lsr_i(wBoff, wN, 2)); a.e(lsl_i(wBoff, wBoff, 7))
             a.b(lb + "4t")
             a.label(lb + "4q")
-            # Decode 4 weight blocks (64B = 128 weights) + 4 fp16 scales ONCE across all 4 tokens!
-            # v14=TABLO, v15=0x0F, v16..v31 = 4 tokens x 4 slots (bit-exact order vs matvec4s).
+            # Decode 4 weight blocks (64B = 128 weights) + scales ONCE across all 4 tokens!
             a.e(ldp_q(0, 1, wW, 0)); a.e(ldp_q(2, 3, wW, 32)); a.e(A.add_i(wW, wW, 64))
             for k in range(4):
                 a.e(and16(4 + k, k, 15)); a.e(ushr4(8 + k, k))
             for k in range(4):
                 a.e(tbl(4 + k, 14, 4 + k)); a.e(tbl(8 + k, 14, 8 + k))
-            a.e(ld2_4s(0, wP)); a.e(uzp1_8h(0, 0, 0)); a.e(fcvtl4s(0, 0)); a.e(A.add_i(wP, wP, 32))
+            if s64:
+                a.e(ld1r8h(0, wP)); a.e(fcvtl4s(0, 0)); a.e(A.add_i(wP, wP, 8))
+                a.e(ld1r8h(3, wP)); a.e(fcvtl4s(3, 3)); a.e(A.add_i(wP, wP, 8))
+            else:
+                a.e(ld2_4s(0, wP)); a.e(uzp1_8h(0, 0, 0)); a.e(fcvtl4s(0, 0)); a.e(A.add_i(wP, wP, 32))
             a.e(A.add_r(wXp, wX, wBoff))
             for tok in range(4):
-                # Read 128 contiguous bytes per token with dual-buffered (v1,v2,v12) and (v3,v13,v1) for ILP.
-                a.e(ldp_q(1, 2, wXp, 0)); a.e(eor16(12, 12, 12))
-                a.e(ldp_q(3, 13, wXp, 32))
-                a.e(sdot(12, 4, 1)); a.e(sdot(12, 8, 2))
-                a.e(eor16(1, 1, 1)); a.e(sdot(1, 5, 3)); a.e(sdot(1, 9, 13))
-                a.e(scvtf4s(12, 12)); a.e(scvtf4s(1, 1))
-                a.e(fmla4s_e(16 + 4 * tok, 12, 0, 0)); a.e(fmla4s_e(16 + 4 * tok + 1, 1, 0, 1))
-                a.e(ldp_q(1, 2, wXp, 64)); a.e(eor16(12, 12, 12))
-                a.e(ldp_q(3, 13, wXp, 96))
-                a.e(sdot(12, 6, 1)); a.e(sdot(12, 10, 2))
-                a.e(eor16(1, 1, 1)); a.e(sdot(1, 7, 3)); a.e(sdot(1, 11, 13))
-                a.e(scvtf4s(12, 12)); a.e(scvtf4s(1, 1))
-                a.e(fmla4s_e(16 + 4 * tok + 2, 12, 0, 2)); a.e(fmla4s_e(16 + 4 * tok + 3, 1, 0, 3))
+                if s64:
+                    a.e(ldp_q(1, 2, wXp, 0)); a.e(eor16(12, 12, 12))
+                    a.e(sdot(12, 4, 1)); a.e(sdot(12, 8, 2))
+                    a.e(ldp_q(1, 2, wXp, 32)); a.e(eor16(13, 13, 13))
+                    a.e(sdot(13, 5, 1)); a.e(sdot(13, 9, 2))
+                    a.e(scvtf4s(12, 12)); a.e(scvtf4s(13, 13))
+                    a.e(fmla4s_e(16 + 4 * tok, 12, 0, 0)); a.e(fmla4s_e(16 + 4 * tok + 1, 13, 0, 0))
+                    a.e(ldp_q(1, 2, wXp, 64)); a.e(eor16(12, 12, 12))
+                    a.e(sdot(12, 6, 1)); a.e(sdot(12, 10, 2))
+                    a.e(ldp_q(1, 2, wXp, 96)); a.e(eor16(13, 13, 13))
+                    a.e(sdot(13, 7, 1)); a.e(sdot(13, 11, 2))
+                    a.e(scvtf4s(12, 12)); a.e(scvtf4s(13, 13))
+                    a.e(fmla4s_e(16 + 4 * tok + 2, 12, 3, 0)); a.e(fmla4s_e(16 + 4 * tok + 3, 13, 3, 0))
+                else:
+                    a.e(ldp_q(1, 2, wXp, 0)); a.e(eor16(12, 12, 12))
+                    a.e(ldp_q(3, 13, wXp, 32))
+                    a.e(sdot(12, 4, 1)); a.e(sdot(12, 8, 2))
+                    a.e(eor16(1, 1, 1)); a.e(sdot(1, 5, 3)); a.e(sdot(1, 9, 13))
+                    a.e(scvtf4s(12, 12)); a.e(scvtf4s(1, 1))
+                    a.e(fmla4s_e(16 + 4 * tok, 12, 0, 0)); a.e(fmla4s_e(16 + 4 * tok + 1, 1, 0, 1))
+                    a.e(ldp_q(1, 2, wXp, 64)); a.e(eor16(12, 12, 12))
+                    a.e(ldp_q(3, 13, wXp, 96))
+                    a.e(sdot(12, 6, 1)); a.e(sdot(12, 10, 2))
+                    a.e(eor16(1, 1, 1)); a.e(sdot(1, 7, 3)); a.e(sdot(1, 11, 13))
+                    a.e(scvtf4s(12, 12)); a.e(scvtf4s(1, 1))
+                    a.e(fmla4s_e(16 + 4 * tok + 2, 12, 0, 2)); a.e(fmla4s_e(16 + 4 * tok + 3, 1, 0, 3))
                 if tok < 3:
                     a.e(A.add_r(wXp, wXp, wK))
             a.e(A.add_i(wBoff, wBoff, 128))
             a.e(subs_i(wQ, wQ, 1)); a.bcond(1, lb + "4q")
             a.label(lb + "4t")
             a.cbz(wT2, lb + "4e")
+            if s64:
+                a.e(ld1r8h(3, wP)); a.e(fcvtl4s(3, 3)); a.e(A.add_i(wP, wP, 8))
             a.label(lb + "4b")
             a.e(ld1_1(0, wW)); a.e(A.add_i(wW, wW, 16))
             a.e(and16(1, 0, 15)); a.e(ushr4(2, 0))
             a.e(tbl(1, 14, 1)); a.e(tbl(2, 14, 2))
-            a.e(ld1r8h(3, wP)); a.e(fcvtl4s(3, 3)); a.e(A.add_i(wP, wP, 8))
+            if not s64:
+                a.e(ld1r8h(3, wP)); a.e(fcvtl4s(3, 3)); a.e(A.add_i(wP, wP, 8))
             a.e(A.add_r(wXp, wX, wBoff))
             for tok in range(4):
                 a.e(ld1_1(4, wXp)); a.e(A.add_i(wT1, wXp, 16)); a.e(ld1_1(5, wT1))
@@ -1058,7 +1520,11 @@ def compile_code(code, funcs=None, embed=None):
             a.e(mul_x(wT1, wO, wK)); a.e(lsr_i(wT1, wT1, 1)); a.e(ldr_o(wW, wS, 8)); a.e(A.add_r(wW, wW, wT1))
             a.e(ldr_o(wB, wS, 24))
             if prs:
-                a.e(mul_x(wT1, wO, wN)); a.e(lsl_i(wT1, wT1, 3)); a.e(A.add_r(wB, wB, wT1))
+                if s64:
+                    a.e(lsr_i(wT1, wK, 6)); a.e(mul_x(wT1, wO, wT1))
+                else:
+                    a.e(mul_x(wT1, wO, wN))
+                a.e(lsl_i(wT1, wT1, 3)); a.e(A.add_r(wB, wB, wT1))
             a.e(mul_x(wT1, wT0, wK)); a.e(ldr_o(wX, wS, 16)); a.e(A.add_r(wX, wX, wT1))
             a.e(mul_x(wT1, wT0, wR)); a.e(A.add_r(wT1, wT1, wO)); a.e(lsl_i(wT1, wT1, 3))
             a.e(ldr_o(wD, wS, 32)); a.e(A.add_r(wD, wD, wT1))
@@ -1073,7 +1539,11 @@ def compile_code(code, funcs=None, embed=None):
                 a.e(and16(4 + k, k, 15)); a.e(ushr4(8 + k, k))
             for k in range(4):
                 a.e(tbl(4 + k, 14, 4 + k)); a.e(tbl(8 + k, 14, 8 + k))
-            a.e(ld2_4s(0, wP)); a.e(uzp1_8h(0, 0, 0)); a.e(fcvtl4s(0, 0)); a.e(A.add_i(wP, wP, 32))
+            if s64:
+                a.e(ld1r8h(0, wP)); a.e(fcvtl4s(0, 0)); a.e(A.add_i(wP, wP, 8))
+                a.e(ld1r8h(1, wP)); a.e(fcvtl4s(1, 1)); a.e(A.add_i(wP, wP, 8))
+            else:
+                a.e(ld2_4s(0, wP)); a.e(uzp1_8h(0, 0, 0)); a.e(fcvtl4s(0, 0)); a.e(A.add_i(wP, wP, 32))
             a.e(ldp_q(24, 25, wXp, 0)); a.e(ldp_q(26, 27, wXp, 32))
             a.e(ldp_q(28, 29, wXp, 64)); a.e(ldp_q(30, 31, wXp, 96)); a.e(A.add_i(wXp, wXp, 128))
             for k in range(4):
@@ -1083,15 +1553,18 @@ def compile_code(code, funcs=None, embed=None):
             for k in range(4):
                 a.e(scvtf4s(20 + k, 20 + k))
             for k in range(4):
-                a.e(fmla4s_e(16 + k, 20 + k, 0, k))
+                a.e(fmla4s_e(16 + k, 20 + k, (k >> 1) if s64 else 0, 0 if s64 else k))
             a.e(subs_i(wQ, wQ, 1)); a.bcond(1, lb + "1q")
             a.label(lb + "1t")
             a.cbz(wT2, lb + "1e")
+            if s64:
+                a.e(ld1r8h(3, wP)); a.e(fcvtl4s(3, 3)); a.e(A.add_i(wP, wP, 8))
             a.label(lb + "1b")
             a.e(ld1_1(0, wW)); a.e(A.add_i(wW, wW, 16))
             a.e(and16(1, 0, 15)); a.e(ushr4(2, 0))
             a.e(tbl(1, 14, 1)); a.e(tbl(2, 14, 2))
-            a.e(ld1r8h(3, wP)); a.e(fcvtl4s(3, 3)); a.e(A.add_i(wP, wP, 8))
+            if not s64:
+                a.e(ld1r8h(3, wP)); a.e(fcvtl4s(3, 3)); a.e(A.add_i(wP, wP, 8))
             a.e(ld1_1(4, wXp)); a.e(A.add_i(wXp, wXp, 16))
             a.e(ld1_1(5, wXp)); a.e(A.add_i(wXp, wXp, 16))
             a.e(eor16(6, 6, 6))
@@ -1108,11 +1581,12 @@ def compile_code(code, funcs=None, embed=None):
             a.e(A.RET)
             a.label(lb + "z")
         elif op == J.SMATVEC4:
-            wc, x, ac, y = arg
+            wc, x, ac, y = arg[:4]
+            s64 = "64" in arg[4:]
             if wc not in pks or x not in i8m or ac not in arr or y not in arr:
                 raise ValueError("smatvec4s(paket, int8, dizi, dizi, R, K) bekleniyordu")
-            kk = vs.pop()
-            rr = vs.pop()
+            kk = vs.pop(); vtypes.pop()
+            rr = vs.pop(); vtypes.pop()
             if vs:
                 raise ValueError("ifade cok karmasik")
             offw, nw = pks[wc]
@@ -1120,24 +1594,22 @@ def compile_code(code, funcs=None, embed=None):
             offs, ns = arr[ac]
             offy, ny = arr[y]
             lb = "sm" + str(len(a.w))
-            # Save rr and kk into x14/x15 before touching other regs.
             if rr != 14: a.e(A.mov(14, rr))
             if kk != 15: a.e(A.mov(15, kk))
-            a.cbz(14, "oob"); a.e(and31(7, 14)); a.cbnz(7, "oob")
+            a.cbz(14, "oob"); a.e((and63 if s64 else and31)(7, 14)); a.cbnz(7, "oob")
             load_imm(a, 7, min(ny, sp_acc_len, 1048576)); a.e(A.cmp_r(14, 7)); a.bcond(8, "oob")
             a.cbz(15, "oob"); load_imm(a, 7, min(nx, 1048576)); a.e(A.cmp_r(15, 7)); a.bcond(8, "oob")
             a.e(umulh(7, 14, 15)); a.cbnz(7, "oob")
             a.e(mul_x(7, 14, 15))
             load_imm(a, 6, 0x7FFFFFFF); a.e(A.cmp_r(7, 6)); a.bcond(8, "oob")
             load_imm(a, 6, nw); a.e(A.cmp_r(7, 6)); a.bcond(8, "oob")
-            a.e(lsr_i(0, 14, 5))
+            a.e(lsr_i(0, 14, 6 if s64 else 5))
             a.e(mul_x(7, 15, 0)); load_imm(a, 6, ns); a.e(A.cmp_r(7, 6)); a.bcond(8, "oob")
             load_imm(a, 9, offw); a.e(A.add_r(9, 9, 28))
             load_imm(a, 10, offx); a.e(A.add_r(10, 10, 28))
             load_imm(a, 11, offs); a.e(A.add_r(11, 11, 28))
             load_imm(a, 12, offy); a.e(A.add_r(12, 12, 28))
             load_imm(a, 13, sp_acc); a.e(A.add_r(13, 13, 28))
-            # Zero float32 accumulator buffer `sp_acc[0..R-1]` (R is a multiple of 32).
             a.e(eor16(0, 0, 0)); a.e(A.movz(1, 0)); a.e(lsl_i(7, 14, 2))
             a.label(lb + "zr")
             a.e(str_q_r(0, 13, 1)); a.e(A.add_i(1, 1, 16)); a.e(A.cmp_r(1, 7)); a.bcond(3, lb + "zr")
@@ -1152,21 +1624,22 @@ def compile_code(code, funcs=None, embed=None):
             a.e(mul_x(7, 2, 0)); a.e(lsl_i(7, 7, 3)); a.e(A.add_r(5, 11, 7))
             a.e(A.mov(6, 13)); a.e(A.mov(1, 0))
             a.label(lb + "bk")
-            a.e(ld1_1(0, 4)); a.e(A.add_i(4, 4, 16))
-            a.e(and16(4, 0, 18)); a.e(ushr4(5, 0))
-            a.e(tbl(4, 17, 4)); a.e(tbl(5, 17, 5))
             a.e(ld1r8h(6, 5)); a.e(fcvtl4s(6, 6)); a.e(A.add_i(5, 5, 8))
             a.e(fmul_s(6, 6, 3))
-            for half_v in (4, 5):
-                a.e(sxtl8h(7, half_v)); a.e(sxtl2_8h(8, half_v))
-                a.e(sxtl4s(9, 7)); a.e(sxtl2_4s(10, 7))
-                a.e(sxtl4s(11, 8)); a.e(sxtl2_4s(12, 8))
-                for q_i, vr in enumerate((9, 10, 11, 12)):
-                    a.e(scvtf4s(vr, vr))
-                    a.e(ldr_q(13, 6, 16 * q_i))
-                    a.e(fmla4s_e(13, vr, 6, 0))
-                    a.e(str_q(13, 6, 16 * q_i))
-                a.e(A.add_i(6, 6, 64))
+            for _sub in range(2 if s64 else 1):
+                a.e(ld1_1(0, 4)); a.e(A.add_i(4, 4, 16))
+                a.e(and16(4, 0, 18)); a.e(ushr4(5, 0))
+                a.e(tbl(4, 17, 4)); a.e(tbl(5, 17, 5))
+                for half_v in (4, 5):
+                    a.e(sxtl8h(7, half_v)); a.e(sxtl2_8h(8, half_v))
+                    a.e(sxtl4s(9, 7)); a.e(sxtl2_4s(10, 7))
+                    a.e(sxtl4s(11, 8)); a.e(sxtl2_4s(12, 8))
+                    for q_i, vr in enumerate((9, 10, 11, 12)):
+                        a.e(scvtf4s(vr, vr))
+                        a.e(ldr_q(13, 6, 16 * q_i))
+                        a.e(fmla4s_e(13, vr, 6, 0))
+                        a.e(str_q(13, 6, 16 * q_i))
+                    a.e(A.add_i(6, 6, 64))
             a.e(subs_i(1, 1, 1)); a.bcond(1, lb + "bk")
             a.label(lb + "sk")
             a.e(A.add_i(2, 2, 1)); a.e(A.cmp_r(2, 15)); a.bcond(3, lb + "cl")
@@ -1181,8 +1654,8 @@ def compile_code(code, funcs=None, embed=None):
                 raise ValueError("topk(dizi, dizi, dizi, n, k) bekleniyordu")
             if len({scores, idx_name, vals_name}) != 3:
                 raise ValueError("topk: skor/indeks/deger dizileri farkli olmali")
-            kk = vs.pop()
-            nn = vs.pop()
+            kk = vs.pop(); vtypes.pop()
+            nn = vs.pop(); vtypes.pop()
             if vs:
                 raise ValueError("ifade cok karmasik")
             if nn != 14: a.e(A.mov(14, nn))
@@ -1234,9 +1707,9 @@ def compile_code(code, funcs=None, embed=None):
             w, x = arg
             if w not in pks or x not in i8m:
                 raise ValueError("nokta4(paket, int8, n) bekleniyordu")
-            xo = vs.pop()
-            o = vs.pop()
-            n = vs.pop()
+            xo = vs.pop(); vtypes.pop()
+            o = vs.pop(); vtypes.pop()
+            n = vs.pop(); vtypes.pop()
             offw, nw = pks[w]
             offx, nx = i8m[x]
             a.cbz(n, "oob")
@@ -1285,9 +1758,9 @@ def compile_code(code, funcs=None, embed=None):
             a.e(addv_s(20, 20))
             d = tmp(vs)
             a.e(smov_x(d, 20))
-            vs.append(d)
+            vs.append(d); vtypes.append("i")
         elif op == J.ALOAD and arg in pks:
-            i = vs.pop()
+            i = vs.pop(); vtypes.pop()
             off, n = pks[arg]
             load_imm(a, 12, n)
             a.e(A.cmp_r(i, 12)); a.bcond(2, "oob")
@@ -1296,10 +1769,10 @@ def compile_code(code, funcs=None, embed=None):
             a.e(ldrb_r(d, 14, 13)); a.e(lsrv(d, d, 15)); a.e(and15(d, d))
             a.e(A.cmp_i(d, 15)); a.bcond(A.EQ, "oob")
             a.e(A.sub_i(d, d, 7))
-            vs.append(d)
+            vs.append(d); vtypes.append("i")
         elif op == J.ASTORE and arg in pks:
-            v = vs.pop()
-            i = vs.pop()
+            v = vs.pop(); vtypes.pop()
+            i = vs.pop(); vtypes.pop()
             off, n = pks[arg]
             load_imm(a, 12, n)
             a.e(A.cmp_r(i, 12)); a.bcond(2, "oob")
@@ -1310,80 +1783,259 @@ def compile_code(code, funcs=None, embed=None):
             a.e(lslv(10, 10, 15)); a.e(orr_r(12, 12, 10))
             a.e(strb_r(12, 14, 13))
         elif op == J.ALOAD:
-            if arg not in arr:
-                raise ValueError("'" + arg + "' dizi degil")
-            i = vs.pop()
-            off, n = arr[arg]
-            load_imm(a, 12, n)
-            a.e(A.cmp_r(i, 12)); a.bcond(2, "oob")
-            abase(a, off)
-            d = tmp(vs)
-            a.e(ldr_x(d, 9, i))
-            vs.append(d)
+            i = vs.pop(); vtypes.pop()
+            if arg in arr:
+                off, n = arr[arg]
+                load_imm(a, 12, n)
+                a.e(A.cmp_r(i, 12)); a.bcond(2, "oob")
+                abase(a, off)
+                d = tmp(vs)
+                a.e(ldr_x(d, 9, i))
+                vs.append(d); vtypes.append("i")
+            else:
+                vt = _var_type_of(arg)
+                if vt not in ("vi", "vf"):
+                    raise ValueError("'" + arg + "' dizi veya vektor degil")
+                # Load vector pointer into x9
+                if current_fn is not None and arg in fn_scopes[current_fn]["reg"]:
+                    vr = fn_scopes[current_fn]["reg"][arg]
+                elif current_fn is not None and arg in fn_scopes[current_fn]["mem"]:
+                    _ldr_off(a, 9, 29, fn_scopes[current_fn]["mem"][arg]); vr = 9
+                elif arg in reg:
+                    vr = reg[arg]
+                elif arg in mem:
+                    _ldr_off(a, 9, 19, mem[arg]); vr = 9
+                else:
+                    raise ValueError("'" + arg + "' tanimli degil")
+                a.e(ldr_o(12, vr, 0)); a.e(A.cmp_r(i, 12)); a.bcond(2, "oob")
+                a.e(lsl_i(13, i, 3)); a.e(A.add_i(13, 13, 16))
+                d = tmp(vs)
+                a.e(ldr_x_b_tmp(d, vr, 13))
+                vs.append(d); vtypes.append("f" if vt == "vf" else "i")
         elif op == J.ASTORE:
-            if arg not in arr:
-                raise ValueError("'" + arg + "' dizi degil")
-            v = vs.pop()
-            i = vs.pop()
-            off, n = arr[arg]
-            load_imm(a, 12, n)
-            a.e(A.cmp_r(i, 12)); a.bcond(2, "oob")
-            abase(a, off)
-            a.e(str_x(v, 9, i))
+            v = vs.pop(); vt_val = vtypes.pop()
+            i = vs.pop(); vtypes.pop()
+            if arg in arr:
+                off, n = arr[arg]
+                load_imm(a, 12, n)
+                a.e(A.cmp_r(i, 12)); a.bcond(2, "oob")
+                abase(a, off)
+                a.e(str_x(v, 9, i))
+            else:
+                vt = _var_type_of(arg)
+                if vt not in ("vi", "vf"):
+                    raise ValueError("'" + arg + "' dizi degil")
+                if current_fn is not None and arg in fn_scopes[current_fn]["reg"]:
+                    vr = fn_scopes[current_fn]["reg"][arg]
+                elif current_fn is not None and arg in fn_scopes[current_fn]["mem"]:
+                    _ldr_off(a, 9, 29, fn_scopes[current_fn]["mem"][arg]); vr = 9
+                elif arg in reg:
+                    vr = reg[arg]
+                elif arg in mem:
+                    _ldr_off(a, 9, 19, mem[arg]); vr = 9
+                else:
+                    raise ValueError("'" + arg + "' tanimli degil")
+                a.e(ldr_o(12, vr, 0)); a.e(A.cmp_r(i, 12)); a.bcond(2, "oob")
+                a.e(lsl_i(13, i, 3)); a.e(A.add_i(13, 13, 16))
+                if vt == "vf" and vt_val == "i":
+                    a.e(scvtf_dx(0, v)); a.e(fmov_xd(14, 0)); a.e(str_x_b_tmp(14, vr, 13))
+                else:
+                    a.e(str_x_b_tmp(v, vr, 13))
         elif op == J.NEG:
-            r = vs.pop()
+            r = vs.pop(); rt = vtypes.pop()
             d = tmp(vs)
-            a.e(A.sub_r(d, 31, r))
-            vs.append(d)
+            if rt == "f":
+                a.e(fmov_dx(0, r)); a.e(fneg_d(0, 0)); a.e(fmov_xd(d, 0))
+                vs.append(d); vtypes.append("f")
+            elif rt in ("vi", "vf"):
+                lbn = "vn" + str(len(a.w))
+                a.e(ldr_o(12, r, 0))
+                _sp_sub(a, 16); _str_off(a, r, 31, 0); _str_off(a, 12, 31, 8)
+                _emit_vec_alloc(12, 1 if rt == "vf" else 0)
+                _ldr_off(a, 9, 31, 0); _ldr_off(a, 12, 31, 8); _sp_add(a, 16)
+                a.e(A.mov(11, 16)); a.e(A.movz(13, 0))
+                a.label(lbn)
+                a.e(A.cmp_r(13, 12)); a.bcond(2, lbn + "e")
+                a.e(lsl_i(14, 13, 3)); a.e(A.add_i(14, 14, 16))
+                a.e(ldr_x_b_tmp(15, 9, 14))
+                if rt == "vf":
+                    a.e(fmov_dx(0, 15)); a.e(fneg_d(0, 0)); a.e(fmov_xd(15, 0))
+                else:
+                    a.e(A.sub_r(15, 31, 15))
+                a.e(str_x_b_tmp(15, 11, 14))
+                a.e(A.add_i(13, 13, 1)); a.b(lbn)
+                a.label(lbn + "e")
+                a.e(A.mov(d, 11)); vs.append(d); vtypes.append(rt)
+            else:
+                a.e(A.sub_r(d, 31, r))
+                vs.append(d); vtypes.append("i")
         elif op in CMP:
-            y = vs.pop()
-            x = vs.pop()
+            y = vs.pop(); ty = vtypes.pop()
+            x = vs.pop(); tx = vtypes.pop()
             d = tmp(vs)
-            a.e(A.cmp_r(x, y))
-            a.e(A.cset(d, CMP[op]))
-            vs.append(d)
+            if tx == "f" or ty == "f":
+                _emit_to_f64_reg(0, x, tx)
+                _emit_to_f64_reg(1, y, ty)
+                a.e(fcmp_d(0, 1))
+                # For IEEE NaN, != is true and <,>,<=,>=,== are false; use HI/GT/GE/EQ/CC/LS carefully.
+                fcmp_cond = {J.LT: 4, J.GT: A.GT, J.EQ: A.EQ, J.LE: 9, J.GE: A.GE, J.NE: A.NE}[op]
+                a.e(A.cset(d, fcmp_cond))
+            else:
+                a.e(A.cmp_r(x, y))
+                a.e(A.cset(d, CMP[op]))
+            vs.append(d); vtypes.append("i")
         elif op == J.JMP:
             a.b(f"b{arg}")
         elif op == J.JZ:
-            a.cbz(vs.pop(), f"b{arg}")
+            r = vs.pop(); vtypes.pop()
+            a.cbz(r, f"b{arg}")
         elif op == J.CALL:
             fname, argc = arg
-            if fname not in functions:
-                raise ValueError(f"native fn '{fname}' not found or unsupported")
-            params = functions[fname]["params"]
-            if argc != len(params):
-                raise ValueError(f"fn '{fname}' expects {len(params)} arguments, got {argc}")
-            if argc > 8 or argc > len(vs):
-                raise ValueError(f"fn '{fname}' argument count is unsupported")
-            saved = tuple(vs)
-            for r in saved:
-                a.e(A.sub_i(31, 31, 16)); a.e(A.str_(r, 31, 0))
-            for k in range(argc):
-                a.e(A.ldr(k, 31, 16 * (argc - 1 - k)))
-            a.bl("fn_" + fname)
-            a.e(A.mov(16, 0))
-            for r in reversed(saved):
-                a.e(A.ldr(r, 31, 0)); a.e(A.add_i(31, 31, 16))
-            if argc: vs = vs[:-argc]
-            d = tmp(vs); a.e(A.mov(d, 16)); vs.append(d)
+            if argc > len(vs):
+                raise ValueError(f"call '{fname}': argument stack underflow")
+            if fname == "int" and argc == 1:
+                r = vs.pop(); rt = vtypes.pop()
+                d = tmp(vs)
+                if rt == "f":
+                    a.e(fmov_dx(0, r)); a.e(fcvtzs_xd(d, 0))
+                elif r != d:
+                    a.e(A.mov(d, r))
+                vs.append(d); vtypes.append("i")
+            elif fname == "float" and argc == 1:
+                r = vs.pop(); rt = vtypes.pop()
+                d = tmp(vs)
+                if rt == "i":
+                    a.e(scvtf_dx(0, r)); a.e(fmov_xd(d, 0))
+                elif r != d:
+                    a.e(A.mov(d, r))
+                vs.append(d); vtypes.append("f")
+            elif fname == "uzunluk" and argc == 1:
+                r = vs.pop(); rt = vtypes.pop()
+                if rt not in ("vi", "vf"):
+                    raise ValueError("uzunluk: vektor bekleniyordu")
+                d = tmp(vs); a.e(ldr_o(d, r, 0))
+                vs.append(d); vtypes.append("i")
+            elif fname == "topla" and argc == 1:
+                r = vs.pop(); rt = vtypes.pop()
+                if rt not in ("vi", "vf"):
+                    raise ValueError("topla: vektor bekleniyordu")
+                lbs = "vs" + str(len(a.w))
+                a.e(ldr_o(12, r, 0)); a.e(A.movz(13, 0))
+                if rt == "vf":
+                    a.e(fmov_dx(0, 31))
+                else:
+                    a.e(A.movz(15, 0))
+                a.label(lbs)
+                a.e(A.cmp_r(13, 12)); a.bcond(2, lbs + "e")
+                a.e(lsl_i(14, 13, 3)); a.e(A.add_i(14, 14, 16))
+                a.e(ldr_x_b_tmp(16, r, 14))
+                if rt == "vf":
+                    a.e(fmov_dx(1, 16)); a.e(fadd_d(0, 0, 1))
+                else:
+                    a.e(A.add_r(15, 15, 16))
+                a.e(A.add_i(13, 13, 1)); a.b(lbs)
+                a.label(lbs + "e")
+                d = tmp(vs)
+                if rt == "vf":
+                    a.e(fmov_xd(d, 0)); vs.append(d); vtypes.append("f")
+                else:
+                    a.e(A.mov(d, 15)); vs.append(d); vtypes.append("i")
+            elif fname == "nokta" and argc == 2:
+                rb = vs.pop(); tb = vtypes.pop()
+                ra = vs.pop(); ta = vtypes.pop()
+                if ta not in ("vi", "vf") or tb not in ("vi", "vf"):
+                    raise ValueError("nokta: iki vektor bekleniyordu")
+                lbk = "vd" + str(len(a.w))
+                out_f = (ta == "vf" or tb == "vf")
+                a.e(ldr_o(12, ra, 0)); a.e(ldr_o(14, rb, 0))
+                a.e(A.cmp_r(12, 14)); a.bcond(A.NE, "oob")
+                a.e(A.movz(13, 0))
+                if out_f:
+                    a.e(fmov_dx(0, 31))
+                else:
+                    a.e(A.movz(15, 0))
+                a.label(lbk)
+                a.e(A.cmp_r(13, 12)); a.bcond(2, lbk + "e")
+                a.e(lsl_i(14, 13, 3)); a.e(A.add_i(14, 14, 16))
+                a.e(ldr_x_b_tmp(16, ra, 14)); a.e(ldr_x_b_tmp(17, rb, 14))
+                if out_f:
+                    _emit_to_f64_reg(1, 16, "f" if ta == "vf" else "i")
+                    _emit_to_f64_reg(2, 17, "f" if tb == "vf" else "i")
+                    a.e(fmul_d(1, 1, 2)); a.e(fadd_d(0, 0, 1))
+                else:
+                    a.e(mul_x(16, 16, 17)); a.e(A.add_r(15, 15, 16))
+                a.e(A.add_i(13, 13, 1)); a.b(lbk)
+                a.label(lbk + "e")
+                d = tmp(vs)
+                if out_f:
+                    a.e(fmov_xd(d, 0)); vs.append(d); vtypes.append("f")
+                else:
+                    a.e(A.mov(d, 15)); vs.append(d); vtypes.append("i")
+            else:
+                if fname not in functions:
+                    raise ValueError(f"native fn '{fname}' not found or unsupported")
+                params = functions[fname]["params"]
+                if argc != len(params):
+                    raise ValueError(f"fn '{fname}' expects {len(params)} arguments, got {argc}")
+                saved = tuple(vs)
+                saved_t = tuple(vtypes)
+                for r in saved:
+                    a.e(A.sub_i(31, 31, 16))
+                    if isinstance(r, tuple):
+                        _spill_addr(r[1], 14); a.e(ldr_o(16, 14, 0)); a.e(A.str_(16, 31, 0))
+                    else:
+                        a.e(A.str_(r, 31, 0))
+                # Args are at [sp + 16*(argc - 1 - k)] in saved area; promote int->float if callee expects float.
+                extra_cnt = max(0, argc - 8)
+                extra_bytes = (extra_cnt * 8 + 15) // 16 * 16
+                if extra_bytes:
+                    _sp_sub(a, extra_bytes)
+                    for k in range(8, argc):
+                        _ldr_off(a, 16, 31, extra_bytes + 16 * (argc - 1 - k))
+                        at = saved_t[len(saved_t) - argc + k]
+                        if fn_ptypes[fname][k] == "f" and at == "i":
+                            a.e(scvtf_dx(0, 16)); a.e(fmov_xd(16, 0))
+                        _str_off(a, 16, 31, 8 * (k - 8))
+                for k in range(min(argc, 8)):
+                    _ldr_off(a, k, 31, extra_bytes + 16 * (argc - 1 - k))
+                    at = saved_t[len(saved_t) - argc + k]
+                    if fn_ptypes[fname][k] == "f" and at == "i":
+                        a.e(scvtf_dx(0, k)); a.e(fmov_xd(k, 0))
+                a.bl("fn_" + fname)
+                a.e(A.mov(16, 0))
+                if extra_bytes:
+                    _sp_add(a, extra_bytes)
+                for r in reversed(saved):
+                    if isinstance(r, tuple):
+                        a.e(A.ldr(17, 31, 0)); _spill_addr(r[1], 14); a.e(str_o(17, 14, 0))
+                    else:
+                        a.e(A.ldr(r, 31, 0))
+                    a.e(A.add_i(31, 31, 16))
+                if argc:
+                    vs = vs[:-argc]; vtypes = vtypes[:-argc]
+                d = _alloc_tmp(); a.e(A.mov(d, 16))
+                vs.append(d); vtypes.append(fn_rtypes[fname])
         elif op == J.RET:
             if current_fn is None:
                 raise ValueError("RET outside fn")
             if len(vs) != 1:
                 raise ValueError(f"fn '{current_fn}' must return exactly one value")
-            result = vs.pop(); scope = fn_scopes[current_fn]
-            a.e(A.mov(16, result))
+            result = vs.pop(); rt = vtypes.pop(); scope = fn_scopes[current_fn]
+            if fn_rtypes[current_fn] == "f" and rt == "i":
+                a.e(scvtf_dx(0, result)); a.e(fmov_xd(16, 0))
+            else:
+                a.e(A.mov(16, result))
             for k, r in enumerate(range(20, 28)):
-                a.e(A.ldr(r, 31, 8 * k))
-            a.e(A.ldr(29, 31, 64)); a.e(A.ldr(30, 31, 72))
-            a.e(A.add_i(31, 31, scope["frame"]))
+                _ldr_off(a, r, 31, 8 * k)
+            _ldr_off(a, 29, 31, 64); _ldr_off(a, 30, 31, 72)
+            _sp_add(a, scope["frame"])
             a.e(A.mov(0, 16)); a.e(A.RET)
         elif op == J.YUKLE:
             if vs:
                 raise ValueError("yukle: ifade icinde kullanilamaz")
             Y.emit(a, arg, ykl, arr, pks, embed=embed)
         elif op == J.PUTB:
-            r = vs.pop()
+            r = vs.pop(); vtypes.pop()
             if vs:
                 raise ValueError("putb: ifade icinde kullanilamaz")
             a.e(A.cmp_i(r, 256)); a.bcond(2, "oob")
@@ -1397,10 +2049,13 @@ def compile_code(code, funcs=None, embed=None):
             Y.base(a, 1, strs[arg])
             a.e(A.movz(0, 1)); load_imm(a, 2, len(bs)); a.e(A.movz(8, 64)); a.e(A.SVC)
         elif op == J.PRINT:
-            r = vs.pop()
+            r = vs.pop(); rt = vtypes.pop()
             if r != 0:
                 a.e(A.mov(0, r))
-            a.bl("print_int")
+            if rt == "f":
+                a.bl("print_float")
+            else:
+                a.bl("print_int")
         else:
             raise ValueError(f"makine koduna cevrilemeyen komut: {J.NAMES[op]}")
     if len(code) in fn_end:
@@ -1416,12 +2071,12 @@ def compile_code(code, funcs=None, embed=None):
     a.label("oob")
     a.e(A.movz(0, 2)); a.e(A.movz(8, 93)); a.e(A.SVC)
     print_int(a)
+    if needs_fprint:
+        print_float(a)
     if ykl is not None:
         Y.tail(a)
     a.link()
     return a.w
 
-jyc.compile_code = compile_code
-
 if __name__ == "__main__":
-    jyc.main()
+    jyc.main(compile_fn=compile_code)
