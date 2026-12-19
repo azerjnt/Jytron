@@ -1,0 +1,4 @@
+array d[2]
+d[1] = 5
+print("dizi")
+print(d[1])

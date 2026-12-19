@@ -1,0 +1,33 @@
+paket w[67108864]
+int8 x[65536]
+i = 0
+j = 0
+tekrar i < 65536
+  x[i] = j - 11
+  j = j + 5
+  eger j > 22
+    j = j - 23
+  son
+  i = i + 1
+son
+i = 0
+c = 3
+tekrar i < 67108864
+  w[i] = c
+  c = c + 7
+  eger c > 15
+    c = c - 16
+  son
+  i = i + 1
+son
+t = 0
+r = 0
+tekrar r < 1
+  k = 0
+  tekrar k < 1024
+    t = t + nokta4(w, x, 65536, k * 65536)
+    k = k + 1
+  son
+  r = r + 1
+son
+yaz(t)

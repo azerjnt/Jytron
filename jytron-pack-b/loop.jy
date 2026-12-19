@@ -1,0 +1,12 @@
+i = 0
+toplam = 0
+tekrar i < 5
+    toplam = toplam + i
+    i = i + 1
+son
+yaz(toplam)
+eger toplam > 5
+    yaz(1)
+degilse
+    yaz(0)
+son

@@ -1,0 +1,8 @@
+# ilk Jytron programi
+a = 3
+b = 4
+yaz(a * a + b * b)
+v = [1, 2, 3]
+w = [4, 5, 6]
+yaz(nokta(v, w))
+yaz(v * 2 + w)

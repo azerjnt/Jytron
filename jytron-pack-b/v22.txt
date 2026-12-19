@@ -1,0 +1,36 @@
+    def yukle(self, a):
+        import hashlib
+        fn, hx, names = a
+        if len(hx) != 64 or any(c not in "0123456789abcdef" for c in hx):
+            raise ValueError("yukle: hash 64 haneli kucuk harf sha256 olmali")
+        if len(set(names)) != len(names):
+            raise ValueError("yukle: ayni hedef iki kez yazilmis")
+        sizes = []
+        for nm in names:
+            if nm in self.paks:
+                sizes.append(self.paks[nm][1] // 2)
+            elif nm in self.arrs and nm not in self.i8s:
+                sizes.append(4 * len(self.arrs[nm]))
+            else:
+                raise NameError("yukle: hedef paket ya da dizi olmali: " + nm)
+        top = sum(sizes)
+        try:
+            with open(fn, "rb") as f:
+                data = f.read(top + 1)
+        except OSError:
+            raise ValueError("yukle: dosya acilamadi: " + fn)
+        if len(data) != top:
+            raise ValueError("yukle: boyut uyusmuyor")
+        if hashlib.sha256(data).hexdigest() != hx:
+            raise ValueError("yukle: hash tutmuyor")
+        o = 0
+        for nm, sz in zip(names, sizes):
+            if nm in self.paks:
+                if len(self.paks[nm][0]) != sz:
+                    raise ValueError("yukle: paket bellegi beklenen boyutta degil")
+                self.paks[nm][0][:] = data[o:o + sz]
+            else:
+                ar = self.arrs[nm]
+                for i in range(len(ar)):
+                    ar[i] = int.from_bytes(data[o + 4 * i:o + 4 * i + 4], "little", signed=True)
+            o += sz

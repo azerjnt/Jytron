@@ -1,0 +1,459 @@
+#!/usr/bin/env python3
+# Jytron v0.1
+import sys, re, struct, random, math
+
+PUSH, LOAD, STORE, ADD, SUB, MUL, DIV, VEC, CALL, PRINT, NEG, JMP, JZ, LT, GT, EQ, LE, GE, NE, RET, DIM, ALOAD, ASTORE, PDIM, I8DIM, NOKTA4 = range(26)
+
+TOKEN = re.compile(r"\s*(?:(\d+\.?\d*)|([A-Za-z_]\w*)|(==|!=|<=|>=|.))")
+
+def lex(line):
+    line, out, pos = line.split("#")[0].strip(), [], 0
+    while pos < len(line):
+        m = TOKEN.match(line, pos)
+        if not m:
+            break
+        pos = m.end()
+        num, ident, sym = m.groups()
+        if num:
+            out.append(("NUM", float(num) if "." in num else int(num)))
+        elif ident:
+            out.append(("ID", ident))
+        else:
+            out.append(("SYM", sym))
+    return out
+
+class Parser:
+    def __init__(self, toks, code, blocks=None, funcs=None):
+        self.t, self.i, self.code = toks, 0, code
+        self.blocks = blocks if blocks is not None else []
+        self.funcs = funcs if funcs is not None else {}
+
+    def peek(self):
+        return self.t[self.i] if self.i < len(self.t) else ("END", None)
+
+    def next(self):
+        tok = self.peek()
+        self.i += 1
+        return tok
+
+    def expect(self, s):
+        v = self.next()[1]
+        if v != s:
+            raise SyntaxError(f"'{s}' bekleniyordu, '{v}' bulundu")
+
+    def emit(self, op, arg=None):
+        self.code.append((op, arg))
+
+    def hole(self, op):
+        self.code.append((op, None))
+        return len(self.code) - 1
+
+    def patch(self, idx):
+        self.code[idx] = (self.code[idx][0], len(self.code))
+
+    def statement(self):
+        k, v = self.peek()
+        nxt = self.t[self.i + 1] if self.i + 1 < len(self.t) else ("END", None)
+        if (k, v) == ("ID", "eger"):
+            self.next()
+            self.cond()
+            self.blocks.append(["eger", self.hole(JZ)])
+        elif (k, v) == ("ID", "tekrar"):
+            self.next()
+            start = len(self.code)
+            self.cond()
+            self.blocks.append(["tekrar", start, self.hole(JZ)])
+        elif (k, v) == ("ID", "degilse"):
+            self.next()
+            if not self.blocks or self.blocks[-1][0] != "eger":
+                raise SyntaxError("degilse icin eger yok")
+            _, j = self.blocks.pop()
+            k2 = self.hole(JMP)
+            self.patch(j)
+            self.blocks.append(["degilse", k2])
+        elif (k, v) == ("ID", "son"):
+            self.next()
+            if not self.blocks:
+                raise SyntaxError("son icin acik blok yok")
+            b = self.blocks.pop()
+            if b[0] == "fn":
+                self.emit(PUSH, 0)
+                self.emit(RET)
+                self.patch(b[1])
+            elif b[0] == "tekrar":
+                self.emit(JMP, b[1])
+                self.patch(b[2])
+            else:
+                self.patch(b[1])
+        elif (k, v) == ("ID", "fn"):
+            self.next()
+            name = self.next()[1]
+            self.expect("(")
+            params = []
+            if self.peek() != ("SYM", ")"):
+                params.append(self.next()[1])
+                while self.peek() == ("SYM", ","):
+                    self.next()
+                    params.append(self.next()[1])
+            self.expect(")")
+            j = self.hole(JMP)
+            self.funcs[name] = (len(self.code), params)
+            self.blocks.append(["fn", j])
+        elif (k, v) == ("ID", "don"):
+            self.next()
+            if not any(b[0] == "fn" for b in self.blocks):
+                raise SyntaxError("don sadece fn icinde kullanilir")
+            self.cond()
+            self.emit(RET)
+        elif (k, v) == ("ID", "yaz") and nxt == ("SYM", "("):
+            self.next(); self.next()
+            self.cond()
+            self.expect(")")
+            self.emit(PRINT)
+        elif (k, v) == ("ID", "paket"):
+            self.next()
+            k2, name = self.next()
+            self.expect("[")
+            n = self.next()[1]
+            if k2 != "ID" or not isinstance(n, int) or n <= 0 or n % 32 or n > 100000000:
+                raise SyntaxError("paket ad[N]: N, 32'nin kati olmali")
+            self.expect("]")
+            self.emit(PDIM, (name, n))
+        elif (k, v) == ("ID", "int8"):
+            self.next()
+            k2, name = self.next()
+            self.expect("[")
+            n = self.next()[1]
+            if k2 != "ID" or not isinstance(n, int) or n <= 0 or n % 16 or n > 100000000:
+                raise SyntaxError("int8 ad[N]: N, 16'nin kati olmali")
+            self.expect("]")
+            self.emit(I8DIM, (name, n))
+        elif (k, v) == ("ID", "dizi"):
+            self.next()
+            k2, name = self.next()
+            self.expect("[")
+            n = self.next()[1]
+            if k2 != "ID" or not isinstance(n, int) or n <= 0 or n > 1000000:
+                raise SyntaxError("dizi ad[N] seklinde, N pozitif tam sayi")
+            self.expect("]")
+            self.emit(DIM, (name, n))
+        elif k == "ID" and nxt == ("SYM", "["):
+            self.next(); self.next()
+            self.cond()
+            self.expect("]")
+            self.expect("=")
+            self.cond()
+            self.emit(ASTORE, v)
+        elif k == "ID" and nxt == ("SYM", "="):
+            self.next(); self.next()
+            self.cond()
+            self.emit(STORE, v)
+        else:
+            raise SyntaxError("anlasilmayan ifade")
+        if self.peek()[0] != "END":
+            raise SyntaxError(f"beklenmeyen '{self.peek()[1]}'")
+
+    def cond(self):
+        self.expr()
+        k, v = self.peek()
+        if k == "SYM" and v in CMPS:
+            self.next()
+            self.expr()
+            self.emit(CMPS[v])
+
+    def expr(self):
+        self.term()
+        while self.peek()[0] == "SYM" and self.peek()[1] in ("+", "-"):
+            op = self.next()[1]
+            self.term()
+            self.emit(ADD if op == "+" else SUB)
+
+    def term(self):
+        self.atom()
+        while self.peek()[0] == "SYM" and self.peek()[1] in ("*", "/"):
+            op = self.next()[1]
+            self.atom()
+            self.emit(MUL if op == "*" else DIV)
+
+    def args(self, closer):
+        n = 0
+        if self.peek() != ("SYM", closer):
+            self.expr()
+            n = 1
+            while self.peek() == ("SYM", ","):
+                self.next()
+                self.expr()
+                n += 1
+        self.expect(closer)
+        return n
+
+    def atom(self):
+        k, v = self.next()
+        if k == "NUM":
+            self.emit(PUSH, v)
+        elif k == "ID":
+            if self.peek() == ("SYM", "("):
+                self.next()
+                if v == "nokta4":
+                    w = self.next()[1]
+                    self.expect(",")
+                    x = self.next()[1]
+                    self.expect(",")
+                    self.cond()
+                    self.expect(")")
+                    self.emit(NOKTA4, (w, x))
+                else:
+                    self.emit(CALL, (v, self.args(")")))
+            else:
+                if self.peek() == ("SYM", "["):
+                    self.next()
+                    self.cond()
+                    self.expect("]")
+                    self.emit(ALOAD, v)
+                else:
+                    self.emit(LOAD, v)
+        elif (k, v) == ("SYM", "("):
+            self.cond()
+            self.expect(")")
+        elif (k, v) == ("SYM", "["):
+            self.emit(VEC, self.args("]"))
+        elif (k, v) == ("SYM", "-"):
+            self.atom()
+            self.emit(NEG)
+        else:
+            raise SyntaxError(f"beklenmeyen '{v}'")
+
+NAMES = ["PUSH","LOAD","STORE","ADD","SUB","MUL","DIV","VEC","CALL","PRINT","NEG","JMP","JZ","LT","GT","EQ","LE","GE","NE","RET","DIM","ALOAD","ASTORE","PDIM","I8DIM","NOKTA4"]
+TABLO = [-127, -90, -62, -42, -27, -15, -6, 0, 6, 15, 27, 42, 62, 90, 127, 0]
+CMPS = {"<": LT, ">": GT, "==": EQ, "<=": LE, ">=": GE, "!=": NE}
+
+def bc(f, a, b):
+    la, lb = isinstance(a, list), isinstance(b, list)
+    if la and lb:
+        if len(a) != len(b):
+            raise ValueError("vektor boyutlari uyusmuyor")
+        return [f(x, y) for x, y in zip(a, b)]
+    if la:
+        return [f(x, b) for x in a]
+    if lb:
+        return [f(a, y) for y in b]
+    return f(a, b)
+
+BUILTINS = {
+    "topla": lambda v: sum(v),
+    "nokta": lambda a, b: sum(bc(lambda x, y: x * y, a, b)),
+    "uzunluk": lambda v: len(v),
+}
+
+random.seed(1)
+
+def f16(v):
+    return struct.unpack("e", struct.pack("e", v))[0]
+
+class Q15:
+    def __init__(self, W):
+        self.rows, self.cols = len(W), len(W[0])
+        if self.cols % 32:
+            raise ValueError("sutun sayisi 32 nin kati olmali")
+        self.scales, self.data = [], bytearray()
+        for row in W:
+            for b in range(0, self.cols, 32):
+                blk = row[b:b + 32]
+                m = max(abs(v) for v in blk)
+                sc = f16(m / 7) or 1.0
+                self.scales.append(sc)
+                q = [max(-7, min(7, round(v / sc))) + 7 for v in blk]
+                for i in range(0, 32, 2):
+                    self.data.append((q[i] << 4) | q[i + 1])
+
+    def nbytes(self):
+        return len(self.data) + 2 * len(self.scales)
+
+    def matvec(self, x):
+        if len(x) != self.cols:
+            raise ValueError("vektor boyutu matrisle uyusmuyor")
+        nb, out = self.cols // 32, []
+        for r in range(self.rows):
+            acc = 0.0
+            for b in range(nb):
+                off, xo, s = (r * nb + b) * 16, b * 32, 0
+                for i in range(16):
+                    byte = self.data[off + i]
+                    s += ((byte >> 4) - 7) * x[xo + 2 * i] + ((byte & 15) - 7) * x[xo + 2 * i + 1]
+                acc += s * self.scales[r * nb + b]
+            out.append(acc)
+        return out
+
+    def __repr__(self):
+        return f"q15[{self.rows}x{self.cols}]"
+
+def _mm(W, x):
+    if isinstance(W, Q15):
+        return W.matvec(x)
+    return [sum(a * b for a, b in zip(r, x)) for r in W]
+
+def _rast(*d):
+    if len(d) == 1:
+        return [random.gauss(0, 1) for _ in range(d[0])]
+    return [[random.gauss(0, 0.02) for _ in range(d[1])] for _ in range(d[0])]
+
+def _hata(a, b):
+    num = math.sqrt(sum((x - y) ** 2 for x, y in zip(a, b)))
+    return num / math.sqrt(sum(x * x for x in a))
+
+BUILTINS.update({
+    "matmul": _mm,
+    "kuantla": Q15,
+    "bayt": lambda q: q.nbytes(),
+    "boyut16": lambda W: len(W) * len(W[0]) * 2,
+    "rastgele": _rast,
+    "hata": _hata,
+})
+
+class VM:
+    def __init__(self, funcs=None):
+        self.st, self.env, self.arrs, self.paks, self.i8s = [], {}, {}, {}, set()
+        self.glob, self.funcs, self.frames = self.env, funcs or {}, []
+        # JUMP TABLE: opcode numarasi -> dogrudan fonksiyon
+        self.table = [self.push, self.load, self.store, self.add, self.sub,
+                      self.mul, self.div, self.vec, self.call, self.show, self.neg,
+                      self.jmp, self.jz, self.lt, self.gt, self.eq, self.le, self.ge, self.ne, self.ret,
+                      self.dim, self.aload, self.astore, self.pdim, self.i8dim, self.nokta4]
+
+    def run(self, code):
+        self.pc, n = 0, len(code)
+        while self.pc < n:
+            op, arg = code[self.pc]
+            self.pc += 1
+            self.table[op](arg)
+
+    def push(self, a): self.st.append(a)
+    def load(self, a):
+        if a in self.env:
+            self.st.append(self.env[a])
+        elif a in self.glob:
+            self.st.append(self.glob[a])
+        else:
+            raise NameError(f"'{a}' tanimli degil")
+    def store(self, a): self.env[a] = self.st.pop()
+    def binop(self, f):
+        b, a = self.st.pop(), self.st.pop()
+        self.st.append(bc(f, a, b))
+    def add(self, a): self.binop(lambda x, y: x + y)
+    def sub(self, a): self.binop(lambda x, y: x - y)
+    def mul(self, a): self.binop(lambda x, y: x * y)
+    def div(self, a): self.binop(lambda x, y: x / y)
+    def neg(self, a): self.st.append(bc(lambda x, y: x * y, self.st.pop(), -1))
+    def dim(self, a):
+        self.arrs[a[0]] = [0] * a[1]
+    def chk(self, a, i):
+        if a not in self.arrs:
+            raise NameError("dizi degil: " + a)
+        if not isinstance(i, int) or i < 0 or i >= len(self.arrs[a]):
+            raise ValueError("indeks sinir disi: " + a + "[" + str(i) + "]")
+        return self.arrs[a]
+    def i8dim(self, a):
+        self.arrs[a[0]] = [0] * a[1]
+        self.i8s.add(a[0])
+    def nokta4(self, a):
+        n = self.st.pop()
+        w, x = a
+        if w not in self.paks or x not in self.i8s:
+            raise NameError("nokta4(paket, int8, n) bekleniyordu")
+        pw, nw = self.paks[w]
+        xs = self.arrs[x]
+        if not isinstance(n, int) or n <= 0 or n % 32 or n > nw or n > len(xs) or n > 65536:
+            raise ValueError("nokta4: n sinir disi")
+        t = 0
+        for i in range(n):
+            q = (pw[(i >> 5) * 16 + (i & 15)] >> (4 * ((i >> 4) & 1))) & 15
+            t += TABLO[q] * xs[i]
+        self.st.append(t)
+    def pdim(self, a):
+        self.paks[a[0]] = (bytearray(a[1] // 2), a[1])
+    def ploc(self, a, i):
+        p, n = self.paks[a]
+        if not isinstance(i, int) or i < 0 or i >= n:
+            raise ValueError("indeks sinir disi: " + a + "[" + str(i) + "]")
+        return p, (i >> 5) * 16 + (i & 15), 4 * ((i >> 4) & 1)
+    def aload(self, a):
+        i = self.st.pop()
+        if a in self.paks:
+            p, b, sh = self.ploc(a, i)
+            self.st.append((p[b] >> sh) & 15)
+        else:
+            self.st.append(self.chk(a, i)[i])
+    def astore(self, a):
+        v = self.st.pop()
+        i = self.st.pop()
+        if a in self.paks:
+            if not isinstance(v, int) or v < 0 or v > 15:
+                raise ValueError("paket degeri 0..15 olmali")
+            p, b, sh = self.ploc(a, i)
+            p[b] = (p[b] & (0xF0 >> sh)) | (v << sh)
+        else:
+            if a in self.i8s and (not isinstance(v, int) or v < -128 or v > 127):
+                raise ValueError("int8 degeri -128..127 olmali")
+            self.chk(a, i)[i] = v
+    def vec(self, n):
+        items = [self.st.pop() for _ in range(n)][::-1]
+        self.st.append(items)
+    def call(self, a):
+        name, n = a
+        args = [self.st.pop() for _ in range(n)][::-1]
+        if name in BUILTINS:
+            self.st.append(BUILTINS[name](*args))
+            return
+        if name not in self.funcs:
+            raise NameError(f"'{name}' fonksiyonu yok")
+        entry, params = self.funcs[name]
+        if len(params) != n:
+            raise ValueError(f"'{name}' {len(params)} arguman bekliyor, {n} verildi")
+        if len(self.frames) > 500:
+            raise ValueError("cok derin ozyineleme")
+        self.frames.append((self.pc, self.env))
+        self.env = dict(zip(params, args))
+        self.pc = entry
+    def jmp(self, a): self.pc = a
+    def jz(self, a): self.pc = (a, self.pc)[bool(self.st.pop())]
+    def cmp(self, f):
+        b, a = self.st.pop(), self.st.pop()
+        self.st.append(int(f(a, b)))
+    def lt(self, a): self.cmp(lambda x, y: x < y)
+    def gt(self, a): self.cmp(lambda x, y: x > y)
+    def eq(self, a): self.cmp(lambda x, y: x == y)
+    def le(self, a): self.cmp(lambda x, y: x <= y)
+    def ge(self, a): self.cmp(lambda x, y: x >= y)
+    def ne(self, a): self.cmp(lambda x, y: x != y)
+    def ret(self, a):
+        self.pc, self.env = self.frames.pop()
+    def show(self, a): print(self.st.pop())
+
+def main():
+    args = [a for a in sys.argv[1:] if a != "--bytecode"]
+    show_bc = "--bytecode" in sys.argv
+    if len(args) != 1:
+        print("kullanim: python jytron.py [--bytecode] dosya.jy")
+        return
+    code, blocks, funcs = [], [], {}
+    for no, line in enumerate(open(args[0], encoding="utf-8"), 1):
+        toks = lex(line)
+        if not toks:
+            continue
+        try:
+            Parser(toks, code, blocks, funcs).statement()
+        except SyntaxError as e:
+            sys.exit(f"Satir {no}: sozdizimi hatasi: {e}")
+    if blocks:
+        sys.exit("Hata: son ile kapatilmamis blok var")
+    if show_bc:
+        for i, (op, arg) in enumerate(code):
+            print(i, NAMES[op], "" if arg is None else arg)
+        return
+    try:
+        VM(funcs).run(code)
+    except (NameError, ValueError, ZeroDivisionError) as e:
+        sys.exit(f"Calisma hatasi: {e}")
+
+if __name__ == "__main__":
+    main()

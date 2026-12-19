@@ -1,0 +1,26 @@
+pack w1[262144]
+array a1[8192]
+pack w2[262144]
+array a2[8192]
+pack w3[131072]
+array a3[4096]
+array c1[512]
+array c2[512]
+array c3[256]
+array em[8192]
+int8 x[32]
+load("model.q15", "9ca21c93fc5ee6d0fdd95c8fbc830bd4d899d827a86e314295c514205d711cb1", w1, a1, w2, a2, w3, a3, c1, c2, c3, em)
+i = 0
+while i < 32
+x[i] = 1
+i = i + 1
+end
+print(a1[0])
+print(a1[8191])
+print(a3[4095])
+print(c3[255])
+print(em[0])
+print(em[8191])
+print(nokta4(w1, x, 32))
+print(nokta4(w2, x, 32, 262112))
+print(nokta4(w3, x, 32, 131040))

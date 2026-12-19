@@ -1,0 +1,15 @@
+sum = 0
+y = 0
+while y < 64
+  x = 0
+  while x < 64
+    dx = x - 32
+    dy = y - 32
+    if dx * dx + dy * dy < 484
+      sum = sum + (y * 64 + x + 1)
+    end
+    x = x + 1
+  end
+  y = y + 1
+end
+print(sum)

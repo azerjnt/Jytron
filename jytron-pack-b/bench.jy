@@ -1,0 +1,7 @@
+i = 0
+t = 0
+tekrar i < 3000000
+    t = t + i
+    i = i + 1
+son
+yaz(t)

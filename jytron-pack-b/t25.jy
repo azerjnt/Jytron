@@ -1,0 +1,57 @@
+pack w1[262144]
+array a1[8192]
+pack w2[262144]
+array a2[8192]
+pack w3[131072]
+array a3[4096]
+array c1[512]
+array c2[512]
+array c3[256]
+array em[8192]
+array ctx[16]
+array xf[512]
+int8 xo[512]
+array sx[1]
+array y1[512]
+array y2[512]
+array y3[256]
+array lg[256]
+load("model.q15", "9ca21c93fc5ee6d0fdd95c8fbc830bd4d899d827a86e314295c514205d711cb1", w1, a1, w2, a2, w3, a3, c1, c2, c3, em)
+ctx[0] = 199
+ctx[1] = 7
+ctx[2] = 32
+ctx[3] = 81
+ctx[4] = 21
+ctx[5] = 154
+ctx[6] = 15
+ctx[7] = 137
+ctx[8] = 242
+ctx[9] = 198
+ctx[10] = 218
+ctx[11] = 202
+ctx[12] = 227
+ctx[13] = 68
+ctx[14] = 187
+ctx[15] = 49
+i = 0
+while i < 16
+t = ctx[i] * 32
+j = 0
+while j < 32
+xf[i * 32 + j] = em[t + j]
+j = j + 1
+end
+i = i + 1
+end
+nicemle4f(xf, sx, xo, 512)
+matvec4s(w1, xo, a1, y1, 512, 512)
+katman4f(y1, c1, sx, xo, 512)
+matvec4s(w2, xo, a2, y2, 512, 512)
+katman4f(y2, c2, sx, xo, 512)
+matvec4s(w3, xo, a3, y3, 256, 512)
+cikti4f(y3, c3, sx, lg, 256)
+i = 0
+while i < 256
+print(lg[i])
+i = i + 1
+end

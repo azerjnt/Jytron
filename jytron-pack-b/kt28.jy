@@ -1,0 +1,79 @@
+pack w1[262144]
+array a1[8192]
+pack w2[262144]
+array a2[8192]
+pack w3[131072]
+array a3[4096]
+array c1[512]
+array c2[512]
+array c3[256]
+array em[8192]
+array ctx[16]
+array xf[512]
+int8 xo[512]
+array sx[1]
+array y1[512]
+array y2[512]
+array y3[256]
+array lg[256]
+load("model.q15", "9ca21c93fc5ee6d0fdd95c8fbc830bd4d899d827a86e314295c514205d711cb1", w1, a1, w2, a2, w3, a3, c1, c2, c3, em)
+ctx[0] = 40
+ctx[1] = 115
+ctx[2] = 101
+ctx[3] = 108
+ctx[4] = 102
+ctx[5] = 46
+ctx[6] = 99
+ctx[7] = 111
+ctx[8] = 100
+ctx[9] = 101
+ctx[10] = 91
+ctx[11] = 105
+ctx[12] = 100
+ctx[13] = 120
+ctx[14] = 93
+ctx[15] = 91
+step = 0
+while step < 16
+  i = 0
+  while i < 16
+    t = ctx[i] * 32
+    j = 0
+    while j < 32
+      xf[i * 32 + j] = em[t + j]
+      j = j + 1
+    end
+    i = i + 1
+  end
+  nicemle4f(xf, sx, xo, 512)
+  matvec4s(w1, xo, a1, y1, 512, 512)
+  katman4f(y1, c1, sx, xo, 512)
+  matvec4s(w2, xo, a2, y2, 512, 512)
+  katman4f(y2, c2, sx, xo, 512)
+  matvec4s(w3, xo, a3, y3, 256, 512)
+  cikti4f(y3, c3, sx, lg, 256)
+  best = 0
+  best_key = 0 - 1
+  i = 0
+  while i < 256
+    bits = lg[i]
+    if bits < 0
+      key = 0 - bits
+    else
+      key = bits + 2147483648
+    end
+    if key > best_key
+      best_key = key
+      best = i
+    end
+    i = i + 1
+  end
+  putb(best)
+  i = 0
+  while i < 15
+    ctx[i] = ctx[i + 1]
+    i = i + 1
+  end
+  ctx[15] = best
+  step = step + 1
+end

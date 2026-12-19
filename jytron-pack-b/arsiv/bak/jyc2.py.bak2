@@ -1,0 +1,154 @@
+import sys
+import jytron as J
+import jyasm as A
+import jyc
+from jyc import print_int, load_imm, BIN, CMP
+
+NREG = 8
+
+def ldr_x(t, n, m): return 0xF8607800 | (m << 16) | (n << 5) | t
+def str_x(t, n, m): return 0xF8207800 | (m << 16) | (n << 5) | t
+assert ldr_x(0, 1, 2) == 0xF8627820 and str_x(0, 1, 2) == 0xF8227820
+
+def abase(a, off):
+    if off <= 4095:
+        a.e(A.add_i(9, 19, off))
+    else:
+        load_imm(a, 9, off)
+        a.e(A.add_r(9, 19, 9))
+
+def tmp(vs):
+    for r in range(8):
+        if r not in vs:
+            return r
+    raise ValueError("ifade cok karmasik")
+
+def compile_code(code):
+    names = []
+    for op, arg in code:
+        if op == J.STORE and arg not in names:
+            names.append(arg)
+    reg = {n: 20 + i for i, n in enumerate(names[:NREG])}
+    mem = {n: 8 * i for i, n in enumerate(names[NREG:])}
+    varb = len(mem) * 8
+    arr = {}
+    ab = varb
+    for op, arg in code:
+        if op == J.DIM:
+            if arg[0] in arr:
+                raise ValueError("dizi iki kez tanimli: " + arg[0])
+            if arg[1] > 65536:
+                raise ValueError("dizi cok buyuk (en fazla 65536 eleman)")
+            arr[arg[0]] = (ab, arg[1])
+            ab += arg[1] * 8
+    frame = (ab + 15) // 16 * 16
+    if varb > 4000:
+        raise ValueError("cok fazla degisken")
+    a = A.Asm()
+    if frame:
+        if frame <= 4000:
+            a.e(A.sub_i(31, 31, frame))
+        else:
+            load_imm(a, 17, frame)
+            a.e(A.add_i(16, 31, 0)); a.e(A.sub_r(16, 16, 17)); a.e(A.add_i(31, 16, 0))
+    a.e(A.add_i(19, 31, 0))
+    for r in reg.values():
+        a.e(A.movz(r, 0))
+    for off in mem.values():
+        a.e(A.str_(31, 19, off))
+    for nm, (off, n) in arr.items():
+        abase(a, off)
+        a.e(A.movz(10, 0)); load_imm(a, 12, n)
+        a.label("z_" + nm)
+        a.e(str_x(31, 9, 10)); a.e(A.add_i(10, 10, 1)); a.e(A.cmp_r(10, 12)); a.bcond(3, "z_" + nm)
+    vs = []
+    for i, (op, arg) in enumerate(code):
+        a.label(f"b{i}")
+        if op == J.PUSH:
+            if not isinstance(arg, int) or arg >= 2 ** 63:
+                raise ValueError("su an sadece tam sayilar destekleniyor")
+            d = tmp(vs)
+            load_imm(a, d, arg)
+            vs.append(d)
+        elif op == J.LOAD:
+            if arg in reg:
+                vs.append(reg[arg])
+            elif arg in mem:
+                d = tmp(vs)
+                a.e(A.ldr(d, 19, mem[arg]))
+                vs.append(d)
+            else:
+                raise ValueError(f"'{arg}' tanimli degil")
+        elif op == J.STORE:
+            r = vs.pop()
+            if arg in reg:
+                if r != reg[arg]:
+                    a.e(A.mov(reg[arg], r))
+            else:
+                a.e(A.str_(r, 19, mem[arg]))
+        elif op in BIN:
+            y = vs.pop()
+            x = vs.pop()
+            d = tmp(vs)
+            a.e(BIN[op](d, x, y))
+            vs.append(d)
+        elif op == J.DIM:
+            pass
+        elif op == J.ALOAD:
+            if arg not in arr:
+                raise ValueError("'" + arg + "' dizi degil")
+            i = vs.pop()
+            off, n = arr[arg]
+            load_imm(a, 12, n)
+            a.e(A.cmp_r(i, 12)); a.bcond(2, "oob")
+            abase(a, off)
+            d = tmp(vs)
+            a.e(ldr_x(d, 9, i))
+            vs.append(d)
+        elif op == J.ASTORE:
+            if arg not in arr:
+                raise ValueError("'" + arg + "' dizi degil")
+            v = vs.pop()
+            i = vs.pop()
+            off, n = arr[arg]
+            load_imm(a, 12, n)
+            a.e(A.cmp_r(i, 12)); a.bcond(2, "oob")
+            abase(a, off)
+            a.e(str_x(v, 9, i))
+        elif op == J.NEG:
+            r = vs.pop()
+            d = tmp(vs)
+            a.e(A.sub_r(d, 31, r))
+            vs.append(d)
+        elif op in CMP:
+            y = vs.pop()
+            x = vs.pop()
+            d = tmp(vs)
+            a.e(A.cmp_r(x, y))
+            a.e(A.cset(d, CMP[op]))
+            vs.append(d)
+        elif op == J.JMP:
+            a.b(f"b{arg}")
+        elif op == J.JZ:
+            a.cbz(vs.pop(), f"b{arg}")
+        elif op == J.PRINT:
+            r = vs.pop()
+            if r != 0:
+                a.e(A.mov(0, r))
+            a.bl("print_int")
+        else:
+            raise ValueError(f"makine koduna cevrilemeyen komut: {J.NAMES[op]}")
+    if vs:
+        raise ValueError("ic hata: yigin dengesiz")
+    a.label(f"b{len(code)}")
+    a.e(A.movz(0, 0)); a.e(A.movz(8, 93)); a.e(A.SVC)
+    a.label("oob")
+    a.e(A.movz(0, 2)); a.e(A.movz(8, 93)); a.e(A.SVC)
+    print_int(a)
+    a.link()
+    return a.w
+
+jyc.compile_code = compile_code
+
+if __name__ == "__main__":
+    jyc.main()

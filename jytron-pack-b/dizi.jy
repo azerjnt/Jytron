@@ -1,0 +1,15 @@
+dizi a[8]
+i = 0
+tekrar i < 8
+  a[i] = i * i
+  i = i + 1
+son
+t = 0
+i = 0
+tekrar i < 8
+  t = t + a[i]
+  i = i + 1
+son
+yaz(t)
+yaz(a[7])
+yaz(a[8])

@@ -1,0 +1,18 @@
+paket w[1024]
+i = 0
+c = 0
+tekrar i < 1024
+  w[i] = c
+  c = c + 5
+  eger c > 15
+    c = c - 16
+  son
+  i = i + 1
+son
+t = 0
+i = 0
+tekrar i < 1024
+  t = t + w[i] * (i + 1)
+  i = i + 1
+son
+yaz(t)

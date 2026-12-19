@@ -1,0 +1,43 @@
+dizi sc[9]
+dizi y[9]
+paket w[2592]
+int8 x[288]
+i = 0
+pa = 0
+pd = 0
+tekrar i < 2592
+    w[i] = pa * 1 + 0
+    pa = pa + 7
+    pd = pd + 1
+    eger pd == 5
+        pd = 0
+        pa = pa + 1
+    son
+    eger pa >= 16
+        pa = pa - 16
+    son
+    i = i + 1
+son
+i = 0
+ux = 0
+tekrar i < 288
+    x[i] = (ux - 50) * 1 + 0
+    ux = ux + 13
+    eger ux >= 101
+        ux = ux - 101
+    son
+    i = i + 1
+son
+i = 0
+tekrar i < 9
+    sc[i] = 0
+    i = i + 1
+son
+sc[0] = 31743
+sc[1] = 0
+matvec4f(w, x, sc, y, 9, 288, 1)
+r = 0
+tekrar r < 9
+    yaz(y[r])
+    r = r + 1
+son

@@ -1,0 +1,61 @@
+dizi sc[32]
+dizi s1[32]
+dizi s2[32]
+dizi y[40]
+dizi y1[40]
+dizi y2[40]
+paket w[40960]
+int8 x[1024]
+i = 0
+pa = 0
+pd = 0
+tekrar i < 40960
+    w[i] = pa
+    pa = pa + 7
+    pd = pd + 1
+    eger pd == 5
+        pd = 0
+        pa = pa + 1
+    son
+    eger pa >= 16
+        pa = pa - 16
+    son
+    i = i + 1
+son
+i = 0
+ux = 0
+tekrar i < 1024
+    x[i] = ux - 50
+    ux = ux + 13
+    eger ux >= 101
+        ux = ux - 101
+    son
+    i = i + 1
+son
+i = 0
+sv = 0
+so = 0
+tekrar i < 32
+    sc[i] = 28672 + sv + so
+    s1[i] = 1
+    s2[i] = 15360
+    sv = sv + 37
+    eger sv >= 2048
+        sv = sv - 2048
+    son
+    so = 32768 - so
+    i = i + 1
+son
+matvec4f(w, x, sc, y, 40, 1024, 1)
+matvec4(w, x, s1, y1, 40, 1024)
+matvec4f(w, x, s2, y2, 40, 1024)
+bad = 0
+r = 0
+tekrar r < 40
+    yaz(y[r])
+    eger y1[r] != y2[r]
+        bad = bad + 1
+    son
+    r = r + 1
+son
+yaz(bad)

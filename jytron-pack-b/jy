@@ -1,0 +1,24 @@
+#!/bin/bash
+# jy: Jytron calisma araci
+cd "$(dirname "$(readlink -f "$0")")" || exit 1
+c=$1; shift
+case "$c" in
+  test)   bash arac/test.sh "$@" ;;
+  bench)  bash arac/bench.sh "$@" ;;
+  run)    f=$1
+          case "$f" in
+            "$PWD"/*) f=${f#"$PWD"/} ;;
+            /*) echo "run: kaynak Jytron proje kokunde olmali" >&2; exit 2 ;;
+          esac
+          case "/$f/" in */../*) echo "run: proje disina cikis yasak" >&2; exit 2 ;; esac
+          python3 jyc2.py "$f" > /dev/null && "./${f%.jy}" ;;
+  bg)     ad=$1; shift; mkdir -p sonuc; rm -f sonuc/is_$ad.bitti
+          nohup bash -c "$*; echo \"[cikis \\$?]\"; touch sonuc/is_$ad.bitti" > sonuc/is_$ad.log 2>&1 &
+          echo "basladi: $ad" ;;
+  bak)    ad=$1; tail -n ${2:-25} sonuc/is_$ad.log; [ -f sonuc/is_$ad.bitti ] && echo "[BITTI]" || echo "[calisiyor]" ;;
+  kaydet) git add -A > /dev/null 2>&1; git commit -qm "$*" && echo "kaydedildi: $*" ;;
+  durum)  echo "== git"; git log --oneline | head -5; echo "== test"; cat sonuc/test_son.txt 2>/dev/null
+          echo "== bench (son 6)"; tail -n 6 sonuc/bench.log 2>/dev/null
+          echo "== acik isler"; sed -n '/^## Acik isler/,$p' PROJE.md | tail -n +2 | head -15 ;;
+  *)      echo "kullanim: ./jy durum | test [--vm] | bench | run f.jy | bg ad komut | bak ad [satir] | kaydet mesaj" ;;
+esac

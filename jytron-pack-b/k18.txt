@@ -1,0 +1,26 @@
+    def katman4f(self, a):
+        import numpy as np
+        f32 = np.float32
+        rr = self.st.pop()
+        y, bi, sx, xo = a
+        if y not in self.arrs or bi not in self.arrs or sx not in self.arrs or xo not in self.i8s or y in self.i8s or bi in self.i8s or sx in self.i8s:
+            raise NameError("katman4f(dizi, dizi, dizi, int8, R) bekleniyordu")
+        ys, bs, ss, xs = self.arrs[y], self.arrs[bi], self.arrs[sx], self.arrs[xo]
+        if not isinstance(rr, int) or rr <= 0 or rr % 16 or rr > len(ys) or rr > len(bs) or rr > len(xs) or len(ss) < 1:
+            raise ValueError("katman4f: sinir disi")
+        with np.errstate(all="ignore"):
+            si = np.array([int(ss[0]) & 0xFFFFFFFF], dtype=np.uint32).view(f32)[0]
+            bia = np.array([int(v) & 0xFFFFFFFF for v in bs[:rr]], dtype=np.uint32).view(f32)
+            yy = np.array([int(v) for v in ys[:rr]], dtype=np.int64).astype(np.int32).astype(f32)
+            v = yy * (si / f32(127)) + bia
+            if not np.isfinite(si) or not np.isfinite(v).all():
+                raise ValueError("katman4f: sonlu degil")
+            r = np.maximum(v, f32(0))
+            so = np.abs(r).max() / f32(127)
+            if so == 0:
+                so = f32(1)
+            q = np.clip(np.rint(r / so), -127, 127).astype(np.int64)
+            so = f32(so)
+        for i in range(rr):
+            xs[i] = int(q[i])
+        ss[0] = int(np.array([so], dtype=f32).view(np.int32)[0])

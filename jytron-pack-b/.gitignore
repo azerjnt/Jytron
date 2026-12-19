@@ -1,0 +1,7 @@
+__pycache__/
+sonuc/
+*.npz
+arsiv/ikili/
+yedek_pm7/
+testler/*
+!testler/*.*
