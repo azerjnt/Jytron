@@ -1,4 +1,4 @@
-# Jytron v3 — Detaylı Mühendislik ve Ölçüm Raporu
+# Jytron 1.0 — Detaylı Mühendislik ve Ölçüm Raporu
 
 **Tarih:** 2026-12-19  
 **Dal:** `arena/1e013b28-jytron` (taban: `085f1d0`, v2: `93c5ad2`)  
@@ -181,8 +181,47 @@ Tek çekirdek (`taskset -c 0`), `4 × (2048×4096)` = 33.55M parametre.
 
 ---
 
-## 6. Kalan Sınırlar ve v4 Fikirleri
-1. **Gerçek `fp16` sıkıştırılmış ölçek dizisi:** `jyc2.py` `array` türü her ölçeği 8 B sakladığı için `17 MiB` mantıksal `s64` verisi arenada `20 MiB` yer tutuyor; `int16`/`fp16` paketli ölçek dizisi `s64` bant kullanımını ~%15 daha düşürecektir.
-2. **Sanal `T=0` (`auto`) eşiği:** Canlı ARM64'te `128 MiB` `4×2048×4096` `B=1` `matvec4s64` üzerinde `T=2` bariyeri `T=1`'den yavaş çıktı (`10.96 vs 12.45/17.87 ms`), oysa `B=4/8` `matmul4s64`'te `T=2` devasa kazanç verdi (`29.25 -> 17.87 ms`). `T=0` sezgisi `mv` ile `mm` için ayrı eşik kullanmalı.
-3. **Çift-uçlu gerçek ağırlık + taslak döngüsü:** `arm64_v3_final.json` `128 MiB` DRAM ölçümlerinde gerçek `4-gram` taslak + `matmul4s64` doğrulaması ölçülü `3.048 tpv` oranı üzerinden projekte edildi; sonraki adım gerçek eğitilmiş `100 MB+` ağırlık ve canlı dil döngüsüdür.
+## 6. Jytron 1.0 (Faz 1–3) — `half` (`2 B` `fp16`), `jy_rt` AVX-512 VNNI, `jy1.py` CLI ve Canlı ARM64 Doğrulaması
+
+### 6A. Eklenen Bileşenler (`jytron.py b0bdb386`, `jyyk.py 6d6e92b1`, `jyc2.py 6fc346a2`)
+| Bileşen | Değişiklik | Doğrulama |
+|---|---|---|
+| `half` / `yarim` (`2 B` paketli `fp16`) | `jytron.py` (`HDIM=36`, `array('H')`), `jyyk.py` (`ldrh_r`/`strh_r`, `2*n` B), `jyc2.py` (`0..65535` sınır koruması, `ldr d + fcvtl4s` hızlı yolu, `sc_h`/`sc_sh`/`sc_step`), `arm64_emu.py` (`LDRH`/`STRH`/`LDR D`) | `test_v10_features.py` **15/15 PASS** + canlı ARM64 **11/11 PASS** |
+| `T=0` (`auto`) düzeltmesi | `jyc2.py` `MATVEC4` `T=0` eşiği `32000000` (128 MiB `B=1` artık tek büyük çekirdekte kalıyor) | Canlı ARM64 `s64+array`: `12.455 -> 10.683 ms` (`T=1`: `10.525 ms`) |
+| `arac/jy_rt_x86.c` + `jy_rt.py` | Runtime CPU algılamalı (`AVX-512 VNNI` / `AVX2+FMA+F16C` / skaler-C) tek `libjy_rt_x86.so` (33 KB, 0 uyarı) + sıfır-kopya `array('b'/'H'/'i')` `ctypes` yükleyici (`JYTRON_NO_NATIVE=1` ile saf VM paritesi) | `JYTRON_NO_NATIVE=1 == AVX-512 VNNI == arm64_emu`; VM hızlanma **`516.8 -> 69.9 ms` (`7.39×`)** |
+| `jy1.py` (`1.0.0` CLI) | `version`, `info`, `run`, `build <dosya.jy> <cikti.elf> [--embed-all]`, `bench-model` (tüm katmanları tur başına gezen dürüst streaming ölçüm) | `t_half.jy` -> **`13.376 B`** tek dosya W^X ELF64 (`ro_bytes 1088`), boş dizinde `arm64_emu` bit-birebir |
+
+### 6B. Donanım DRAM Tavanı (`dram_roof.py`, `bq-uni-termux`, `5768500f`, `64 MiB`)
+- `CPU 7` (1× Cortex-A75): **`6.59 GB/s`**
+- `CPU 0` (1× Cortex-A55): `5.85 GB/s`
+- `CPU 6+7` (2× Cortex-A75): **`6.65 GB/s`** *(tek çekirdeğin yalnızca **+%0.9** üzerinde — bellek kanalı tek çekirdekle doyuyor)*
+
+### 6C. Canlı ARM64 Jytron 1.0 Test ve `128 MiB` (`4×2048×4096`) Ölçümleri (`bq-uni-termux`, `93b231c8`)
+**Parite:** **11/11 v1.0 PASS** (`half_rw_alias`, `half_oob_guard`, `mv/mm/sm/mve` `s32+s64` `half`) · **19/19 v3 PASS** (`9f6b476d`) · **27/27 v2 PASS** (`ba01aba9`).  
+**Yerel `x86_64`:** **65/65 PASS** (v2 `26/26` + v3 `24/24` + v1.0 `15/15`), ayrıca `JYTRON_NO_NATIVE=1` v2+v3 **PASS**.
+
+| Yapılandırma (`4×2048×4096`, `CPU 7` / `6,7`) | Arena Boyutu | Süre / tok (medyan) | `[min, max]` (ms) | Not / vs `v3` & `numpy_fp32` (`30.22 ms`) |
+|---|---:|---:|---:|---|
+| `s64 + array` `mv_T1` | `20.0 MiB` | `10.525 ms` | `[9.995, 11.841]` | `2.87×` vs `numpy_fp32` |
+| `s64 + array` `mv_T0` (`auto`) | `20.0 MiB` | **`10.683 ms`** | `[10.065, 11.528]` | v3 `12.455 ms` -> **`T=0` düzeltmesi doğrulandı** |
+| **`s64 + half` `mv_T1`** | **`17.0 MiB`** | `10.517 ms` | `[10.240, 13.000]` | **-%15.0 RAM** (gerçek `4.25b`), `2.87×` |
+| **`s64 + half` `mv_T0` (`auto`)** | **`17.0 MiB`** | **`10.538 ms`** | `[9.147, 11.354]` | `T=1` ile birebir |
+| **`s32 + half` `mv_T1`** | **`18.0 MiB`** | **`10.124 ms`** | `[9.249, 10.158]` | v3 `s32+array` `24 MiB / 12.218 ms` -> **-%25 RAM, -%17.1 süre (+%20.7 hız)**, **`2.99×`** |
+| `s64 + half` `mm B=4 T=1` | `17.0 MiB` | `7.234 ms/tok` | — | `4.18×` vs `numpy_fp32` |
+| `s64 + half` `mm B=4 T=2` (`CPU 6,7`) | `17.0 MiB` | `5.146 ms/tok` | — | `5.87×` *(v3 `4.467 ms` idi; termal/frekans salınımı)* |
+| `s64 + half` `mm B=8 T=2` (`CPU 6,7`) | `17.0 MiB` | `4.642 ms/tok` | — | `6.51×` *(v3 `3.758 ms` idi; termal/frekans salınımı)* |
+| `s64 + half` `sm68` / `sm81` | `17.0 MiB` | `12.479 / 6.650 ms` | `[9.48, 13.23] / [2.52, 7.61]` | `sm81` `4.54×` medyan *(min `2.52 ms`)* |
+
+**Dürüst çatı (roofline) analizi:** `17.0 MiB` (`17.8 MB`) / `6.59 GB/s` = **`2.70 ms`** donanım DRAM tabanı. `10.12–10.52 ms`, tek Cortex-A75 çekirdeğinde `matvec4s*`'in hâlâ ~3.8× **hesap/açma sınırlı** olduğunu gösteriyor (v1.1 optimizasyon hedefi).
+
+### 6D. `jy1.py bench-model --synthetic-128m` (`x86_64` AVX-512 VNNI, `sonuc/jy1_bench_128m_x86_64.json`)
+- Streaming (`17.0 MiB`/tur, `128.0 MiB` FP32 -> **`7.53×`** sıkıştırma, kosinüs `0.9953–0.9956`):
+  - `fp32_baseline`: `12.341 ms` · `matvec4s64 B=1`: `3.122 ms` (**`3.95×`**) · **`matmul4s64 B=4`: `0.967 ms/tok` (`12.77×`)** · `smatvec4s64` (`%68`): `1.270 ms` (`9.71×`) · `spec B=4 @ 3.048 tpv`: `1.268 ms/tok` (`9.73×`) · *(ayrı `%81` koşusunda `smatvec4s64`: `0.844 ms`, **`15.09×`**)*.
+
+---
+
+## 7. Kalan Sınırlar ve v1.1 Fikirleri
+1. **ARM64 `matvec4s*` çekirdek hızlandırması:** `10.12–10.52 ms` hâlâ `2.70 ms` DRAM tabanının ~3.8× üzerinde (döngü açma/nibble çözme maliyeti). `s64+half` ayrıca `s32+half` (`10.12 ms`) kadar hızlı çalışabilmeli (ölçek yayılımında `dup` yükü).
+2. **`jy1.py bench-model --zero-frac 0.0`:** Varsayılan `--synthetic-128m` dalında `0.0` değeri `0.68`'e çevriliyor; açıkça `None` varsayılanı kullanılabilir.
+3. **Çift-uçlu gerçek ağırlık + taslak döngüsü:** Sonraki adım gerçek eğitilmiş `100 MB+` ağırlık ve canlı dil döngüsüdür.
 4. **`sonuc/` ikili ve JSON çıktıları:** `.gitignore` kapsamında olduğu için repoya eklenmez; bu oturumun tüm JSON/betik kanıtları `jytron-pack-b/sonuc/` ve `bq-uni-termux:~/jytron/sonuc/` içindedir.

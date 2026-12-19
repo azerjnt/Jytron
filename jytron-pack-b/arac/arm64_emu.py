@@ -579,6 +579,16 @@ class AArch64Emu:
             sh = 2 if (w & 0x1000) else 0
             self._sx(rt, s32(self.mem.read_u32(self._gx(rn) + (self._gx(rm) << sh))) & MASK64)
             return
+        if (w & 0xFFE0EC00) == 0x78606800:  # LDRH [xn, xm, lsl #0/1]
+            rt, rn, rm = w & 0x1F, (w >> 5) & 0x1F, (w >> 16) & 0x1F
+            sh = 1 if (w & 0x1000) else 0
+            self._sx(rt, int.from_bytes(self.mem.read_bytes(self._gx(rn) + (self._gx(rm) << sh), 2), "little"))
+            return
+        if (w & 0xFFE0EC00) == 0x78206800:  # STRH [xn, xm, lsl #0/1]
+            rt, rn, rm = w & 0x1F, (w >> 5) & 0x1F, (w >> 16) & 0x1F
+            sh = 1 if (w & 0x1000) else 0
+            self.mem.write_bytes(self._gx(rn) + (self._gx(rm) << sh), (self._gx(rt) & 0xFFFF).to_bytes(2, "little"))
+            return
         if (w & 0xFFE0FC00) == 0xB8606800:  # LDR W [xn, xm]
             rt, rn, rm = w & 0x1F, (w >> 5) & 0x1F, (w >> 16) & 0x1F
             self._sx(rt, self.mem.read_u32(self._gx(rn) + self._gx(rm)))
@@ -595,7 +605,12 @@ class AArch64Emu:
             rt, rn, rm = w & 0x1F, (w >> 5) & 0x1F, (w >> 16) & 0x1F
             self.mem.write_u8(self._gx(rn) + self._gx(rm), self._gx(rt))
             return
-        # FP scalar LDR/STR S and Q
+        # FP scalar LDR/STR S, D, and Q
+        if (w & 0xFFC00000) == 0xFD400000:  # LDR D [xn, #off]
+            rt, rn = w & 0x1F, (w >> 5) & 0x1F
+            off = ((w >> 10) & 0xFFF) * 8
+            self.v[rt][:] = self.mem.read_bytes(self._gx(rn) + off, 8) + bytes(8)
+            return
         if (w & 0xFFC00000) == 0xBD400000:  # LDR S [xn, #off]
             rt, rn = w & 0x1F, (w >> 5) & 0x1F
             off = ((w >> 10) & 0xFFF) * 4

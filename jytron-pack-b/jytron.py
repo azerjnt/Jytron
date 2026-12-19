@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # Jytron v0.1
-import sys, re, struct, random, math
+import sys, re, struct, random, math, array as _array
 
-PUSH, LOAD, STORE, ADD, SUB, MUL, DIV, VEC, CALL, PRINT, NEG, JMP, JZ, LT, GT, EQ, LE, GE, NE, RET, DIM, ALOAD, ASTORE, PDIM, I8DIM, NOKTA4, MATVEC4, KATMAN4F, KAT2, YUKLE, PRINTS, PUTB, MATMUL4, SMATVEC4, TOPK, MATVEC4E = range(36)
+PUSH, LOAD, STORE, ADD, SUB, MUL, DIV, VEC, CALL, PRINT, NEG, JMP, JZ, LT, GT, EQ, LE, GE, NE, RET, DIM, ALOAD, ASTORE, PDIM, I8DIM, NOKTA4, MATVEC4, KATMAN4F, KAT2, YUKLE, PRINTS, PUTB, MATMUL4, SMATVEC4, TOPK, MATVEC4E, HDIM = range(37)
 
 def pack_bytes(n):
     """Bytes for n logical cells in 32-cell blocks of 16 packed bytes."""
@@ -12,7 +12,7 @@ def pack_bytes(n):
 
 TOKEN = re.compile(r"\s*(?:(\d+\.?\d*)|([A-Za-z_]\w*)|\"([^\"]*)\"|(==|!=|<=|>=|.))")
 
-ALIAS = {"print": "yaz", "if": "eger", "else": "degilse", "end": "son", "while": "tekrar", "return": "don", "array": "dizi", "pack": "paket", "load": "yukle"}
+ALIAS = {"print": "yaz", "if": "eger", "else": "degilse", "end": "son", "while": "tekrar", "return": "don", "array": "dizi", "pack": "paket", "load": "yukle", "half": "yarim"}
 
 def _strip_comment(line):
     in_str = False
@@ -302,6 +302,15 @@ class Parser:
                 raise SyntaxError("int8 ad[N]: N, 16'nin kati olmali")
             self.expect("]")
             self.emit(I8DIM, (name, n))
+        elif (k, v) == ("ID", "yarim"):
+            self.next()
+            k2, name = self.next()
+            self.expect("[")
+            n = self.next()[1]
+            if k2 != "ID" or not isinstance(n, int) or n <= 0 or n > 100000000:
+                raise SyntaxError("half ad[N]: N pozitif tam sayi olmali")
+            self.expect("]")
+            self.emit(HDIM, (name, n))
         elif (k, v) == ("ID", "dizi"):
             self.next()
             k2, name = self.next()
@@ -408,7 +417,7 @@ class Parser:
         else:
             raise SyntaxError(f"beklenmeyen '{v}'")
 
-NAMES = ["PUSH","LOAD","STORE","ADD","SUB","MUL","DIV","VEC","CALL","PRINT","NEG","JMP","JZ","LT","GT","EQ","LE","GE","NE","RET","DIM","ALOAD","ASTORE","PDIM","I8DIM","NOKTA4","MATVEC4","KATMAN4F","KAT2","YUKLE","PRINTS","PUTB","MATMUL4","SMATVEC4","TOPK","MATVEC4E"]
+NAMES = ["PUSH","LOAD","STORE","ADD","SUB","MUL","DIV","VEC","CALL","PRINT","NEG","JMP","JZ","LT","GT","EQ","LE","GE","NE","RET","DIM","ALOAD","ASTORE","PDIM","I8DIM","NOKTA4","MATVEC4","KATMAN4F","KAT2","YUKLE","PRINTS","PUTB","MATMUL4","SMATVEC4","TOPK","MATVEC4E","HDIM"]
 TABLO = [-127, -98, -76, -58, -41, -26, -13, 0, 13, 26, 41, 58, 76, 98, 127, 0]
 CMPS = {"<": LT, ">": GT, "==": EQ, "<=": LE, ">=": GE, "!=": NE}
 
@@ -514,7 +523,7 @@ BUILTINS.update({
 
 class VM:
     def __init__(self, funcs=None):
-        self.st, self.env, self.arrs, self.paks, self.i8s = [], {}, {}, {}, set()
+        self.st, self.env, self.arrs, self.paks, self.i8s, self.halfs = [], {}, {}, {}, set(), set()
         self.glob, self.funcs, self.frames = self.env, funcs or {}, []
         self.reset_metrics()
         # JUMP TABLE: opcode numarasi -> dogrudan fonksiyon
@@ -522,7 +531,7 @@ class VM:
                       self.mul, self.div, self.vec, self.call, self.show, self.neg,
                       self.jmp, self.jz, self.lt, self.gt, self.eq, self.le, self.ge, self.ne, self.ret,
                       self.dim, self.aload, self.astore, self.pdim, self.i8dim, self.nokta4, self.matvec4, self.katman4f, self.kat2, self.yukle, self.prints, self.putb,
-                      self.matmul4, self.smatvec4, self.topk, self.matvec4e]
+                      self.matmul4, self.smatvec4, self.topk, self.matvec4e, self.hdim]
 
     def reset_metrics(self):
         self.metrics = {
@@ -582,9 +591,9 @@ class VM:
     def chk(self, a, i):
         if a in self.arrs:
             arr = self.arrs[a]
-        elif a in self.env and isinstance(self.env[a], list):
+        elif a in self.env and isinstance(self.env[a], (list, _array.array)):
             arr = self.env[a]
-        elif a in self.glob and isinstance(self.glob[a], list):
+        elif a in self.glob and isinstance(self.glob[a], (list, _array.array)):
             arr = self.glob[a]
         else:
             raise NameError("dizi degil: " + a)
@@ -594,6 +603,9 @@ class VM:
     def i8dim(self, a):
         self.arrs[a[0]] = [0] * a[1]
         self.i8s.add(a[0])
+    def hdim(self, a):
+        self.arrs[a[0]] = _array.array("H", bytes(2 * a[1]))
+        self.halfs.add(a[0])
     def nokta4(self, a):
         xo = self.st.pop()
         o = self.st.pop()
@@ -626,6 +638,8 @@ class VM:
         for nm in names:
             if nm in self.paks:
                 sizes.append(pack_bytes(self.paks[nm][1]))
+            elif nm in self.halfs:
+                sizes.append(2 * len(self.arrs[nm]))
             elif nm in self.arrs and nm not in self.i8s:
                 sizes.append(4 * len(self.arrs[nm]))
             else:
@@ -653,6 +667,12 @@ class VM:
                 if len(self.paks[nm][0]) != sz:
                     raise ValueError("yukle: paket bellegi beklenen boyutta degil")
                 self.paks[nm][0][:] = data[o:o + sz]
+            elif nm in self.halfs:
+                ha = _array.array("H")
+                ha.frombytes(data[o:o + sz])
+                if sys.byteorder != "little":
+                    ha.byteswap()
+                self.arrs[nm] = ha
             else:
                 ar = self.arrs[nm]
                 for i in range(len(ar)):
@@ -716,6 +736,13 @@ class VM:
         nb_s = kk // blk
         if prs and rr * nb_s > (len(ss) - s_off):
             raise ValueError("matvec4: sinir disi")
+        if prs:
+            try:
+                import jy_rt
+                if jy_rt.matvec4s(pw, xs, ss, ys, rr, kk, blk=blk, w_off=w_off, x_off=x_off, s_off=s_off, y_off=y_off):
+                    return
+            except ImportError:
+                pass
         import numpy as np
         f32 = np.float32
         nb = kk // 32
@@ -787,6 +814,13 @@ class VM:
         self.metrics["mac_ops"] += bb * rr * kk
         self.metrics["total_acts"] += bb * kk
         self.metrics["nonzero_acts"] += sum(1 for v in xs[:bb * kk] if v != 0)
+        if prs:
+            try:
+                import jy_rt
+                if jy_rt.matmul4s(pw, xs, ss, ys, rr, kk, bb, blk=blk):
+                    return
+            except ImportError:
+                pass
         import numpy as np
         f32 = np.float32
         tab = np.array(TABLO, dtype=np.int64)
@@ -841,9 +875,27 @@ class VM:
                 or kk > len(xs) or rr > len(ys)
                 or kk * (rr // blk) > len(ss)):
             raise ValueError("smatvec4s: sinir disi")
+        self._bump("smatvec4s64" if s64 else "smatvec4s")
+        try:
+            import jy_rt
+            if jy_rt.smatvec4s(pw, xs, ss, ys, rr, kk, blk=blk):
+                nz = sum(1 for v in xs[:kk] if v != 0)
+                col_bytes = rr // 2
+                nb_s = rr // blk
+                self.metrics["weight_bytes_read"] += nz * col_bytes
+                self.metrics["weight_bytes_skipped"] += (kk - nz) * col_bytes
+                self.metrics["scale_bytes_read"] += nz * nb_s * 2
+                self.metrics["scale_bytes_skipped"] += (kk - nz) * nb_s * 2
+                self.metrics["act_bytes_read"] += kk
+                self.metrics["mac_ops"] += nz * rr
+                self.metrics["mac_ops_skipped"] += (kk - nz) * rr
+                self.metrics["total_acts"] += kk
+                self.metrics["nonzero_acts"] += nz
+                return
+        except ImportError:
+            pass
         import numpy as np
         f32 = np.float32
-        self._bump("smatvec4s64" if s64 else "smatvec4s")
         nb_col = rr // 32
         nb_s = rr // blk
         rep = blk // 32
@@ -1058,6 +1110,8 @@ class VM:
         else:
             if a in self.i8s and (not isinstance(v, int) or v < -128 or v > 127):
                 raise ValueError("int8 degeri -128..127 olmali")
+            if a in self.halfs and (not isinstance(v, int) or v < 0 or v > 65535):
+                raise ValueError("half degeri 0..65535 olmali")
             self.chk(a, i)[i] = v
     def vec(self, n):
         items = [self.st.pop() for _ in range(n)][::-1]

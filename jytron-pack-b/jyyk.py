@@ -6,8 +6,11 @@ from jyc import load_imm
 
 def ldr_x(t, n, m): return 0xF8607800 | (m << 16) | (n << 5) | t
 def str_x(t, n, m): return 0xF8207800 | (m << 16) | (n << 5) | t
+def ldrh_r(t, n, m): return 0x78607800 | (m << 16) | (n << 5) | t
+def strh_r(t, n, m): return 0x78207800 | (m << 16) | (n << 5) | t
 def ldrsw_r(t, n, m): return 0xB8A07800 | (m << 16) | (n << 5) | t
 assert ldr_x(0, 1, 2) == 0xF8627820 and str_x(0, 1, 2) == 0xF8227820
+assert ldrh_r(0, 1, 2) == 0x78627820 and strh_r(0, 1, 2) == 0x78227820
 
 def and15(d, n): return 0x92400C00 | (n << 5) | d
 def lsr_i(d, n, k): return 0xD340FC00 | (k << 16) | (n << 5) | d
@@ -27,7 +30,8 @@ def put(a, off, data):
 def base(a, r, off):
     load_imm(a, r, off)
     a.e(A.add_r(r, r, 28))
-def layout(code, arr, pks, pt):
+def layout(code, arr, pks, pt, h16m=None):
+    h16m = h16m or {}
     ys = []
     for op, arg in code:
         if op == J.YUKLE and arg not in ys:
@@ -53,6 +57,8 @@ def layout(code, arr, pks, pt):
         for nm in names:
             if nm in pks:
                 sizes.append(J.pack_bytes(pks[nm][1]))
+            elif nm in h16m:
+                sizes.append(2 * h16m[nm][1])
             elif nm in arr:
                 sizes.append(4 * arr[nm][1])
             else:
@@ -74,7 +80,8 @@ def init(a, L):
     for (fn, hx, names), (nmo, exo, top, sizes) in L["E"].items():
         put(a, nmo, fn.encode() + b"\0")
         put(a, exo, struct.pack("<8I", *struct.unpack(">8I", bytes.fromhex(hx))))
-def emit(a, arg, L, arr, pks, embed=None):
+def emit(a, arg, L, arr, pks, embed=None, h16m=None):
+    h16m = h16m or {}
     fn, hx, names = arg
     nmo, exo, top, sizes = L["E"][arg]
     SO, KO, BO = L["S"], L["K"], L["B"]
@@ -152,16 +159,24 @@ def emit(a, arg, L, arr, pks, embed=None):
             base(a, 10, pks[nm][0])
             load_imm(a, 11, sz // 8)
             ld = ldr_x
+            st = str_x
+        elif nm in h16m:
+            off, n = h16m[nm]
+            base(a, 10, off)
+            load_imm(a, 11, n)
+            ld = ldrh_r
+            st = strh_r
         else:
             off, n = arr[nm]
             base(a, 10, off)
             load_imm(a, 11, n)
             ld = ldrsw_r
+            st = str_x
         lb = u + "c%d" % k
         a.e(A.movz(13, 0))
         a.cbz(11, lb + "s")
         a.label(lb)
-        a.e(ld(12, 9, 13)); a.e(str_x(12, 10, 13))
+        a.e(ld(12, 9, 13)); a.e(st(12, 10, 13))
         a.e(A.add_i(13, 13, 1)); a.e(A.cmp_r(13, 11)); a.bcond(3, lb)
         a.label(lb + "s")
         if nm in pks and sz % 8:
