@@ -188,7 +188,8 @@ def cmd_bench_model(argv: list[str]):
     rounds = 5
     spec_b = 4
     spec_tpv = 3.048
-    zero_frac = 0.0
+    zero_frac = None
+    json_out = None
     pos = []
     i = 0
     while i < len(argv):
@@ -201,6 +202,8 @@ def cmd_bench_model(argv: list[str]):
             spec_b = int(argv[i + 1]); i += 2
         elif a == "--zero-frac":
             zero_frac = float(argv[i + 1]); i += 2
+        elif a == "--json-out":
+            json_out = argv[i + 1]; i += 2
         else:
             pos.append(a); i += 1
 
@@ -209,9 +212,11 @@ def cmd_bench_model(argv: list[str]):
         rng = np.random.default_rng(7)
         for li in range(4):
             layers.append((f"layer{li}", rng.standard_normal((2048, 4096), dtype=np.float32) * 0.02))
-        if zero_frac == 0.0:
+        if zero_frac is None:
             zero_frac = 0.68
     else:
+        if zero_frac is None:
+            zero_frac = 0.0
         if len(pos) != 1:
             sys.exit("Usage: jy1.py bench-model <model.npz> [--rounds N] [--spec-b B] [--zero-frac F]")
         z = np.load(pos[0])
@@ -330,7 +335,10 @@ def cmd_bench_model(argv: list[str]):
         "note": "Honest streaming single-core CPU measurements cycling all layers per round vs AVX-512F/AVX2 C FP32 baseline; 4.25b s64+half uses -7..+7 (code 15 invalid).",
         "per_layer": layer_reports,
     }
-    print(json.dumps(report, indent=2))
+    out_txt = json.dumps(report, indent=2)
+    if json_out:
+        Path(json_out).write_text(out_txt + "\n", encoding="utf-8")
+    print(out_txt)
 
 
 def main():

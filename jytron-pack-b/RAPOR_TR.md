@@ -220,8 +220,50 @@ Tek çekirdek (`taskset -c 0`), `4 × (2048×4096)` = 33.55M parametre.
 
 ---
 
-## 7. Kalan Sınırlar ve v1.1 Fikirleri
-1. **ARM64 `matvec4s*` çekirdek hızlandırması:** `10.12–10.52 ms` hâlâ `2.70 ms` DRAM tabanının ~3.8× üzerinde (döngü açma/nibble çözme maliyeti). `s64+half` ayrıca `s32+half` (`10.12 ms`) kadar hızlı çalışabilmeli (ölçek yayılımında `dup` yükü).
-2. **`jy1.py bench-model --zero-frac 0.0`:** Varsayılan `--synthetic-128m` dalında `0.0` değeri `0.68`'e çevriliyor; açıkça `None` varsayılanı kullanılabilir.
-3. **Çift-uçlu gerçek ağırlık + taslak döngüsü:** Sonraki adım gerçek eğitilmiş `100 MB+` ağırlık ve canlı dil döngüsüdür.
-4. **`sonuc/` ikili ve JSON çıktıları:** `.gitignore` kapsamında olduğu için repoya eklenmez; bu oturumun tüm JSON/betik kanıtları `jytron-pack-b/sonuc/` ve `bq-uni-termux:~/jytron/sonuc/` içindedir.
+## 8. Jytron v1.1 — Gerçek ARM64 DRAM Tavanı (`c3f46a29`), Kalıcı İş Parçacığı Havuzu ve Canlı `130 MiB` Spekülatif / MoE
+
+### 8A. ARM64 `arm64_mv_lab3.py` (`bq-uni-termux`, `cbca38d8`, sabitlenmiş çekirdek, `17.0 MiB` `s64+half`, `diff=0`)
+| Çekirdek / Konfigürasyon | Medyan (ms) | `[min, max]` (ms) | Eff. GB/s | vs `numpy FP32` (`30.22 ms`) |
+|---|---:|---:|---:|---:|
+| `dram_read` (`LDP Q` tabanı, `T=1`, CPU 7) | `4.641` | `[2.379, 5.067]` | `3.84` | `6.51×` |
+| `dram_read` (`LDP Q` tabanı, `T=8`, CPU 0-7) | **`3.210`** | `[2.208, 3.490]` | `5.55` | `9.41×` |
+| `k2_tbl_1r` (1-satır sıralı, `T=1`, CPU 7) | **`8.185`** | `[7.073, 8.749]` | `2.18` | **`3.69×`** |
+| `k2_tbl_ldnp` (`T=2`, CPU 6,7) | `5.440` | `[4.686, 5.474]` | `3.28` | `5.56×` |
+| `k2_tbl_dual` (`T=4`, CPU 0,1,6,7, `a64`) | `4.428` | `[3.687, 7.002]` | `4.03` | `6.83×` |
+| `k2_fuse64` (`T=8`, statik bölümleme) | `6.805` | `[4.929, 7.230]` | `2.62` | `4.44×` *(A75, A55'i bekledi)* |
+| `k2_tbl_pipe` (`T=8`, atomik `g=64`) | `3.184` | `[2.726, 5.187]` | `5.60` | `9.49×` |
+| **`k2_tbl_dual` (`T=8`, atomik `g=32`)** | **`2.996`** | `[2.081, 4.392]` | **`5.95`** | **`10.09×`** *(DRAM tabanında)* |
+
+*Not:* `diag_notbl_2r` (tanı amaçlı sıfır-`TBL`, `-161` vs `-2771`) `8.206 ms` vererek `TBL`'nin tek çekirdekte darboğaz olmadığını kanıtladı; gerçek kazanç `ldr_d_o` 4-ölçek birleştirme, 1-satır sıralı erişim (`T=1`), çift `sdot` akümülatörü + kaba atomik `grain=32` (`big.LITTLE`) ile geldi.
+
+### 8B. Gerçek Derlenmiş `.jy` ELF64 (`jyc2.py` v1.1 + Kalıcı `futex` Havuzu, `c3f46a29`, `bq-uni-termux`)
+- **`jypack.py` canlı doğrulama:** `t_sum_elf=352 B` ve `half_elf=676 B` tek dosya W^X ELF64 ikilileri boş dizinde VM ile bit-birebir (`LIVE_JYPACK_OK`).
+- **Parite:** **7/7 `s64+half`** (`R=17,K=192`, `R=16,K=320`, `R=32,K=256`, `R=64,K=512`) + **5/5 çoklu-çağrı kalıcı havuz yeniden-kullanım testi** (`T=2 -> T -> T=1 -> T`, **`max_diff=0`**).
+- **`128 MiB -> 17.0 MiB` (`4×2048×4096`, `y0=12678` tüm T'lerde birebir):**
+
+| Sürüm | `T=1` | `T=2` | `T=4` | **`T=8`** | vs `v1.0` (`10.52 ms`) | vs `numpy FP32` (`30.22 ms`) |
+|---|---:|---:|---:|---:|---:|---:|
+| v1.0 (`6fc346a2`, `clone`/çağrı) | `10.517 ms` | — | — | — | `1.00×` | `2.87×` |
+| v1.1 (`5e808623`, SIMD+`g=32`, `clone`/çağrı) | **`9.192 ms`** | `10.040 ms` | `9.224 ms` | `11.935 ms` | `1.14×` (`T=1`) | `3.29×` (`T=1`) |
+| **v1.1+POOL (`c3f46a29`, kalıcı `futex` havuzu)** | **`9.231 ms`** | **`6.548 ms`** | **`5.129 ms`** | **`3.743 ms`** `[2.780, 5.229]` | **`2.81×`** (`min 3.78×`) | **`8.07×` (`min 10.87×`)** |
+
+*Kritik bulgu:* Katman başına `clone()+exit()` maliyeti (~`2.2 ms`/katman, 4 katmanda ~`8.9 ms`) kalıcı `CLONE_THREAD` + `FUTEX_WAIT/WAKE_PRIVATE` havuzuyla kaldırıldığında `T=8` süresi `11.935 -> 3.743 ms` (**`3.19×`**) düştü.
+
+### 8C. `x86_64` AVX-512 VNNI v1.1 — Tek-Geçiş `B=5..8` ve Canlı `130 MiB` Spekülatif + `128 MiB` MoE
+- **`arac/jy_rt_x86.c`** (`libjy_rt_x86.so`, 0 uyarı): `mm_s64_vnni` içine tek-geçiş `5..8` token ve `rem 2..3` kuyruk döşemesi eklendi (`B=5` doğrulama `5.928 -> 4.600 ms`, `B=4` `4.162 -> 3.435 ms`).
+- **Testler:** **65/65 yerel test PASS** (`py == AVX-512 VNNI == ARM64` bit-birebir) + `JYTRON_NO_NATIVE=1` PASS (VM `527.6 -> 70.7 ms`, **`7.46×`**).
+- **`arac/bench_real_spec_128m.py`** (`sonuc/real_spec_128m_x86_64.json`, `FP32=130.00 -> s64+half=17.27 MiB`, **`7.53×`**, `avg_cos=0.99545`, `head_cos=0.99544`, tek çekirdek):
+  - `FP32 C AVX-512 B=1`: `12.389 ms/tok` · `s64+half B=1`: `1.948 ms/tok` (**`6.36×`**)
+  - **`SPEC B4(k=3, p~0.70)`**: `EXACT(48/48)`, `rounds=17`, `tpv=2.824`, `draft=0.036 ms`, `verify=3.470 ms`, **`e2e=1.243 ms/tok (9.97×)`**
+  - `SPEC B4(k=3, p~0.85)`: `EXACT(48/48)`, `tpv=2.526`, `e2e=1.375 ms/tok` (`9.01×`)
+  - `SPEC B5(k=4, p~0.75)`: `EXACT(48/48)`, `tpv=2.667`, `verify=4.600 ms`, `e2e=1.744 ms/tok` (`7.11×`)
+  - `SPEC B8(k=7, p~0.85)`: `EXACT(48/48)`, `tpv=4.364`, `verify=7.805 ms`, `e2e=1.808 ms/tok` (`6.85×`)
+  - **`MoE top-2/8` (`128 -> 17 MiB`)**: dense **`0.547 ms/tok (22.64×)`**, `sp(75.2%)` **`0.283 ms/tok (43.79× vs 130 MiB yoğun FP32)`**.
+- **`jy1.py` iyileştirmeleri ve gerçek `.npz` ölçümleri:** `--zero-frac None` ve `--json-out` eklendi. `model{,_f,_q}.npz` (`2.5 -> 0.332 MiB`, `7.53×`, `cos=0.9930..0.9955`, `auto=matmul4s64`): `0.025 ms/tok` (`4.98×–5.98×` L2 içi).
+
+---
+
+## 9. Kalan Sınırlar (v1.2)
+1. **Gerçek eğitilmiş `100 MB+` ağırlık + canlı dil döngüsü:** Tüm çekirdekler/spekülatif/MoE hızları kanıtlandı; sonraki adım gerçek `100 MB+` eğitilmiş model ağırlığıyla uçtan uca metin kalitesi + hız ölçümüdür.
+2. **`T=0` (`auto`) kalibrasyonu:** `jyc2.py` şu an `32M MAC` altında `T=1` seçiyor; kalıcı havuzla (`c3f46a29`) büyük matrislerde (`>= 4M MAC`) `T=8` açıkça **2.47×** daha hızlıdır (`3.74 ms` vs `9.23 ms`).
+3. **`sonuc/` ikili ve JSON çıktıları:** `.gitignore` kapsamında olduğu için repoya eklenmez; yerel ve telefon çıktıları `jytron-pack-b/sonuc/` ile `bq-uni-termux:~/jytron/claude_work/v11/` içindedir.
