@@ -1563,18 +1563,18 @@ def compile_code(code, funcs=None, embed=None):
             for tok in range(4):
                 bo = 128 * tok
                 if s64:
-                    # Fused s64: sum both 32-weight halves sharing one s64 scale in exact int32!
-                    a.e(ldp_q(1, 2, wXp, bo)); a.e(eor16(12, 12, 12))
-                    a.e(sdot(12, 4, 1)); a.e(sdot(12, 8, 2))
-                    a.e(ldp_q(1, 2, wXp, bo + 32))
-                    a.e(sdot(12, 5, 1)); a.e(sdot(12, 9, 2))
-                    a.e(ldp_q(1, 2, wXp, bo + 64)); a.e(eor16(13, 13, 13))
-                    a.e(sdot(13, 6, 1)); a.e(sdot(13, 10, 2))
-                    a.e(ldp_q(1, 2, wXp, bo + 96))
-                    a.e(sdot(13, 7, 1)); a.e(sdot(13, 11, 2))
-                    a.e(scvtf4s(12, 12)); a.e(scvtf4s(13, 13))
-                    a.e(fmla4s_e(16 + 4 * tok, 12, 0, 0))
-                    a.e(fmla4s_e(16 + 4 * tok + 2, 13, 3, 0))
+                    # v1.3 pipelined 8-acc s64: odd regs v17,19..31 = int32 sdot accs (cleared before 4t!),
+                    # even regs v16,18..30 = fp32 accs. Dual x-buffers (v1,v2) and (v12,v13) break RAW stalls!
+                    r0 = 17 + 4 * tok
+                    r1 = 19 + 4 * tok
+                    a.e(ldp_q(1, 2, wXp, bo)); a.e(ldp_q(12, 13, wXp, bo + 32))
+                    a.e(eor16(r0, r0, r0))
+                    a.e(sdot(r0, 4, 1)); a.e(sdot(r0, 8, 2))
+                    a.e(sdot(r0, 5, 12)); a.e(sdot(r0, 9, 13))
+                    a.e(ldp_q(1, 2, wXp, bo + 64)); a.e(ldp_q(12, 13, wXp, bo + 96))
+                    a.e(eor16(r1, r1, r1))
+                    a.e(sdot(r1, 6, 1)); a.e(sdot(r1, 10, 2))
+                    a.e(sdot(r1, 7, 12)); a.e(sdot(r1, 11, 13))
                 else:
                     a.e(ldp_q(1, 2, wXp, bo)); a.e(eor16(12, 12, 12))
                     a.e(ldp_q(3, 13, wXp, bo + 32))
@@ -1588,8 +1588,19 @@ def compile_code(code, funcs=None, embed=None):
                     a.e(eor16(1, 1, 1)); a.e(sdot(1, 7, 3)); a.e(sdot(1, 11, 13))
                     a.e(scvtf4s(12, 12)); a.e(scvtf4s(1, 1))
                     a.e(fmla4s_e(16 + 4 * tok + 2, 12, 0, 2)); a.e(fmla4s_e(16 + 4 * tok + 3, 1, 0, 3))
+            if s64:
+                for tok in range(4):
+                    a.e(scvtf4s(17 + 4 * tok, 17 + 4 * tok))
+                    a.e(scvtf4s(19 + 4 * tok, 19 + 4 * tok))
+                for tok in range(4):
+                    a.e(fmla4s_e(16 + 4 * tok, 17 + 4 * tok, 0, 0))
+                    a.e(fmla4s_e(18 + 4 * tok, 19 + 4 * tok, 3, 0))
             a.e(A.add_i(wXp, wXp, 512))
             a.e(subs_i(wQ, wQ, 1)); a.bcond(1, lb + "4qp")
+            if s64:
+                for tok in range(4):
+                    a.e(eor16(17 + 4 * tok, 17 + 4 * tok, 17 + 4 * tok))
+                    a.e(eor16(19 + 4 * tok, 19 + 4 * tok, 19 + 4 * tok))
             a.e(lsr_i(wBoff, wN, 2)); a.e(lsl_i(wBoff, wBoff, 7))
             a.b(lb + "4t")
             a.label(lb + "4q")
