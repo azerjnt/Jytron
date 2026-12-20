@@ -63,6 +63,8 @@ def _load_lib():
         lib.jy_rt_matmul_t.restype = ctypes.c_int
         lib.jy_rt_smatvec.argtypes = [u8p, i8p, u16p, i32p, ctypes.c_int, ctypes.c_int, ctypes.c_int]
         lib.jy_rt_smatvec.restype = ctypes.c_int
+        lib.jy_rt_smatvec_t.argtypes = [u8p, i8p, u16p, i32p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        lib.jy_rt_smatvec_t.restype = ctypes.c_int
         lib.jy_rt_fp32_mv.argtypes = [fp, fp, fp, ctypes.c_int, ctypes.c_int]
         lib.jy_rt_fp32_mv.restype = ctypes.c_int
         lib.jy_rt_fp32_mv_t.argtypes = [fp, fp, fp, ctypes.c_int, ctypes.c_int, ctypes.c_int]
@@ -153,7 +155,8 @@ def matmul4s(pw, X_seq, sc_seq, Y_out, R: int, K: int, B: int, blk: int = 32,
     return _call_with_out(lambda out: lib.jy_rt_matmul_t(wp, xp, sp, out, R, K, B, blk, int(threads)), Y_out, B * R, 0)
 
 
-def smatvec4s(pw, x_seq, sc_seq, y_out, R: int, K: int, blk: int = 32) -> bool:
+def smatvec4s(pw, x_seq, sc_seq, y_out, R: int, K: int, blk: int = 32,
+              threads: int = 1) -> bool:
     lib = _load_lib()
     if lib is None:
         return False
@@ -161,4 +164,4 @@ def smatvec4s(pw, x_seq, sc_seq, y_out, R: int, K: int, blk: int = 32) -> bool:
     wp = _as_u8_ptr(pw)
     xp = _as_i8_ptr(x_seq, K)
     sp = _as_u16_ptr(sc_seq, ns)
-    return _call_with_out(lambda out: lib.jy_rt_smatvec(wp, xp, sp, out, R, K, blk), y_out, R, 0)
+    return _call_with_out(lambda out: lib.jy_rt_smatvec_t(wp, xp, sp, out, R, K, blk, int(threads)), y_out, R, 0)

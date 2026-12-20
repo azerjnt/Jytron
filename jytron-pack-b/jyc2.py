@@ -431,20 +431,33 @@ def compile_code(code, funcs=None, embed=None):
         a.e(DMB_ISH)
         a.e(A.add_i(13, 12, 8))
         a.e(ldar_w(10, 13)); a.e(add_w_i(10, 10, 1)); a.e(stlr_w(10, 13))
+        # v1.5 wake guard: only invoke FUTEX_WAKE(&gen) if >=1 worker is actually sleeping!
+        a.e(DMB_ISH)
+        a.e(A.add_i(10, 12, 40)); a.e(ldar_w(10, 10)); a.cbz(10, lb_name + "nw")
         a.e(A.mov(0, 13)); a.e(A.movz(1, 129)); a.e(A.movz(2, 8)); a.e(A.movz(3, 0))
         a.e(A.movz(8, 98)); a.e(A.SVC)
+        a.label(lb_name + "nw")
         a.bl(lb_name + "w")
         load_imm(a, 12, syn + 4256); a.e(A.add_r(12, 12, 28))
         a.e(A.add_i(13, 12, 24))
+        a.e(A.add_i(14, 12, 48))  # &pool.main_sleep
         a.label(lb_name + "pw")
-        load_imm(a, 15, 20000)
+        load_imm(a, 15, 200000)
         a.label(lb_name + "pws")
         a.e(ldar_w(2, 13)); a.cbz(2, lb_name + "x")
         a.e(yield_i())
         a.e(subs_i(15, 15, 1)); a.bcond(1, lb_name + "pws")
+        # Dekker wake guard before FUTEX_WAIT(&rem): main_sleep++ -> dmb ish -> recheck rem
+        a.e(A.movz(0, 1)); a.e(ldaddal_w(0, 14, 10))
+        a.e(DMB_ISH)
+        a.e(ldar_w(2, 13)); a.cbz(2, lb_name + "pwx")
         a.e(A.mov(0, 13)); a.e(A.movz(1, 128)); a.e(A.movz(3, 0))
         a.e(A.movz(8, 98)); a.e(A.SVC)
+        a.e(movn0(0)); a.e(ldaddal_w(0, 14, 10))
         a.b(lb_name + "pw")
+        a.label(lb_name + "pwx")
+        a.e(movn0(0)); a.e(ldaddal_w(0, 14, 10))
+        a.b(lb_name + "x")
         a.label(lb_name + "j")
         a.bl(lb_name + "w")
         a.label(lb_name + "x")
@@ -1087,7 +1100,8 @@ def compile_code(code, funcs=None, embed=None):
                 load_imm(a, sy, syn); a.e(A.add_r(sy, sy, 28))
                 a.e(str_o(rw, sy, 8)); a.e(str_o(rx, sy, 16)); a.e(str_o(rs, sy, 24)); a.e(str_o(ry, sy, 32))
                 a.e(str_o(rr, sy, 40)); a.e(str_o(kk, sy, 48)); a.e(str_o(tt, sy, 120)); a.e(str_o(31, sy, 0))
-                a.e(A.movz(g, 1)); load_imm(a, t2, 131072 if (s64 and prs and sc_h) else 32768)
+                # v1.5 grain=16 (65536w) beats g=32 on live big.LITTLE bq-uni-termux (-31.4% mv, -32.3% b8!)
+                a.e(A.movz(g, 1)); load_imm(a, t2, 65536 if (s64 and prs and sc_h) else 32768)
                 a.label(lb + "G")
                 a.e(mul_x(t1, g, kk)); a.e(A.cmp_r(t1, t2)); a.bcond(2, lb + "H")
                 a.e(mul_x(t1, g, tt)); a.e(lsl_i(t1, t1, 2)); a.e(A.cmp_r(t1, rr)); a.bcond(2, lb + "H")
@@ -1139,8 +1153,8 @@ def compile_code(code, funcs=None, embed=None):
                     a.label(lb + "q2s")
                     a.e(ldr_d_o(14, wP)); a.e(fcvtl4s(14, 14)); a.e(A.add_i(wP, wP, 8))
                     a.e(ldr_d_o(15, wP1)); a.e(fcvtl4s(15, 15)); a.e(A.add_i(wP1, wP1, 8))
-                    a.e(0xF9800001 | ((256 // 8) << 10) | (wW << 5))   # prfm pldl1strm, [wW, #256]
-                    a.e(0xF9800001 | ((256 // 8) << 10) | (wW1 << 5))  # prfm pldl1strm, [wW1, #256]
+                    a.e(0xF9800000 | ((256 // 8) << 10) | (wW << 5))   # prfm pldl1keep, [wW, #256]
+                    a.e(0xF9800000 | ((256 // 8) << 10) | (wW1 << 5))  # prfm pldl1keep, [wW1, #256]
                     for si in range(4):
                         xo, wo = 64 * si, 32 * si
                         a.e(ldp_q(24, 25, wA, xo)); a.e(ldp_q(26, 27, wA, xo + 32))
@@ -1290,7 +1304,7 @@ def compile_code(code, funcs=None, embed=None):
                 a.cbz(wQ, lb + "t")
                 a.label(lb + "q")
                 a.e(ldr_d_o(14, wP)); a.e(fcvtl4s(14, 14)); a.e(A.add_i(wP, wP, 8))
-                a.e(0xF9800001 | ((256 // 8) << 10) | (wW << 5))  # prfm pldl1strm, [wW, #256]
+                a.e(0xF9800000 | ((256 // 8) << 10) | (wW << 5))  # prfm pldl1keep, [wW, #256]
                 for si in range(4):
                     a.e(ldp_q(0, 1, wW, 32 * si))
                     a.e(ldp_q(24, 25, wA, 64 * si)); a.e(ldp_q(26, 27, wA, 64 * si + 32))
@@ -1454,14 +1468,9 @@ def compile_code(code, funcs=None, embed=None):
             a.e(str_o(rw, sy, 8)); a.e(str_o(rx, sy, 16)); a.e(str_o(rs, sy, 24)); a.e(str_o(ry, sy, 32))
             a.e(str_o(rr, sy, 40)); a.e(str_o(kk, sy, 48)); a.e(str_o(tt, sy, 120)); a.e(str_o(bb, sy, 128))
             a.e(str_o(31, sy, 0))
-            # v1.4 grain: live lab2 on bq-uni-termux showed g=16 (65536w) beats g=32 (131072w) on B=8 (5.270 vs 5.994 ms)!
+            # v1.5 grain=16 (65536w) for both B=4 and B=8: prevents LITTLE-core tail stalls (6.449 vs 9.524 ms!)
             a.e(A.movz(g, 1))
-            if s64 and prs and sc_h:
-                a.e(A.cmp_i(bb, 8))
-                load_imm(a, t2, 131072); a.bcond(3, lb + "G")
-                load_imm(a, t2, 65536)
-            else:
-                load_imm(a, t2, 32768)
+            load_imm(a, t2, 65536 if (s64 and prs and sc_h) else 32768)
             a.label(lb + "G")
             a.e(mul_x(t1, g, kk)); a.e(A.cmp_r(t1, t2)); a.bcond(2, lb + "H")
             a.e(mul_x(t1, g, tt)); a.e(lsl_i(t1, t1, 2)); a.e(A.cmp_r(t1, rr)); a.bcond(2, lb + "H")
@@ -1596,8 +1605,8 @@ def compile_code(code, funcs=None, embed=None):
                     a.e(ldr_d_o(13, dPp, 8)); a.e(fcvtl4s(13, 13))
                     a.e(A.add_i(dPp, dPp, 16))
                 a.label(lb + "b8q")
-                a.e(0xF9800001 | ((256 // 8) << 10) | (dWp << 5))
-                a.e(0xF9800001 | ((384 // 8) << 10) | (dWp << 5))
+                a.e(0xF9800000 | ((256 // 8) << 10) | (dWp << 5))
+                a.e(0xF9800000 | ((512 // 8) << 10) | (dWp << 5))
                 for si in range(4):
                     cur = 4 if (si & 1) == 0 else 8
                     nxt = 8 if (si & 1) == 0 else 4
@@ -1673,8 +1682,8 @@ def compile_code(code, funcs=None, embed=None):
                     a.e(ldr_d_o(13, dPp, 8)); a.e(fcvtl4s(13, 13))
                     a.e(A.add_i(dPp, dPp, 16))
                 a.label(lb + "b4q")
-                a.e(0xF9800001 | ((256 // 8) << 10) | (dWp << 5))
-                a.e(0xF9800001 | ((384 // 8) << 10) | (dWp << 5))
+                a.e(0xF9800000 | ((256 // 8) << 10) | (dWp << 5))
+                a.e(0xF9800000 | ((512 // 8) << 10) | (dWp << 5))
                 for si in range(4):
                     cur = 4 if (si & 1) == 0 else 8
                     nxt = 8 if (si & 1) == 0 else 4
@@ -1753,7 +1762,7 @@ def compile_code(code, funcs=None, embed=None):
             a.e(lsr_i(wT1, wT0, 2)); a.e(mul_x(wT1, wT1, wQ)); a.e(lsl_i(wT1, wT1, 9))
             a.e(A.add_r(wXp, wXp, wT1))
             a.label(lb + "4qp")
-            a.e(0xF9800001 | ((256 // 8) << 10) | (wW << 5))  # prfm pldl1strm, [wW, #256]
+            a.e(0xF9800000 | ((256 // 8) << 10) | (wW << 5))  # prfm pldl1keep, [wW, #256]
             a.e(ldp_q(0, 1, wW, 0)); a.e(ldp_q(2, 3, wW, 32)); a.e(A.add_i(wW, wW, 64))
             for k in range(4):
                 a.e(and16(4 + k, k, 15)); a.e(ushr4(8 + k, k))
@@ -2468,17 +2477,26 @@ def compile_code(code, funcs=None, embed=None):
     if pool_labels:
         # Persistent worker loop: x19 = pool, x20 = my_gen, x22 = tid (1..7), x28 = arena
         a.label("pool_wrk")
-        a.e(A.add_i(13, 19, 8))  # &pool.gen
+        a.e(A.add_i(13, 19, 8))   # &pool.gen
+        a.e(A.add_i(14, 19, 40))  # &pool.sleepers
         a.label("pw_lp")
-        load_imm(a, 15, 20000)
+        load_imm(a, 15, 200000)
         a.label("pw_sp")
         a.e(ldar_w(21, 13))
         a.e(A.cmp_r(21, 20)); a.bcond(1, "pw_go")
         a.e(yield_i())
         a.e(subs_i(15, 15, 1)); a.bcond(1, "pw_sp")
+        # Dekker wake guard: sleepers++ -> dmb ish -> recheck gen before FUTEX_WAIT
+        a.e(A.movz(0, 1)); a.e(ldaddal_w(0, 14, 2))
+        a.e(DMB_ISH)
+        a.e(ldar_w(21, 13))
+        a.e(A.cmp_r(21, 20)); a.bcond(1, "pw_go_d")
         a.e(A.mov(0, 13)); a.e(A.movz(1, 128)); a.e(A.mov(2, 20)); a.e(A.movz(3, 0))
         a.e(A.movz(8, 98)); a.e(A.SVC)  # FUTEX_WAIT_PRIVATE(&gen, my_gen)
+        a.e(movn0(0)); a.e(ldaddal_w(0, 14, 2))
         a.b("pw_lp")
+        a.label("pw_go_d")
+        a.e(movn0(0)); a.e(ldaddal_w(0, 14, 2))
         a.label("pw_go")
         a.e(A.mov(20, 21))
         a.e(DMB_ISH)
@@ -2491,6 +2509,8 @@ def compile_code(code, funcs=None, embed=None):
         a.e(movn0(0))            # w0 = -1
         a.e(ldaddal_w(0, 3, 1))  # old_rem = atomic_fetch_add(&rem, -1)
         a.e(A.cmp_i(1, 1)); a.bcond(1, "pool_wrk")
+        a.e(DMB_ISH)
+        a.e(A.add_i(2, 19, 48)); a.e(ldar_w(2, 2)); a.cbz(2, "pool_wrk")
         a.e(A.mov(0, 3)); a.e(A.movz(1, 129)); a.e(A.movz(2, 1)); a.e(A.movz(3, 0))
         a.e(A.movz(8, 98)); a.e(A.SVC)  # FUTEX_WAKE_PRIVATE(&rem, 1)
         a.b("pool_wrk")

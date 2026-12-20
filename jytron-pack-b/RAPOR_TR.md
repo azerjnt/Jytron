@@ -334,6 +334,54 @@ Tek çekirdek (`taskset -c 0`), `4 × (2048×4096)` = 33.55M parametre.
 
 ---
 
-## 11. Kalan Sınırlar (v1.5)
-1. **Gerçek ARM64 `futex` havuz gecikmesi:** Lab2'nin bariyersiz `5.270 ms` (`B=8`) hızı ile derlenmiş ELF'in `10.083 ms` (`min 7.499 ms`) sonucu arasındaki fark, `pool_wrk`'nin `20.000` spin sonrası her katman çağrısında `FUTEX_WAIT`/`FUTEX_WAKE` yapmasından kaynaklanıyor. `v1.5`'te uyarlamalı spin (`200k`) + koşullu `FUTEX_WAKE` ve gerçek `100 MB+` eğitilmiş ağırlıkla canlı dil döngüsü hedeflenmektedir.
-2. **`sonuc/` ikili ve JSON çıktıları:** `.gitignore` kapsamında olduğu için repoya eklenmez.
+## 11. v1.5 — Sıfır-Spill `2x7p/4x3p` + Paralel `smatvec4s_t` + Dekker `futex` Havuzu + `68 MiB` Canlı ARM64 + Sinirsel Draft
+
+### 11A. `x86_64` AVX-512 VNNI (`arac/jy_rt_x86.c` + `jy_rt.py`, `0` uyarı)
+- **Derleme-zamanı `JY_MM{64,32}_{2X8,4X4}_DEF` (`cases 11–14`):** `pack_x_xsum{64,32}_pad` ile yalnız `B=3 → 4x3p` ve `B=7 → 2x7p` sıfır-doldurmalı yola yönlendirildi (`B=4,5,6,8` yerel hızlı yollarını korur; ilk denemede `B=5,6` dolgusu ve çalışma-zamanı `nt_out` regresyon yarattığı için geri alındı).
+- **Çok iş parçacıklı seyrek `sm_avx512_rng` + `jy_rt_smatvec_t` (`case 10`):** 64-satır parçalı, paylaşılan `nz[]`, `jy_rt.smatvec4s(..., threads=1)` ABI uyumlu.
+- **Dekker `seq_cst` wake-guard (`jy_dispatch`):** gereksiz `FUTEX_WAKE`/uyuma penceresi kaldırıldı.
+- **Parite:** **`240/240` `matmul4s` (`B=1..9,13`, `s32/s64`, `T=1/2`, tek `R/K`) + `20/20` `smatvec4s` (`sp=0..95%`, `T=1/2`) `diff=0`**.
+- **`17.0 MiB` (`4×2048×4096`) `v1.4 → v1.5` baş başa:**
+
+| Biçim / `B` | `v1.4 T1` | **`v1.5 T1`** (`Δ`) | `v1.4 T2` | **`v1.5 T2`** (`Δ`) |
+|---|---:|---:|---:|---:|
+| `s64 B=3` | `2.380 ms` | **`1.981 ms`** (`-16.7%`) | `1.155 ms` | **`1.073 ms`** (`-7.0%`) |
+| `s64 B=7` | `4.447 ms` | **`3.776 ms`** (`-15.1%`) | `2.256 ms` | **`1.931 ms`** (`-14.4%`) |
+| `s64 B=8` *(15 tur)* | `4.207 ms` | `4.340 ms` | `2.100 ms` | `2.152 ms` |
+| `s32 B=3` | `3.112 ms` | **`2.649 ms`** (`-14.9%`) | `1.569 ms` | **`1.321 ms`** (`-15.8%`) |
+| **`s32 B=7`** | `5.886 ms` | **`4.334 ms`** (**`-26.4%`**) | `3.005 ms` | **`2.214 ms`** (**`-26.3%`**) |
+| `s32 B=8` | `4.610 ms` | `4.615 ms` | `2.331 ms` | `2.341 ms` |
+
+- **`smatvec4s` `T=1 → T=2` (`4×2048×4096`):** `s64 sp=50%: 1.872→1.331 (1.41×)` · **`sp=75%: 0.817→0.593 (1.38×)`** · **`sp=90%: 0.371→0.250 (1.48×)`**; `s32 sp=50%: 2.561→1.879` · `sp=75%: 1.032→0.827` · `sp=90%: 0.559→0.390 ms`.
+- **`arac/x86_dram_pf_lab.c`** (`136 MiB`, 1t): `STREAM 9.947 ms (13.49 GB/s)` · **`mv_4r_t0_256 15.243 ms (9.36 GB/s)`** vs `nopf 16.691` / `nta_256 19.843 ms`.
+- **`arac/bench_cold_dram_spec_100m.py` (`136 MiB` vs `1,024 MiB` `FP32`, `L3=54 MiB` üstü):**
+  - `T=1` (`FP32 92.782 ms`, `11.57 GB/s`): `s64 B1 16.461 (5.64×)` · `B8 4.924/tok (18.84×)` · `SPEC B8_k7_p85 8.282/tok (11.20×)` · `s32 B3 24.981 < B4 28.186` · `s32 B7 40.777 < B8 43.887` · **`MoE top-2/8 dense 4.294 ms/tok (21.61×)`** · **`MoE sp75% 1.895 ms/tok (48.95×)`**.
+  - `T=2` (`FP32 47.406 ms`, `22.65 GB/s`): `s64 B1 8.862 (5.35×)` · `B8 2.654/tok (17.86×)` · `SPEC B4_k3_p70 4.832/tok (9.81×)` · **`MoE top-2/8 dense 2.160 ms/tok (21.95×)`** · **`MoE sp75% 1.369 ms/tok (34.62×)`**.
+- **`arac/bench_real_spec_128m.py` (`48/48 EXACT`):** `FP32 11.054` · `s64 B1 1.853 (5.97×)` · **`SPEC B8 1.126 ms/tok (9.82×)`** · `MoE dense 0.452 (24.44×)` · `sp75% 0.259 ms (42.68×)`.
+- **`arac/bench_real_lm_spec_v12.py` (`18/18 EXACT`):** `model_q s32 BPC 2.4778 (-0.0062)` · `model_f s64 B8_K7 0.0458 ms (2.90× vs jy B1, 2.32× vs FP32)`.
+- **`arac/eval_neural_draft_v15.py` (`17.0 KiB` `s64+half` damıtılmış MLP draft, yalnız eğitim kümesi, `512` held-out token `EXACT`):**
+  - `model_q` (QAT): `K=3` `ngram 2.404 (acc=0.471) →` **`neural 2.844 (acc=0.620, +31.6%)`**; **`K=7` `ngram 2.926 (0.277) → neural 3.908 (0.419, +51.3%)`**.
+  - `model_f`: `K=7` `ngram 6.827 (0.842) →` **`neural 7.014 (0.869)`**. *(Dürüst not: `340 KiB` küçük modelde Python `ctypes` draft süresi `0.70 ms/r`, doğrulama süresini aştığı için `e2e` yavaş kalır; `136 MiB` soğuk-DRAM modelinde `0.70 ms` toplam çevrimin yalnız ~%4'üdür.)*
+
+### 11B. Canlı ARM64 (`bq-uni-termux`): `jyc2.py` v1.5 (`0ee568ab`, `129,624 B`)
+- **`arac/arm64_pool_diag.py` (`edeffb46`):** `sync_20k 0.056 → sync_200k_guard 0.040 ms`; `B=8: 20k_pk_g16 8.838 → 200k_guard_pk_g16 6.449 → pf_keep256_512 6.314 ms`; `mv_200k_g16 2.460 ms`.
+- **Derleyici yamaları:** `200000` spin + Dekker `ldaddal`/`dmb ish`/`ldar` wake-guard (`pool+40/+48`), `grain=16` (`65536w`), `prfm pldl1keep` (`0xF9800000`, `#256/#512`).
+- **Canlı doğrulama (`arac/run_v15_live.py`, iş `ca906c7f`, çıkış `0`):** **`12/12 EXACT (diff=0)`** + **`STRESS 400_T8_DISPATCHES: PASS (bad=0)`**.
+
+| Derlenmiş `17.0 MiB` ELF64 (`4×2048×4096`) | `v1.4` (`37ecd6b8`) | **`v1.5` (`ca906c7f`)** | Fark / Aralık |
+|---|---:|---:|---|
+| `mv_s64_T8` / `T0` | `3.641 / 5.561 ms` | `5.276 / 5.182 ms` | `[4.089, 6.832]` / `[4.232, 6.594]` |
+| **`mm_s64_B4_T8`** | `6.399 ms` | **`5.523 ms`** (`1.381/t`) | **`-13.7%`** `[3.714, 8.092]` |
+| **`mm_s64_B8_T8`** | `10.433 ms` | **`9.024 ms`** (`1.128/t`) | **`-13.5%`** `[7.899, 9.713]` |
+| **`mm_s64_B8_T0`** | `10.083 ms` | **`9.218 ms`** (`1.152/t`) | **`-8.6%`** `[8.031, 12.189]` |
+| **`mm_s32_B4_T8`** | `8.153 ms` | **`6.155 ms`** (`1.539/t`) | **`-24.5%`** `[6.012, 9.006]` |
+
+- **Canlı bağımsız ELF64 `SPEC_E2E` (`MemAvailable=1499 MiB`):**
+  - `L=4 (17 MiB)`: `B1=6.832 ms` · `B4=6.383 (1.596/t)` · `B8=12.100 (1.512/t)` · `SPEC_B4(p=0.7)=2.929/t (2.33× vs B1)` · **`SPEC_B8(p=0.85)=2.876/t (2.38× vs B1)`**.
+  - **`L=16 (68 MiB s64+half = 512 MiB FP32 eşdeğeri)`:** `B1=32.436 ms [min 13.978]` · `B4=21.689 (5.422/t)` · **`B8=38.539 (4.817/t)`** · `SPEC_B4(p=0.7)=9.672/t` · **`SPEC_B8(p=0.85)=8.533/t (3.80× vs B1 med, 1.64× vs B1 min)`**. *(Dürüst not: `eb-ea` alt-süreç fark ölçümü telefon zamanlayıcısında dalgalanma yarattığı için `B1 min 13.978 ms` ayrıca verilmiştir.)*
+
+---
+
+## 12. Doğrulama Özeti ve Kalan Sınırlar
+- **Yerel regresyon:** `test_v2_kernels.py` **26/26 PASS**, `test_v3_features.py` **24/24 PASS**, `test_v10_features.py` **15/15 PASS** (`7.17×` VM hızlanma), `JYTRON_NO_NATIVE=1` **15/15 PASS**, `jy1.py version/info` PASS.
+- **Sonraki adım (v1.6):** (1) `eval_neural_draft_v15.py` içindeki `17 KiB` sinirsel draft döngüsünü doğrudan C (`jy_rt_x86.c`) içine alarak Python/ctypes çağrı ek yükünü kaldırmak ve `136 MiB` soğuk-DRAM modelinde uçtan uca ölçmek; (2) ARM64 için `clock_gettime` yerleşiği ekleyerek alt-süreç fark ölçüm gürültüsünü ortadan kaldırmak; (3) `sonuc/` ikili/JSON çıktıları `.gitignore` kapsamındadır.

@@ -31,15 +31,14 @@ import jy_rt
 OUT_JSON = ROOT / "sonuc" / "cold_dram_spec_100m_x86_64.json"
 
 
-def step_tokens_s64(lib, layers, head, x_i8_buf, y_buf, head_x, head_y, R, K, V, B, T, p_x, p_y, p_hx, p_hy):
-    """Run B tokens in one batched s64+half pass through all 32 cold-DRAM layers + lm_head."""
+def step_tokens_q4(lib, layers, head, x_i8_buf, y_buf, head_x, head_y, R, K, V, B, blk, T, p_x, p_y, p_hx, p_hy):
+    """Run B tokens in one batched s64+half or s32+half pass through all 32 cold-DRAM layers + lm_head."""
     for p_w, p_s in layers:
         if B == 1:
-            rc = lib.jy_rt_matvec_t(p_w, p_x, p_s, p_y, R, K, 64, T)
+            rc = lib.jy_rt_matvec_t(p_w, p_x, p_s, p_y, R, K, blk, T)
         else:
-            rc = lib.jy_rt_matmul_t(p_w, p_x, p_s, p_y, R, K, B, 64, T)
+            rc = lib.jy_rt_matmul_t(p_w, p_x, p_s, p_y, R, K, B, blk, T)
         assert rc == 0, f"jy_rt error rc={rc}"
-    # Deterministic integer argmax projection using last layer output per token
     toks = []
     p_hw, p_hs = head
     y_np = np.frombuffer(y_buf, dtype=np.int32)[:B * R].reshape(B, R)
@@ -56,6 +55,10 @@ def step_tokens_s64(lib, layers, head, x_i8_buf, y_buf, head_x, head_y, R, K, V,
         assert rc == 0
         toks.append(int(np.argmax(hy_np)))
     return toks
+
+
+def step_tokens_s64(lib, layers, head, x_i8_buf, y_buf, head_x, head_y, R, K, V, B, T, p_x, p_y, p_hx, p_hy):
+    return step_tokens_q4(lib, layers, head, x_i8_buf, y_buf, head_x, head_y, R, K, V, B, 64, T, p_x, p_y, p_hx, p_hy)
 
 
 def main():
@@ -229,6 +232,56 @@ def main():
                 "speedup_vs_fp32_b1": round(fp32_ms / e2e_ms_tok, 2),
             }
             print(f"[T={T}] SPEC {name:10s}: EXACT({len(spec_out)}/{len(spec_out)}) rounds={rounds} tpv={tpv:.3f} e2e={e2e_ms_tok:.3f} ms/tok ({b1_ms/e2e_ms_tok:.2f}x vs jy B1, {fp32_ms/e2e_ms_tok:.2f}x vs T={T} FP32)", flush=True)
+
+        # v1.5: Cold-DRAM s32+half (144 MiB) B=1,3,4,7,8 + MoE top-2/8 (32 experts x 4 MiB = 136 MiB pool, active 2/8!)
+        s32_layer_b = R * (K // 32)
+        s32_bytes = L * (w_layer_b + s32_layer_b * 2)
+        if T == 1:
+            s32_slab = np.empty((L, s32_layer_b), dtype=np.uint16)
+            for l in range(L):
+                s32_slab[l] = np.where((np.arange(s32_layer_b) + l) & 1 == 0,
+                                       np.float16(0.0625).view(np.uint16), np.float16(0.03125).view(np.uint16))
+            s32_layers = [(w_slab[l].ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                           s32_slab[l].ctypes.data_as(ctypes.POINTER(ctypes.c_uint16))) for l in range(L)]
+        t_res["s32"] = {}
+        ref32 = None
+        for B in (1, 3, 4, 7, 8):
+            step_tokens_q4(lib, s32_layers, head, x8, y8, hx, hy, R, K, V, B, 32, T, p_x, p_y, p_hx, p_hy)
+            ts = []
+            toks = None
+            for _ in range(5):
+                t0 = time.perf_counter()
+                toks = step_tokens_q4(lib, s32_layers, head, x8, y8, hx, hy, R, K, V, B, 32, T, p_x, p_y, p_hx, p_hy)
+                ts.append((time.perf_counter() - t0) * 1e3)
+            ts.sort(); med = ts[2]; per_tok = med / B; gbs = (s32_bytes / 1e9) / (med / 1e3)
+            if B == 1: ref32 = toks[0]
+            else: assert toks[0] == ref32
+            t_res["s32"][f"B{B}"] = {"ms": round(med, 3), "ms_per_tok": round(per_tok, 3), "bw_gbs": round(gbs, 2), "speedup_vs_fp32": round(fp32_ms / per_tok, 2)}
+            print(f"[T={T}] s32+half B={B}: {med:7.3f} ms  {per_tok:6.3f}/tok  {gbs:5.2f} GB/s  {fp32_ms/per_tok:5.2f}x vs T={T} FP32", flush=True)
+
+        # v1.5: Cold-DRAM MoE top-2/8 (32 layers divided into 4 x 8 experts -> 8 active slices per token, ~34 MiB dense / 136 MiB total!)
+        x_sp = x8[:K].copy(); x_sp[np.arange(K) % 4 != 0] = 0
+        p_xsp = x_sp.ctypes.data_as(ctypes.POINTER(ctypes.c_int8))
+        moe_t = {}
+        for tag, sparse in [("dense_top2_8", False), ("sp75_top2_8", True)]:
+            ts = []
+            for it in range(7):
+                t0 = time.perf_counter()
+                for ml in range(4):
+                    e0 = (ml * 8 + ((it * 3) % 8)) % L
+                    e1 = (ml * 8 + ((it * 3 + 5) % 8)) % L
+                    for ei in (e0, e1):
+                        pw, ps = layers[ei]
+                        if sparse:
+                            rc = lib.jy_rt_smatvec_t(pw, p_xsp, ps, p_y, R, K, 64, T)
+                        else:
+                            rc = lib.jy_rt_matvec_t(pw, p_x, ps, p_y, R, K, 64, T)
+                        assert rc == 0
+                ts.append((time.perf_counter() - t0) * 1e3)
+            ts.sort(); med = ts[3]
+            moe_t[tag] = {"ms_per_tok": round(med, 3), "speedup_vs_fp32": round(fp32_ms / med, 2)}
+            print(f"[T={T}] MoE {tag:14s}: {med:6.3f} ms/tok ({fp32_ms/med:5.2f}x vs {res['fp32_equiv_mib']:.0f} MiB T={T} dense FP32!)", flush=True)
+        t_res["moe_cold_pool_136m"] = moe_t
 
         res["threads"][f"T{T}"] = t_res
 
