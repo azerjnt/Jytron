@@ -263,7 +263,41 @@ Tek çekirdek (`taskset -c 0`), `4 × (2048×4096)` = 33.55M parametre.
 
 ---
 
-## 9. Kalan Sınırlar (v1.2)
-1. **Gerçek eğitilmiş `100 MB+` ağırlık + canlı dil döngüsü:** Tüm çekirdekler/spekülatif/MoE hızları kanıtlandı; sonraki adım gerçek `100 MB+` eğitilmiş model ağırlığıyla uçtan uca metin kalitesi + hız ölçümüdür.
-2. **`T=0` (`auto`) kalibrasyonu:** `jyc2.py` şu an `32M MAC` altında `T=1` seçiyor; kalıcı havuzla (`c3f46a29`) büyük matrislerde (`>= 4M MAC`) `T=8` açıkça **2.47×** daha hızlıdır (`3.74 ms` vs `9.23 ms`).
-3. **`sonuc/` ikili ve JSON çıktıları:** `.gitignore` kapsamında olduğu için repoya eklenmez; yerel ve telefon çıktıları `jytron-pack-b/sonuc/` ile `bq-uni-termux:~/jytron/claude_work/v11/` içindedir.
+## 9. Jytron v1.2 — Kalıcı Havuzlu `MATMUL4`, `s64` Birleştirme, `T=0` Kalibrasyonu, AVX-512 `2×N` ve Gerçek Eğitilmiş Ağırlıkla Uçtan Uca Spekülatif Kod Çözme
+
+### 9A. `jyc2.py` (`1448b61e`) Mimari Yükseltmeleri (ARM64)
+- **Ortak kalıcı havuz dağıtıcısı (`emit_pool_dispatch`):** `MATVEC4` içindeki `CLONE_THREAD` + `FUTEX_WAIT/WAKE_PRIVATE` havuz kodu çıkarılarak `MATMUL4` ile paylaşıldı; `MATMUL4`'ün çağrı başına `clone()+exit()` ek yükü kaldırıldı ve `tt` yazmaç bağımsız biçimde `syn+120`'den okundu.
+- **Kaba atomik satır parçası (`grain=32`):** Boş `wC=5` yazmacıyla `MATMUL4` içine `[wO .. min(wO+wG, wR))` satır döngüsü eklendi (`s64+half` için `131072` eşiği -> `2048×4096`'da `g=32`, 64 parça).
+- **`s64` `sdot` birleştirme + prefetch (`4qp`):** Aynı `s64` ölçeğini paylaşan iki 32-ağırlıklı yarı `int32` içinde `sdot` ile birleştirildi (`v12`/`v13` ayrı akümülatör, 2× -> 1× `scvtf4s`/`fmla4s_e`); `prfm pldl1strm, [wW, #256]` eklendi.
+- **`T=0` (`auto`) kalibrasyonu:** `MATVEC4` `>= 4M MAC -> T=8` (aksi `T=1`); `MATMUL4` `>= 16M MAC -> T=8`, `>= 8M -> T=2`, aksi `T=1`.
+- **Doğrulama:** **65/65 yerel test PASS** (`v1.0` 15/15, `v2` 26/26, `v3` 24/24) + `JYTRON_NO_NATIVE=1` **15/15 PASS**.
+- **Canlı ARM64 (`bq-uni-termux`) durumu:** `ab_devices` aktif nabız veriyor (`05:38:10+00`), ancak köprü yeni işleri `pending` durumunda bırakıyor (`cf99aa3a`, `7eb01ec5`, `f74481b1`, `3fe16b65`). Köprü tekrar iş talep ettiğinde `boot_v12_live.py` karma havuz paritesini ve `17.0 MiB` `mv`/`mm B=4`/`mm B=8` (`T=0,1,2,4,8`) canlı ölçümlerini üretecektir.
+
+### 9B. `x86_64` AVX-512 VNNI `2-row × N-token` Döşemesi (`arac/jy_rt_x86.c`)
+- `mm_s64_vnni` içindeki `B=5..8` yolu `1-row` döngüden **`2-row × {5,6,7,8}` açılmış makro** yapısına taşındı (0 derleyici uyarısı; `x` ve `xsum` yüklemeleri 2× azaldı).
+- `arac/bench_real_spec_128m.py` (`sonuc/real_spec_128m_x86_64.json`, **`Xeon 2 çekirdek, L3=54 MiB`**, `130.00 -> 17.27 MiB`, `7.53×`, `avg_cos=0.99545`):
+  - `SPEC B8(k=7, p~0.85)`: `EXACT(48/48)`, `verify 7.805 -> 7.217 ms` (**-%7.5**), `e2e 1.808 -> 1.677 ms/tok` (**`7.16×`**).
+  - `FP32 B=1 12.002 ms` · `s64+half B=1 1.919 ms (6.26×)` · `SPEC B4(k=3, p~0.70) 1.380 ms/tok (8.70×)` · `MoE top-2/8` dense `0.543 ms (22.12×)`, `sp(75%) 0.278 ms (43.14×)`.
+
+### 9C. Gerçek Eğitilmiş Ağırlıkla Uçtan Uca Spekülatif Kod Çözme (`arac/bench_real_lm_spec_v12.py`)
+`model{,_f,_q}.npz` (`512→512→256`, `2560 KiB FP32 -> 360 KiB s32+half / 340 KiB s64+half`), `ortak.veri()` gerçek ayrık doğrulama kümesi (`16,384 B` BPC + `512` token açgözlü üretim), **yalnız eğitim kümesinden** (`2M B`) kurulan 4-gram/3-gram/2-gram draft tablosu ve doğrudan `libjy_rt_x86.so` (`JY_TAB_S8/U8` birebir, `15` geçersiz):
+
+| Model / Biçim | Boyut (oran) | `BPC` (`Δ` vs FP32) | `B=1` `FP32` / `jy` | `B4_K3` `tpv` (`acc`) / `e2e` | `B8_K7` `tpv` (`acc`) / `e2e` |
+|---|---:|---:|---:|---:|---:|
+| `model.npz` / `s32+half` | `360 KiB` (`7.11×`) | `2.5422` (`+0.0089`) | `0.1186 / 0.1506 ms` | `2.860` (`0.624`) / `0.0969 ms` (`1.55×`) | `3.531` (`0.366`) / `0.1114 ms` (`1.35×`) |
+| `model.npz` / `s64+half` | `340 KiB` (`7.53×`) | `2.5457` (`+0.0124`) | `0.1226 / 0.1417 ms` | `2.427` (`0.477`) / `0.0916 ms` (`1.55×`) | `3.391` (`0.343`) / `0.1087 ms` (`1.30×`) |
+| `model_f.npz` / `s32+half` | `360 KiB` (`7.11×`) | `2.4855` (`+0.0129`) | `0.1128 / 0.1512 ms` | `3.765` (`0.922`) / `0.0621 ms` (`2.43×`) | **`6.737`** (`0.820`) / **`0.0550 ms` (`2.75×`)** |
+| **`model_f.npz` / `s64+half`** | **`340 KiB` (`7.53×`)** | `2.4867` (`+0.0141`) | `0.1173 / 0.1382 ms` | **`3.765`** (`0.924`) / **`0.0582 ms` (`2.37×`, `2.02×` vs FP32)** | `6.827` (`0.842`) / `0.0666 ms` (`2.07×`) |
+| **`model_q.npz` (QAT) / `s32+half`** | `360 KiB` (`7.11×`) | **`2.4778` (`-0.0062`)** | `0.1539 / 0.2037 ms` | `2.286` (`0.429`) / `0.1139 ms` (`1.79×`) | `2.813` (`0.259`) / `0.1286 ms` (`1.58×`) |
+| **`model_q.npz` (QAT) / `s64+half`** | **`340 KiB` (`7.53×`)** | **`2.4816` (`-0.0024`)** | `0.1055 / 0.1397 ms` | `2.404` (`0.471`) / `0.0934 ms` (`1.50×`, `1.13×` vs FP32) | `2.926` (`0.277`) / `0.1235 ms` (`1.13×`) |
+
+- **18/18 spekülatif koşu `EXACT=True` (`512/512` token bit-birebir `B=1` `jy_rt` açgözlü çıktısıyla aynı).**
+- **Ana bulgu:** QAT eğitilmiş `model_q.npz`, `s64+half` (`7.53×` küçük) altında kendi FP32 tabanından (`2.4840`) **daha düşük BPC (`2.4816`, `-0.0024 bpc`)** ve `model.npz` FP32'den (`2.5333`) **`-0.0517 bpc`** daha iyi kalite üretti.
+- **Dürüst donanım notu:** Bu makinede `L3 = 54 MiB` olduğu için `2.5 MiB` FP32 ve `0.332 MiB` `s64+half` tamamen önbellektedir (hesap/Python `qact_i8` sınırlı, soğuk DRAM değil). Parantez içi hızlanmalar aksi belirtilmedikçe `jy B1`'e göredir.
+
+---
+
+## 10. Kalan Sınırlar (v1.3)
+1. **Canlı ARM64 `MATMUL4` v1.2 doğrulaması:** `bq-uni-termux` köprüsü tekrar iş çektiğinde `boot_v12_live.py` çalıştırılıp `MV`/`MM B=4`/`MM B=8` (`T=0,1,2,4,8`) canlı ölçülecektir.
+2. **Gerçek eğitilmiş `100 MB+` ağırlık + canlı dil döngüsü:** `model_q.npz` (`2.5 MiB`) ile uçtan uca QAT + spekülatif kalite/hız kanıtlandı; sıradaki adım soğuk-DRAM'da çalışan `100 MB+` eğitilmiş modeldir.
+3. **`sonuc/` ikili ve JSON çıktıları:** `.gitignore` kapsamında olduğu için repoya eklenmez.

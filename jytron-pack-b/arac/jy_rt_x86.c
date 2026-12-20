@@ -483,32 +483,65 @@ static void mm_s64_vnni(const uint8_t *w, const int8_t *X, const uint16_t *sc, i
     const __m512i m0f = _mm512_set1_epi8(0x0F);
     const __m512i z = _mm512_setzero_si512();
     int t = 0;
-    // Single-pass DRAM tile for B in 5..8 (reads 17 MiB weights ONCE instead of twice!)
+    // Single-pass DRAM tile for B in 5..8: dedicated 2-row x N-token AVX-512 VNNI kernels
+    // (2x fewer x/xsum loads, full unroll, fits cleanly in 32 ZMM registers with zero spills).
+#define JY_MM64_2R_BODY(NT) \
+    do { \
+        const int8_t *xp[NT]; const int32_t *xsp[NT]; \
+        for (int j = 0; j < (NT); j++) { xp[j] = X + (size_t)(t + j) * K; xsp[j] = Xsum + (size_t)(t + j) * nb64; } \
+        int r = 0; \
+        for (; r + 1 < R; r += 2) { \
+            const uint8_t *wp0 = w + (size_t)r * rb, *wp1 = wp0 + rb; \
+            const uint16_t *ap0 = sc + (size_t)r * nb64, *ap1 = ap0 + nb64; \
+            __m512 a0[NT], a1[NT]; float c0[NT], c1[NT]; \
+            for (int j = 0; j < (NT); j++) { a0[j] = _mm512_setzero_ps(); a1[j] = _mm512_setzero_ps(); c0[j] = 0.0f; c1[j] = 0.0f; } \
+            for (int g = 0; g < nb64; g++) { \
+                _mm_prefetch((const char *)(wp0 + g * 32 + 256), _MM_HINT_T0); \
+                _mm_prefetch((const char *)(wp1 + g * 32 + 256), _MM_HINT_T0); \
+                __m512i wu0 = unpack64_u8(wp0 + g * 32, lut, m0f); \
+                __m512i wu1 = unpack64_u8(wp1 + g * 32, lut, m0f); \
+                float sf0 = _cvtsh_ss(ap0[g]), sf1 = _cvtsh_ss(ap1[g]); \
+                __m512 sv0 = _mm512_set1_ps(sf0), sv1 = _mm512_set1_ps(sf1); \
+                for (int j = 0; j < (NT); j++) { \
+                    __m512i xv = _mm512_loadu_si512((const __m512i *)(xp[j] + g * 64)); \
+                    a0[j] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_dpbusd_epi32(z, wu0, xv)), sv0, a0[j]); \
+                    a1[j] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_dpbusd_epi32(z, wu1, xv)), sv1, a1[j]); \
+                    float gx = (float)xsp[j][g]; \
+                    c0[j] += gx * sf0; c1[j] += gx * sf1; \
+                } \
+            } \
+            for (int j = 0; j < (NT); j++) { \
+                Y[(size_t)(t + j) * R + r]     = jy_sat_i32(_mm512_reduce_add_ps(a0[j]) - c0[j]); \
+                Y[(size_t)(t + j) * R + r + 1] = jy_sat_i32(_mm512_reduce_add_ps(a1[j]) - c1[j]); \
+            } \
+        } \
+        for (; r < R; r++) { \
+            const uint8_t *wp = w + (size_t)r * rb; \
+            const uint16_t *ap = sc + (size_t)r * nb64; \
+            __m512 acc[NT]; float cor[NT]; \
+            for (int j = 0; j < (NT); j++) { acc[j] = _mm512_setzero_ps(); cor[j] = 0.0f; } \
+            for (int g = 0; g < nb64; g++) { \
+                __m512i wu8 = unpack64_u8(wp + g * 32, lut, m0f); \
+                float sf = _cvtsh_ss(ap[g]); \
+                __m512 sv = _mm512_set1_ps(sf); \
+                for (int j = 0; j < (NT); j++) { \
+                    __m512i xv = _mm512_loadu_si512((const __m512i *)(xp[j] + g * 64)); \
+                    acc[j] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_dpbusd_epi32(z, wu8, xv)), sv, acc[j]); \
+                    cor[j] += (float)xsp[j][g] * sf; \
+                } \
+            } \
+            for (int j = 0; j < (NT); j++) Y[(size_t)(t + j) * R + r] = jy_sat_i32(_mm512_reduce_add_ps(acc[j]) - cor[j]); \
+        } \
+    } while (0)
     for (; t + 5 <= B && B - t <= 8; ) {
         int nb_t = B - t;
-        for (int r = 0; r < R; r++) {
-            const uint8_t *wp = w + (size_t)r * rb;
-            const uint16_t *ap = sc + (size_t)r * nb64;
-            __m512 acc[8];
-            float cor[8];
-            for (int j = 0; j < nb_t; j++) { acc[j] = _mm512_setzero_ps(); cor[j] = 0.0f; }
-            for (int g = 0; g < nb64; g++) {
-                _mm_prefetch((const char *)(wp + g * 32 + 256), _MM_HINT_T0);
-                __m512i wu8 = unpack64_u8(wp + g * 32, lut, m0f);
-                float sf = _cvtsh_ss(ap[g]);
-                __m512 sv = _mm512_set1_ps(sf);
-                for (int j = 0; j < nb_t; j++) {
-                    __m512i xv = _mm512_loadu_si512((const __m512i *)(X + (size_t)(t + j) * K + g * 64));
-                    acc[j] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_dpbusd_epi32(z, wu8, xv)), sv, acc[j]);
-                    cor[j] += (float)Xsum[(size_t)(t + j) * nb64 + g] * sf;
-                }
-            }
-            for (int j = 0; j < nb_t; j++) {
-                Y[(size_t)(t + j) * R + r] = jy_sat_i32(_mm512_reduce_add_ps(acc[j]) - cor[j]);
-            }
-        }
+        if (nb_t == 8)      JY_MM64_2R_BODY(8);
+        else if (nb_t == 7) JY_MM64_2R_BODY(7);
+        else if (nb_t == 6) JY_MM64_2R_BODY(6);
+        else                JY_MM64_2R_BODY(5);
         t += nb_t;
     }
+#undef JY_MM64_2R_BODY
     for (; t + 4 <= B; t += 4) {
         const int8_t *x0 = X + (size_t)t * K, *x1 = x0 + K, *x2 = x1 + K, *x3 = x2 + K;
         const int32_t *xs0 = Xsum + (size_t)t * nb64, *xs1 = xs0 + nb64, *xs2 = xs1 + nb64, *xs3 = xs2 + nb64;

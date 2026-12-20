@@ -393,6 +393,62 @@ def compile_code(code, funcs=None, embed=None):
         syn = pt
         pt += 8192
     pool_labels = []
+    def emit_pool_dispatch(lb_name):
+        fn_id = len(pool_labels)
+        pool_labels.append(lb_name + "w")
+        load_imm(a, 13, syn); a.e(A.add_r(13, 13, 28)); a.e(ldr_o(14, 13, 120))  # x14 = tt
+        a.e(A.cmp_i(14, 1)); a.bcond(9, lb_name + "j")  # tt <= 1 -> inline, zero pool touch!
+        load_imm(a, 12, syn + 4256); a.e(A.add_r(12, 12, 28))  # x12 = pool
+        a.e(ldr_o(11, 12, 0))      # x11 = nspawn (0..7)
+        a.e(A.sub_i(14, 14, 1))    # x14 = desired workers (1..7)
+        a.e(A.cmp_r(11, 14)); a.bcond(2, lb_name + "ps0")
+        a.e(0xA9BE53F3)  # stp x19, x20, [sp, #-32]!
+        a.e(0xA9015BF5)  # stp x21, x22, [sp, #16]
+        a.e(A.mov(19, 12))
+        a.e(A.add_i(13, 19, 8)); a.e(ldar_w(20, 13))
+        a.e(A.mov(21, 14))
+        a.label(lb_name + "spL")
+        a.e(A.cmp_r(11, 21)); a.bcond(2, lb_name + "spD")
+        a.e(A.add_i(22, 11, 1))
+        a.e(lsl_i(1, 22, 9)); a.e(A.add_r(1, 1, 19)); a.e(A.add_i(1, 1, 64))
+        load_imm(a, 0, 0x050F00)
+        a.e(A.movz(2, 0)); a.e(A.movz(3, 0)); a.e(A.movz(4, 0))
+        a.e(A.movz(8, 220)); a.e(A.SVC)
+        a.cbz(0, "pool_wrk")
+        a.e(A.cmp_i(0, 0)); a.bcond(11, lb_name + "spD")
+        a.e(A.add_i(11, 11, 1))
+        a.b(lb_name + "spL")
+        a.label(lb_name + "spD")
+        a.e(str_o(11, 19, 0))
+        a.e(0xA9415BF5)  # ldp x21, x22, [sp, #16]
+        a.e(0xA8C253F3)  # ldp x19, x20, [sp], #32
+        a.label(lb_name + "ps0")
+        a.cbz(11, lb_name + "j")
+        load_imm(a, 13, syn); a.e(A.add_r(13, 13, 28)); a.e(ldr_o(14, 13, 120))
+        load_imm(a, 10, fn_id); a.e(str_o(10, 12, 16))
+        a.e(str_o(14, 12, 32))
+        a.e(str_w_o(11, 12, 24))
+        a.e(DMB_ISH)
+        a.e(A.add_i(13, 12, 8))
+        a.e(ldar_w(10, 13)); a.e(add_w_i(10, 10, 1)); a.e(stlr_w(10, 13))
+        a.e(A.mov(0, 13)); a.e(A.movz(1, 129)); a.e(A.movz(2, 8)); a.e(A.movz(3, 0))
+        a.e(A.movz(8, 98)); a.e(A.SVC)
+        a.bl(lb_name + "w")
+        load_imm(a, 12, syn + 4256); a.e(A.add_r(12, 12, 28))
+        a.e(A.add_i(13, 12, 24))
+        a.label(lb_name + "pw")
+        load_imm(a, 15, 20000)
+        a.label(lb_name + "pws")
+        a.e(ldar_w(2, 13)); a.cbz(2, lb_name + "x")
+        a.e(yield_i())
+        a.e(subs_i(15, 15, 1)); a.bcond(1, lb_name + "pws")
+        a.e(A.mov(0, 13)); a.e(A.movz(1, 128)); a.e(A.movz(3, 0))
+        a.e(A.movz(8, 98)); a.e(A.SVC)
+        a.b(lb_name + "pw")
+        a.label(lb_name + "j")
+        a.bl(lb_name + "w")
+        a.label(lb_name + "x")
+        a.e(DMB_ISH); a.b(lb_name + "z")
     if any(op == J.MATMUL4 for op, arg in code):
         pt = (pt + 63) & ~63
         mm_xbuf = pt
@@ -1016,12 +1072,13 @@ def compile_code(code, funcs=None, embed=None):
                 load_imm(a, t2, nw); a.e(A.cmp_r(t1, t2)); a.bcond(8, "oob")
                 if prs:
                     load_imm(a, t2, blk * ns); a.e(A.cmp_r(t1, t2)); a.bcond(8, "oob")
-                # Auto-thread heuristic when T == 0: 1-core saturates DRAM on B=1 matvec (6.59 vs 6.65 GB/s dual-core).
-                # Keep B=1 matvec at T=1 up to 32M MACs (covers 2048x4096 and 4096x4096 without futex penalty).
+                # v1.2 auto-thread heuristic when T == 0: with persistent futex pool + grain=32,
+                # T=8 is 2.47x faster than T=1 on 128 MiB layers (3.74 ms vs 9.23 ms).
+                # Keep small matrices (< 4M MACs, e.g. t25) on T=1 with zero spawn overhead.
                 a.cbnz(tt, lb + "th")
-                load_imm(a, t2, 32000000); a.e(A.cmp_r(t1, t2))
+                load_imm(a, t2, 4000000); a.e(A.cmp_r(t1, t2))
                 a.e(A.movz(tt, 1)); a.bcond(3, lb + "th")
-                a.e(A.movz(tt, 2))
+                a.e(A.movz(tt, 8))
                 a.label(lb + "th")
                 load_imm(a, rw, offw); a.e(A.add_r(rw, rw, 28))
                 load_imm(a, rx, offx); a.e(A.add_r(rx, rx, 28))
@@ -1037,63 +1094,7 @@ def compile_code(code, funcs=None, embed=None):
                 a.e(lsl_i(g, g, 1)); a.b(lb + "G")
                 a.label(lb + "H")
                 a.e(str_o(g, sy, 56))
-                # v1.1 persistent futex thread pool (eliminates ~2.2 ms/layer clone()+exit() overhead!)
-                fn_id = len(pool_labels)
-                pool_labels.append(lb + "w")
-                a.e(A.cmp_i(tt, 1)); a.bcond(9, lb + "j")  # tt <= 1 -> inline, zero pool touch!
-                load_imm(a, 12, syn + 4256); a.e(A.add_r(12, 12, 28))  # x12 = pool
-                a.e(ldr_o(11, 12, 0))      # x11 = nspawn (0..7)
-                a.e(A.sub_i(14, tt, 1))    # x14 = desired workers (1..7)
-                a.e(A.cmp_r(11, 14)); a.bcond(2, lb + "ps0")  # nspawn >= desired -> skip spawn
-                # Save callee-saved x19..x22 while spawning missing persistent workers
-                a.e(0xA9BE53F3)  # stp x19, x20, [sp, #-32]!
-                a.e(0xA9015BF5)  # stp x21, x22, [sp, #16]
-                a.e(A.mov(19, 12))         # x19 = pool
-                a.e(A.add_i(13, 19, 8)); a.e(ldar_w(20, 13))  # x20 = cur_gen (inherited by child!)
-                a.e(A.mov(21, 14))         # x21 = desired
-                a.label(lb + "spL")
-                a.e(A.cmp_r(11, 21)); a.bcond(2, lb + "spD")
-                a.e(A.add_i(22, 11, 1))    # x22 = tid (1..7)
-                a.e(lsl_i(1, 22, 9)); a.e(A.add_r(1, 1, 19)); a.e(A.add_i(1, 1, 64))  # stack top (16B aligned)
-                load_imm(a, 0, 0x050F00)   # CLONE_VM|FS|FILES|SIGHAND|THREAD|SYSVSEM (no CLEARTID)
-                a.e(A.movz(2, 0)); a.e(A.movz(3, 0)); a.e(A.movz(4, 0))
-                a.e(A.movz(8, 220)); a.e(A.SVC)
-                a.cbz(0, "pool_wrk")       # child enters infinite persistent worker loop
-                a.e(A.cmp_i(0, 0)); a.bcond(11, lb + "spD")  # <0 (EAGAIN in emu/limit) -> stop spawning
-                a.e(A.add_i(11, 11, 1))
-                a.b(lb + "spL")
-                a.label(lb + "spD")
-                a.e(str_o(11, 19, 0))      # store updated nspawn
-                a.e(0xA9415BF5)  # ldp x21, x22, [sp, #16]
-                a.e(0xA8C253F3)  # ldp x19, x20, [sp], #32
-                a.label(lb + "ps0")
-                a.cbz(11, lb + "j")        # nspawn == 0 (e.g. arm64_emu) -> run inline!
-                # Reload tt from syn+120 (safe even if tt was in x0..x8)
-                load_imm(a, 13, syn); a.e(A.add_r(13, 13, 28)); a.e(ldr_o(14, 13, 120))
-                load_imm(a, 10, fn_id); a.e(str_o(10, 12, 16))  # pool.fn_id = fn_id
-                a.e(str_o(14, 12, 32))     # pool.tt = active thread limit (1..8)
-                a.e(str_w_o(11, 12, 24))   # pool.rem = nspawn
-                a.e(DMB_ISH)
-                a.e(A.add_i(13, 12, 8))
-                a.e(ldar_w(10, 13)); a.e(add_w_i(10, 10, 1)); a.e(stlr_w(10, 13))  # gen++ (release)
-                a.e(A.mov(0, 13)); a.e(A.movz(1, 129)); a.e(A.movz(2, 8)); a.e(A.movz(3, 0))
-                a.e(A.movz(8, 98)); a.e(A.SVC)  # FUTEX_WAKE_PRIVATE(&gen, 8)
-                a.bl(lb + "w")             # main thread works alongside pool!
-                load_imm(a, 12, syn + 4256); a.e(A.add_r(12, 12, 28))
-                a.e(A.add_i(13, 12, 24))   # &pool.rem
-                a.label(lb + "pw")
-                load_imm(a, 15, 20000)
-                a.label(lb + "pws")
-                a.e(ldar_w(2, 13)); a.cbz(2, lb + "x")
-                a.e(yield_i())
-                a.e(subs_i(15, 15, 1)); a.bcond(1, lb + "pws")
-                a.e(A.mov(0, 13)); a.e(A.movz(1, 128)); a.e(A.movz(3, 0))  # w2 holds last non-zero rem
-                a.e(A.movz(8, 98)); a.e(A.SVC)  # FUTEX_WAIT_PRIVATE(&rem, w2)
-                a.b(lb + "pw")
-                a.label(lb + "j")
-                a.bl(lb + "w")
-                a.label(lb + "x")
-                a.e(DMB_ISH); a.b(lb + "z")
+                emit_pool_dispatch(lb)
             wS, wK, wR, wG, wO, wC, wP, wT1, wT2 = 0, 1, 2, 3, 4, 5, 6, 7, 8
             wW, wX, wB, wD, wN, wQ, wA, wW1, wP1 = 9, 10, 11, 12, 13, 14, 15, 16, 17
             a.label(lb + "w")
@@ -1433,13 +1434,15 @@ def compile_code(code, funcs=None, embed=None):
                 load_imm(a, t2, blk * ns); a.e(A.cmp_r(t1, t2)); a.bcond(8, "oob")
             else:
                 a.e(lsr_i(t2, kk, 6 if s64 else 5)); load_imm(a, g, ns); a.e(A.cmp_r(t2, g)); a.bcond(8, "oob")
-            # Auto-thread heuristic when T == 0: T=2 if R*K*B >= 8M MACs else T=1.
+            # v1.2 auto-thread heuristic when T == 0: persistent futex pool -> T=8 if >=16M MACs, T=2 if >=8M, else T=1.
             a.cbnz(tt, lb + "th")
-            a.e(umulh(t2, t1, bb)); a.cbnz(t2, lb + "t2")
-            a.e(mul_x(t2, t1, bb)); load_imm(a, g, 8000000); a.e(A.cmp_r(t2, g))
+            a.e(umulh(t2, t1, bb)); a.cbnz(t2, lb + "t8")
+            a.e(mul_x(t2, t1, bb)); load_imm(a, g, 16000000); a.e(A.cmp_r(t2, g)); a.bcond(2, lb + "t8")
+            load_imm(a, g, 8000000); a.e(A.cmp_r(t2, g))
             a.e(A.movz(tt, 1)); a.bcond(3, lb + "th")
-            a.label(lb + "t2")
-            a.e(A.movz(tt, 2))
+            a.e(A.movz(tt, 2)); a.b(lb + "th")
+            a.label(lb + "t8")
+            a.e(A.movz(tt, 8))
             a.label(lb + "th")
             a.e(umulh(t2, bb, kk)); a.cbnz(t2, "oob")
             a.e(mul_x(t1, bb, kk)); load_imm(a, t2, nx); a.e(A.cmp_r(t1, t2)); a.bcond(8, "oob")
@@ -1452,7 +1455,14 @@ def compile_code(code, funcs=None, embed=None):
             load_imm(a, sy, syn); a.e(A.add_r(sy, sy, 28))
             a.e(str_o(rw, sy, 8)); a.e(str_o(rx, sy, 16)); a.e(str_o(rs, sy, 24)); a.e(str_o(ry, sy, 32))
             a.e(str_o(rr, sy, 40)); a.e(str_o(kk, sy, 48)); a.e(str_o(tt, sy, 120)); a.e(str_o(bb, sy, 128))
-            a.e(str_o(31, sy, 0)); a.e(A.movz(g, 1)); a.e(str_o(g, sy, 56))
+            a.e(str_o(31, sy, 0))
+            a.e(A.movz(g, 1)); load_imm(a, t2, 131072 if (s64 and prs and sc_h) else 32768)
+            a.label(lb + "G")
+            a.e(mul_x(t1, g, kk)); a.e(A.cmp_r(t1, t2)); a.bcond(2, lb + "H")
+            a.e(mul_x(t1, g, tt)); a.e(lsl_i(t1, t1, 2)); a.e(A.cmp_r(t1, rr)); a.bcond(2, lb + "H")
+            a.e(lsl_i(g, g, 1)); a.b(lb + "G")
+            a.label(lb + "H")
+            a.e(str_o(g, sy, 56))
             # Pack 4-token groups into chunk-interleaved 512B tiles ([c: t0(128B),t1,t2,t3]) in mm_xbuf ONCE
             # to completely eliminate Cortex-A75 2KB/4KB L1D cache-set conflict aliasing on power-of-2 K.
             load_imm(a, 0, syn); a.e(A.add_r(0, 0, 28))
@@ -1489,39 +1499,7 @@ def compile_code(code, funcs=None, embed=None):
             a.label(lb + "pktn")
             a.e(A.add_i(9, 9, 4)); a.b(lb + "pkt")
             a.label(lb + "pkd")
-            load_imm(a, 12, syn); a.e(A.add_r(12, 12, 28))
-            a.e(ldr_o(11, 12, 120)); a.e(A.movz(10, 1))
-            a.label(lb + "c")
-            a.e(A.cmp_r(10, 11)); a.bcond(2, lb + "j")
-            a.e(lsl_i(13, 10, 3)); a.e(A.add_r(13, 13, 12)); a.e(A.add_i(13, 13, 56))
-            a.e(A.movz(1, 1)); a.e(str_o(1, 13, 0))
-            a.e(lsl_i(1, 10, 9)); a.e(A.add_r(1, 1, 12)); a.e(A.add_i(1, 1, 160))
-            load_imm(a, 0, 0x250F00)
-            a.e(A.movz(2, 0)); a.e(A.movz(3, 0)); a.e(A.mov(4, 13))
-            a.e(A.movz(8, 220)); a.e(A.SVC)
-            a.cbz(0, lb + "k")
-            a.e(A.cmp_i(0, 0)); a.bcond(5, lb + "o")
-            a.e(str_o(31, 13, 0))
-            a.label(lb + "o")
-            a.e(A.add_i(10, 10, 1)); a.b(lb + "c")
-            a.label(lb + "j")
-            a.bl(lb + "w")
-            load_imm(a, 12, syn); a.e(A.add_r(12, 12, 28))
-            a.e(ldr_o(11, 12, 120)); a.e(A.movz(10, 1))
-            a.label(lb + "u")
-            a.e(A.cmp_r(10, 11)); a.bcond(2, lb + "x")
-            a.e(lsl_i(13, 10, 3)); a.e(A.add_r(13, 13, 12)); a.e(A.add_i(13, 13, 56))
-            a.label(lb + "v")
-            a.e(ldr_w(2, 13, 0)); a.cbz(2, lb + "n")
-            a.e(A.mov(0, 13)); a.e(A.movz(1, 0)); a.e(A.movz(3, 0)); a.e(A.movz(8, 98)); a.e(A.SVC)
-            a.b(lb + "v")
-            a.label(lb + "n")
-            a.e(A.add_i(10, 10, 1)); a.b(lb + "u")
-            a.label(lb + "x")
-            a.e(DMB_ISH); a.b(lb + "z")
-            a.label(lb + "k")
-            a.bl(lb + "w")
-            a.e(DMB_ISH); a.e(A.movz(0, 0)); a.e(A.movz(8, 93)); a.e(A.SVC)
+            emit_pool_dispatch(lb)
             # Worker: 4-token tiled weight-reuse kernel (v14=TABLO, v15=0x0F, v16..v31 = 4 tokens x 4 slots).
             wS, wK, wR, wG, wO, wC, wP, wT1, wT2 = 0, 1, 2, 3, 4, 5, 6, 7, 8
             wW, wX, wB, wD, wN, wQ, wBoff, wXp, wT0 = 9, 10, 11, 12, 13, 14, 15, 16, 17
@@ -1534,6 +1512,12 @@ def compile_code(code, funcs=None, embed=None):
             a.label(lb + "rg")
             a.e(ldadd_x(wG, wS, wO))
             a.e(A.cmp_r(wO, wR)); a.bcond(2, lb + "wd")
+            # Coarse big.LITTLE row chunk loop: process wC rows [wO..min(wO+wG,wR)) per atomic pull!
+            a.e(A.add_r(wC, wO, wG)); a.e(A.cmp_r(wC, wR)); a.bcond(9, lb + "mc")
+            a.e(A.mov(wC, wR))
+            a.label(lb + "mc")
+            a.e(A.sub_r(wC, wC, wO))
+            a.label(lb + "rl")
             # Process this row `wO` across all B tokens in tiles of 4 (plus 1-token tail).
             a.e(A.movz(wT0, 0))
             a.label(lb + "tk")
@@ -1563,6 +1547,7 @@ def compile_code(code, funcs=None, embed=None):
             a.e(lsr_i(wT1, wT0, 2)); a.e(mul_x(wT1, wT1, wQ)); a.e(lsl_i(wT1, wT1, 9))
             a.e(A.add_r(wXp, wXp, wT1))
             a.label(lb + "4qp")
+            a.e(0xF9800001 | ((256 // 8) << 10) | (wW << 5))  # prfm pldl1strm, [wW, #256]
             a.e(ldp_q(0, 1, wW, 0)); a.e(ldp_q(2, 3, wW, 32)); a.e(A.add_i(wW, wW, 64))
             for k in range(4):
                 a.e(and16(4 + k, k, 15)); a.e(ushr4(8 + k, k))
@@ -1578,18 +1563,18 @@ def compile_code(code, funcs=None, embed=None):
             for tok in range(4):
                 bo = 128 * tok
                 if s64:
+                    # Fused s64: sum both 32-weight halves sharing one s64 scale in exact int32!
                     a.e(ldp_q(1, 2, wXp, bo)); a.e(eor16(12, 12, 12))
                     a.e(sdot(12, 4, 1)); a.e(sdot(12, 8, 2))
-                    a.e(ldp_q(1, 2, wXp, bo + 32)); a.e(eor16(13, 13, 13))
-                    a.e(sdot(13, 5, 1)); a.e(sdot(13, 9, 2))
-                    a.e(scvtf4s(12, 12)); a.e(scvtf4s(13, 13))
-                    a.e(fmla4s_e(16 + 4 * tok, 12, 0, 0)); a.e(fmla4s_e(16 + 4 * tok + 1, 13, 0, 0))
-                    a.e(ldp_q(1, 2, wXp, bo + 64)); a.e(eor16(12, 12, 12))
-                    a.e(sdot(12, 6, 1)); a.e(sdot(12, 10, 2))
-                    a.e(ldp_q(1, 2, wXp, bo + 96)); a.e(eor16(13, 13, 13))
+                    a.e(ldp_q(1, 2, wXp, bo + 32))
+                    a.e(sdot(12, 5, 1)); a.e(sdot(12, 9, 2))
+                    a.e(ldp_q(1, 2, wXp, bo + 64)); a.e(eor16(13, 13, 13))
+                    a.e(sdot(13, 6, 1)); a.e(sdot(13, 10, 2))
+                    a.e(ldp_q(1, 2, wXp, bo + 96))
                     a.e(sdot(13, 7, 1)); a.e(sdot(13, 11, 2))
                     a.e(scvtf4s(12, 12)); a.e(scvtf4s(13, 13))
-                    a.e(fmla4s_e(16 + 4 * tok + 2, 12, 3, 0)); a.e(fmla4s_e(16 + 4 * tok + 3, 13, 3, 0))
+                    a.e(fmla4s_e(16 + 4 * tok, 12, 0, 0))
+                    a.e(fmla4s_e(16 + 4 * tok + 2, 13, 3, 0))
                 else:
                     a.e(ldp_q(1, 2, wXp, bo)); a.e(eor16(12, 12, 12))
                     a.e(ldp_q(3, 13, wXp, bo + 32))
@@ -1686,7 +1671,7 @@ def compile_code(code, funcs=None, embed=None):
             a.e(A.add_i(wT0, wT0, 4)); a.b(lb + "tk")
             # 1-token tail
             a.label(lb + "t1")
-            a.e(ldr_o(wT1, wS, 128)); a.e(A.cmp_r(wT0, wT1)); a.bcond(2, lb + "rg")
+            a.e(ldr_o(wT1, wS, 128)); a.e(A.cmp_r(wT0, wT1)); a.bcond(2, lb + "rn")
             a.e(mul_x(wT1, wO, wK)); a.e(lsr_i(wT1, wT1, 1)); a.e(ldr_o(wW, wS, 8)); a.e(A.add_r(wW, wW, wT1))
             a.e(ldr_o(wB, wS, 24))
             if prs:
@@ -1749,6 +1734,9 @@ def compile_code(code, funcs=None, embed=None):
             a.e(faddp4s(16, 16, 16)); a.e(faddps(16, 16)); a.e(fcvtns_w(wT1, 16)); a.e(sxtw_x(wT1, wT1))
             a.e(str_o(wT1, wD, 0))
             a.e(A.add_i(wT0, wT0, 1)); a.b(lb + "t1")
+            a.label(lb + "rn")
+            a.e(A.add_i(wO, wO, 1)); a.e(subs_i(wC, wC, 1)); a.bcond(1, lb + "rl")
+            a.b(lb + "rg")
             a.label(lb + "wd")
             a.e(A.RET)
             a.label(lb + "z")
