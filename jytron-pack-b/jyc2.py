@@ -1434,13 +1434,11 @@ def compile_code(code, funcs=None, embed=None):
                 load_imm(a, t2, blk * ns); a.e(A.cmp_r(t1, t2)); a.bcond(8, "oob")
             else:
                 a.e(lsr_i(t2, kk, 6 if s64 else 5)); load_imm(a, g, ns); a.e(A.cmp_r(t2, g)); a.bcond(8, "oob")
-            # v1.2 auto-thread heuristic when T == 0: persistent futex pool -> T=8 if >=16M MACs, T=2 if >=8M, else T=1.
+            # v1.4 auto-thread heuristic when T == 0: calibrated on live bq-uni-termux (T=8 wins B=1/4/8!).
             a.cbnz(tt, lb + "th")
             a.e(umulh(t2, t1, bb)); a.cbnz(t2, lb + "t8")
-            a.e(mul_x(t2, t1, bb)); load_imm(a, g, 16000000); a.e(A.cmp_r(t2, g)); a.bcond(2, lb + "t8")
-            load_imm(a, g, 8000000); a.e(A.cmp_r(t2, g))
+            a.e(mul_x(t2, t1, bb)); load_imm(a, g, 4000000); a.e(A.cmp_r(t2, g))
             a.e(A.movz(tt, 1)); a.bcond(3, lb + "th")
-            a.e(A.movz(tt, 2)); a.b(lb + "th")
             a.label(lb + "t8")
             a.e(A.movz(tt, 8))
             a.label(lb + "th")
@@ -1456,48 +1454,96 @@ def compile_code(code, funcs=None, embed=None):
             a.e(str_o(rw, sy, 8)); a.e(str_o(rx, sy, 16)); a.e(str_o(rs, sy, 24)); a.e(str_o(ry, sy, 32))
             a.e(str_o(rr, sy, 40)); a.e(str_o(kk, sy, 48)); a.e(str_o(tt, sy, 120)); a.e(str_o(bb, sy, 128))
             a.e(str_o(31, sy, 0))
-            a.e(A.movz(g, 1)); load_imm(a, t2, 131072 if (s64 and prs and sc_h) else 32768)
+            # v1.4 grain: live lab2 on bq-uni-termux showed g=16 (65536w) beats g=32 (131072w) on B=8 (5.270 vs 5.994 ms)!
+            a.e(A.movz(g, 1))
+            if s64 and prs and sc_h:
+                a.e(A.cmp_i(bb, 8))
+                load_imm(a, t2, 131072); a.bcond(3, lb + "G")
+                load_imm(a, t2, 65536)
+            else:
+                load_imm(a, t2, 32768)
             a.label(lb + "G")
             a.e(mul_x(t1, g, kk)); a.e(A.cmp_r(t1, t2)); a.bcond(2, lb + "H")
             a.e(mul_x(t1, g, tt)); a.e(lsl_i(t1, t1, 2)); a.e(A.cmp_r(t1, rr)); a.bcond(2, lb + "H")
             a.e(lsl_i(g, g, 1)); a.b(lb + "G")
             a.label(lb + "H")
             a.e(str_o(g, sy, 56))
-            # Pack 4-token groups into chunk-interleaved 512B tiles ([c: t0(128B),t1,t2,t3]) in mm_xbuf ONCE
-            # to completely eliminate Cortex-A75 2KB/4KB L1D cache-set conflict aliasing on power-of-2 K.
+            # v1.4 unified 64w-group packer for prs+sc_h when K >= 256 and K % 256 == 0:
+            #   - First B8 = (B//8)*8 tokens in 512B chunks: [g: tok0(64B)..tok7(64B)]
+            #   - Next B4_rem = ((B-B8)//4)*4 tokens in 256B chunks: [g: tok0(64B)..tok3(64B)]
+            # Eliminates L1D cache-set conflict aliasing and enables single-pass dual-buffered 1r8t + 1r4t!
             load_imm(a, 0, syn); a.e(A.add_r(0, 0, 28))
             a.e(ldr_o(1, 0, 48))   # K
             a.e(ldr_o(2, 0, 128))  # B
             a.e(ldr_o(3, 0, 16))   # wX
             load_imm(a, 4, mm_xbuf); a.e(A.add_r(4, 4, 28))
-            a.e(lsr_i(5, 2, 2)); a.e(lsl_i(5, 5, 2))  # B4
             a.e(str_o(31, 0, 136))
-            a.cbz(5, lb + "pkd")
-            a.e(lsr_i(7, 1, 7))    # nc = K // 128
-            a.cbz(7, lb + "pkd")
-            a.e(umulh(6, 5, 1)); a.cbnz(6, lb + "pkd")
-            a.e(mul_x(6, 5, 1))
-            load_imm(a, 14, mm_xbuf_bytes); a.e(A.cmp_r(6, 14)); a.bcond(8, lb + "pkd")
-            a.e(str_o(4, 0, 136))
-            a.e(A.mov(8, 4))       # dst cursor
-            a.e(A.movz(9, 0))      # t0 = 0
-            a.label(lb + "pkt")
-            a.e(A.cmp_r(9, 5)); a.bcond(2, lb + "pkd")
-            a.e(A.movz(10, 0))     # c = 0
-            a.label(lb + "pkc")
-            a.e(A.cmp_r(10, 7)); a.bcond(2, lb + "pktn")
-            a.e(lsl_i(11, 10, 7))  # c * 128
-            a.e(mul_x(12, 9, 1)); a.e(A.add_r(12, 12, 11)); a.e(A.add_r(12, 3, 12))
-            for tok in range(4):
-                for off in (0, 32, 64, 96):
-                    a.e(ldp_q(0, 1, 12, off))
-                    a.e(stp_q(0, 1, 8, off))
-                a.e(A.add_i(8, 8, 128))
-                if tok < 3:
-                    a.e(A.add_r(12, 12, 1))
-            a.e(A.add_i(10, 10, 1)); a.b(lb + "pkc")
-            a.label(lb + "pktn")
-            a.e(A.add_i(9, 9, 4)); a.b(lb + "pkt")
+            if prs and sc_h:
+                a.e(lsr_i(5, 2, 2)); a.e(lsl_i(5, 5, 2))  # B4_tot
+                a.cbz(5, lb + "pkd")
+                a.e(lsr_i(7, 1, 8)); a.cbz(7, lb + "pkd")  # K >= 256
+                a.e(lsl_i(6, 7, 8)); a.e(A.sub_r(6, 1, 6)) # x6 = K % 256
+                a.cbnz(6, lb + "pkd")                      # require K % 256 == 0
+                a.e(lsr_i(7, 1, 6))             # ng = K // 64
+                a.e(umulh(6, 5, 1)); a.cbnz(6, lb + "pkd")
+                a.e(mul_x(6, 5, 1))
+                load_imm(a, 14, mm_xbuf_bytes); a.e(A.cmp_r(6, 14)); a.bcond(8, lb + "pkd")
+                a.e(str_o(4, 0, 136))
+                a.e(A.mov(8, 4))                # dst cursor
+                a.e(lsr_i(13, 2, 3)); a.e(lsl_i(13, 13, 3))  # B8 = (B//8)*8
+                a.e(A.movz(9, 0))               # t0 = 0
+                a.label(lb + "pk8")
+                a.e(A.cmp_r(9, 13)); a.bcond(2, lb + "pk4i")
+                a.e(A.movz(10, 0))              # g = 0
+                a.label(lb + "pk8g")
+                a.e(A.cmp_r(10, 7)); a.bcond(2, lb + "pk8n")
+                a.e(lsl_i(11, 10, 6))           # g * 64
+                a.e(mul_x(12, 9, 1)); a.e(A.add_r(12, 12, 11)); a.e(A.add_r(12, 3, 12))
+                for tok in range(8):
+                    a.e(ldp_q(0, 1, 12, 0)); a.e(stp_q(0, 1, 8, 0))
+                    a.e(ldp_q(0, 1, 12, 32)); a.e(stp_q(0, 1, 8, 32))
+                    a.e(A.add_i(8, 8, 64))
+                    if tok < 7: a.e(A.add_r(12, 12, 1))
+                a.e(A.add_i(10, 10, 1)); a.b(lb + "pk8g")
+                a.label(lb + "pk8n")
+                a.e(A.add_i(9, 9, 8)); a.b(lb + "pk8")
+                a.label(lb + "pk4i")
+                a.e(A.cmp_r(9, 5)); a.bcond(2, lb + "pkd")
+                a.e(A.movz(10, 0))              # g = 0
+                a.label(lb + "pk4g")
+                a.e(A.cmp_r(10, 7)); a.bcond(2, lb + "pkd")
+                a.e(lsl_i(11, 10, 6))
+                a.e(mul_x(12, 9, 1)); a.e(A.add_r(12, 12, 11)); a.e(A.add_r(12, 3, 12))
+                for tok in range(4):
+                    a.e(ldp_q(0, 1, 12, 0)); a.e(stp_q(0, 1, 8, 0))
+                    a.e(ldp_q(0, 1, 12, 32)); a.e(stp_q(0, 1, 8, 32))
+                    a.e(A.add_i(8, 8, 64))
+                    if tok < 3: a.e(A.add_r(12, 12, 1))
+                a.e(A.add_i(10, 10, 1)); a.b(lb + "pk4g")
+            else:
+                a.e(lsr_i(5, 2, 2)); a.e(lsl_i(5, 5, 2))
+                a.cbz(5, lb + "pkd")
+                a.e(lsr_i(7, 1, 7)); a.cbz(7, lb + "pkd")
+                a.e(umulh(6, 5, 1)); a.cbnz(6, lb + "pkd")
+                a.e(mul_x(6, 5, 1))
+                load_imm(a, 14, mm_xbuf_bytes); a.e(A.cmp_r(6, 14)); a.bcond(8, lb + "pkd")
+                a.e(str_o(4, 0, 136))
+                a.e(A.mov(8, 4)); a.e(A.movz(9, 0))
+                a.label(lb + "pkt")
+                a.e(A.cmp_r(9, 5)); a.bcond(2, lb + "pkd")
+                a.e(A.movz(10, 0))
+                a.label(lb + "pkc")
+                a.e(A.cmp_r(10, 7)); a.bcond(2, lb + "pktn")
+                a.e(lsl_i(11, 10, 7))
+                a.e(mul_x(12, 9, 1)); a.e(A.add_r(12, 12, 11)); a.e(A.add_r(12, 3, 12))
+                for tok in range(4):
+                    for off in (0, 32, 64, 96):
+                        a.e(ldp_q(0, 1, 12, off)); a.e(stp_q(0, 1, 8, off))
+                    a.e(A.add_i(8, 8, 128))
+                    if tok < 3: a.e(A.add_r(12, 12, 1))
+                a.e(A.add_i(10, 10, 1)); a.b(lb + "pkc")
+                a.label(lb + "pktn")
+                a.e(A.add_i(9, 9, 4)); a.b(lb + "pkt")
             a.label(lb + "pkd")
             emit_pool_dispatch(lb)
             # Worker: 4-token tiled weight-reuse kernel (v14=TABLO, v15=0x0F, v16..v31 = 4 tokens x 4 slots).
@@ -1518,11 +1564,171 @@ def compile_code(code, funcs=None, embed=None):
             a.label(lb + "mc")
             a.e(A.sub_r(wC, wC, wO))
             a.label(lb + "rl")
-            # Process this row `wO` across all B tokens in tiles of 4 (plus 1-token tail).
+            # Process this row `wO` across all B tokens:
+            #   - For prs+sc_h packed (64w groups, K%256==0): v1.4 dual-buffered 1r8t_db_il -> 1r4t_db -> 1t tail
+            #   - Otherwise: existing 4q/4t/1t path
             a.e(A.movz(wT0, 0))
             a.label(lb + "tk")
-            a.e(ldr_o(wT1, wS, 128))
-            a.e(A.add_i(wT2, wT0, 4)); a.e(A.cmp_r(wT2, wT1)); a.bcond(8, lb + "t1")
+            if prs and sc_h:
+                a.e(ldr_o(wT1, wS, 136))
+                a.cbz(wT1, lb + "t1")
+                a.e(ldr_o(wT2, wS, 128))
+                a.e(A.add_i(wP, wT0, 8)); a.e(A.cmp_r(wP, wT2)); a.bcond(8, lb + "d4c")
+                # --- v1.4 b8_db_il (s64+half) / b8_db_il_s32 (s32+half) ---
+                # Keep x0=wS, x1=wK, x2=wR, x3=wG, x4=wO, x5=wC, x17=wT0 untouched!
+                dWp, dPp, dXp, dQ, dYs, dT1, dT2, dD = 6, 7, 8, 9, 10, 11, 12, 13
+                a.e(lsr_i(dT1, wK, 1)); a.e(mul_x(dT1, wO, dT1)); a.e(ldr_o(dWp, wS, 8)); a.e(A.add_r(dWp, dWp, dT1))
+                a.e(lsr_i(dT1, wK, 5 if s64 else 4)); a.e(mul_x(dT1, wO, dT1)); a.e(ldr_o(dPp, wS, 24)); a.e(A.add_r(dPp, dPp, dT1))
+                a.e(mul_x(dT1, wT0, wK)); a.e(ldr_o(dXp, wS, 136)); a.e(A.add_r(dXp, dXp, dT1))
+                a.e(mul_x(dT1, wT0, wR)); a.e(A.add_r(dT1, dT1, wO)); a.e(lsl_i(dT1, dT1, 3))
+                a.e(ldr_o(dD, wS, 32)); a.e(A.add_r(dD, dD, dT1))
+                a.e(lsl_i(dYs, wR, 3))
+                a.e(lsr_i(dQ, wK, 8))
+                for rv in range(16, 24): a.e(eor16(rv, rv, rv))
+                # Prologue si=0 -> v4..v7; scales -> v12 (s64) or v12,v13 (s32)
+                a.e(ldp_q(0, 1, dWp, 0))
+                a.e(and16(4, 0, 15)); a.e(ushr4(5, 0)); a.e(and16(6, 1, 15)); a.e(ushr4(7, 1))
+                a.e(tbl(4, 14, 4)); a.e(tbl(5, 14, 5)); a.e(tbl(6, 14, 6)); a.e(tbl(7, 14, 7))
+                if s64:
+                    a.e(ldr_d_o(12, dPp)); a.e(fcvtl4s(12, 12)); a.e(A.add_i(dPp, dPp, 8))
+                else:
+                    a.e(ldr_d_o(12, dPp)); a.e(fcvtl4s(12, 12))
+                    a.e(ldr_d_o(13, dPp, 8)); a.e(fcvtl4s(13, 13))
+                    a.e(A.add_i(dPp, dPp, 16))
+                a.label(lb + "b8q")
+                a.e(0xF9800001 | ((256 // 8) << 10) | (dWp << 5))
+                a.e(0xF9800001 | ((384 // 8) << 10) | (dWp << 5))
+                for si in range(4):
+                    cur = 4 if (si & 1) == 0 else 8
+                    nxt = 8 if (si & 1) == 0 else 4
+                    if si < 3:
+                        a.e(ldp_q(0, 1, dWp, 32 * (si + 1)))
+                        a.e(and16(nxt, 0, 15)); a.e(ushr4(nxt + 1, 0))
+                        a.e(and16(nxt + 2, 1, 15)); a.e(ushr4(nxt + 3, 1))
+                    for tok in range(8):
+                        bo = 64 * tok
+                        a.e(ldp_q(0, 1, dXp, bo)); a.e(ldp_q(2, 3, dXp, bo + 32))
+                        if si < 3 and tok < 4:
+                            a.e(tbl(nxt + tok, 14, nxt + tok))
+                        a.e(eor16(24 + tok, 24 + tok, 24 + tok))
+                        if s64:
+                            a.e(sdot(24 + tok, cur, 0)); a.e(sdot(24 + tok, cur + 1, 1))
+                            a.e(sdot(24 + tok, cur + 2, 2)); a.e(sdot(24 + tok, cur + 3, 3))
+                        else:
+                            a.e(sdot(24 + tok, cur, 0)); a.e(sdot(24 + tok, cur + 1, 1))
+                    if s64:
+                        for tok in range(8): a.e(scvtf4s(24 + tok, 24 + tok))
+                        for tok in range(8): a.e(fmla4s_e(16 + tok, 24 + tok, 12, si))
+                    else:
+                        sc_r = 12 if si < 2 else 13
+                        l0 = 2 * (si & 1); l1 = l0 + 1
+                        for tok in range(8):
+                            a.e(scvtf4s(24 + tok, 24 + tok))
+                            a.e(fmla4s_e(16 + tok, 24 + tok, sc_r, l0))
+                        for tok in range(8):
+                            a.e(ldp_q(2, 3, dXp, 64 * tok + 32))
+                            a.e(eor16(24 + tok, 24 + tok, 24 + tok))
+                            a.e(sdot(24 + tok, cur + 2, 2)); a.e(sdot(24 + tok, cur + 3, 3))
+                        for tok in range(8):
+                            a.e(scvtf4s(24 + tok, 24 + tok))
+                            a.e(fmla4s_e(16 + tok, 24 + tok, sc_r, l1))
+                    a.e(A.add_i(dXp, dXp, 512))
+                a.e(A.add_i(dWp, dWp, 128))
+                a.e(subs_i(dQ, dQ, 1)); a.bcond(0, lb + "b8e")
+                a.e(ldp_q(0, 1, dWp, 0))
+                a.e(and16(4, 0, 15)); a.e(ushr4(5, 0)); a.e(and16(6, 1, 15)); a.e(ushr4(7, 1))
+                a.e(tbl(4, 14, 4)); a.e(tbl(5, 14, 5)); a.e(tbl(6, 14, 6)); a.e(tbl(7, 14, 7))
+                if s64:
+                    a.e(ldr_d_o(12, dPp)); a.e(fcvtl4s(12, 12)); a.e(A.add_i(dPp, dPp, 8))
+                else:
+                    a.e(ldr_d_o(12, dPp)); a.e(fcvtl4s(12, 12))
+                    a.e(ldr_d_o(13, dPp, 8)); a.e(fcvtl4s(13, 13))
+                    a.e(A.add_i(dPp, dPp, 16))
+                a.b(lb + "b8q")
+                a.label(lb + "b8e")
+                for tok in range(8):
+                    rv = 16 + tok
+                    a.e(faddp4s(rv, rv, rv)); a.e(faddps(rv, rv)); a.e(fcvtns_w(dT1, rv)); a.e(sxtw_x(dT1, dT1))
+                    a.e(str_o(dT1, dD, 0))
+                    if tok < 7: a.e(A.add_r(dD, dD, dYs))
+                a.e(A.add_i(wT0, wT0, 8)); a.b(lb + "tk")
+                # --- v1.4 b4_1r4t_db (s64+half) / b4_1r4t_db_s32 (s32+half) ---
+                a.label(lb + "d4c")
+                a.e(A.add_i(wP, wT0, 4)); a.e(A.cmp_r(wP, wT2)); a.bcond(8, lb + "t1")
+                a.e(lsr_i(dT1, wK, 1)); a.e(mul_x(dT1, wO, dT1)); a.e(ldr_o(dWp, wS, 8)); a.e(A.add_r(dWp, dWp, dT1))
+                a.e(lsr_i(dT1, wK, 5 if s64 else 4)); a.e(mul_x(dT1, wO, dT1)); a.e(ldr_o(dPp, wS, 24)); a.e(A.add_r(dPp, dPp, dT1))
+                a.e(mul_x(dT1, wT0, wK)); a.e(ldr_o(dXp, wS, 136)); a.e(A.add_r(dXp, dXp, dT1))
+                a.e(mul_x(dT1, wT0, wR)); a.e(A.add_r(dT1, dT1, wO)); a.e(lsl_i(dT1, dT1, 3))
+                a.e(ldr_o(dD, wS, 32)); a.e(A.add_r(dD, dD, dT1))
+                a.e(lsl_i(dYs, wR, 3))
+                a.e(lsr_i(dQ, wK, 8))
+                for rv in range(16, 20): a.e(eor16(rv, rv, rv))
+                a.e(ldp_q(0, 1, dWp, 0))
+                a.e(and16(4, 0, 15)); a.e(ushr4(5, 0)); a.e(and16(6, 1, 15)); a.e(ushr4(7, 1))
+                a.e(tbl(4, 14, 4)); a.e(tbl(5, 14, 5)); a.e(tbl(6, 14, 6)); a.e(tbl(7, 14, 7))
+                if s64:
+                    a.e(ldr_d_o(12, dPp)); a.e(fcvtl4s(12, 12)); a.e(A.add_i(dPp, dPp, 8))
+                else:
+                    a.e(ldr_d_o(12, dPp)); a.e(fcvtl4s(12, 12))
+                    a.e(ldr_d_o(13, dPp, 8)); a.e(fcvtl4s(13, 13))
+                    a.e(A.add_i(dPp, dPp, 16))
+                a.label(lb + "b4q")
+                a.e(0xF9800001 | ((256 // 8) << 10) | (dWp << 5))
+                a.e(0xF9800001 | ((384 // 8) << 10) | (dWp << 5))
+                for si in range(4):
+                    cur = 4 if (si & 1) == 0 else 8
+                    nxt = 8 if (si & 1) == 0 else 4
+                    if si < 3:
+                        a.e(ldp_q(0, 1, dWp, 32 * (si + 1)))
+                        a.e(and16(nxt, 0, 15)); a.e(ushr4(nxt + 1, 0))
+                        a.e(and16(nxt + 2, 1, 15)); a.e(ushr4(nxt + 3, 1))
+                        a.e(tbl(nxt, 14, nxt)); a.e(tbl(nxt + 1, 14, nxt + 1))
+                        a.e(tbl(nxt + 2, 14, nxt + 2)); a.e(tbl(nxt + 3, 14, nxt + 3))
+                    for tok in range(4):
+                        bo = 64 * tok
+                        a.e(ldp_q(0, 1, dXp, bo)); a.e(ldp_q(2, 3, dXp, bo + 32))
+                        a.e(eor16(24 + tok, 24 + tok, 24 + tok))
+                        if s64:
+                            a.e(sdot(24 + tok, cur, 0)); a.e(sdot(24 + tok, cur + 1, 1))
+                            a.e(sdot(24 + tok, cur + 2, 2)); a.e(sdot(24 + tok, cur + 3, 3))
+                        else:
+                            a.e(eor16(28 + tok, 28 + tok, 28 + tok))
+                            a.e(sdot(24 + tok, cur, 0)); a.e(sdot(24 + tok, cur + 1, 1))
+                            a.e(sdot(28 + tok, cur + 2, 2)); a.e(sdot(28 + tok, cur + 3, 3))
+                    if s64:
+                        for tok in range(4): a.e(scvtf4s(24 + tok, 24 + tok))
+                        for tok in range(4): a.e(fmla4s_e(16 + tok, 24 + tok, 12, si))
+                    else:
+                        sc_r = 12 if si < 2 else 13
+                        l0 = 2 * (si & 1); l1 = l0 + 1
+                        for tok in range(4):
+                            a.e(scvtf4s(24 + tok, 24 + tok)); a.e(scvtf4s(28 + tok, 28 + tok))
+                        for tok in range(4):
+                            a.e(fmla4s_e(16 + tok, 24 + tok, sc_r, l0))
+                            a.e(fmla4s_e(16 + tok, 28 + tok, sc_r, l1))
+                    a.e(A.add_i(dXp, dXp, 256))
+                a.e(A.add_i(dWp, dWp, 128))
+                a.e(subs_i(dQ, dQ, 1)); a.bcond(0, lb + "b4e")
+                a.e(ldp_q(0, 1, dWp, 0))
+                a.e(and16(4, 0, 15)); a.e(ushr4(5, 0)); a.e(and16(6, 1, 15)); a.e(ushr4(7, 1))
+                a.e(tbl(4, 14, 4)); a.e(tbl(5, 14, 5)); a.e(tbl(6, 14, 6)); a.e(tbl(7, 14, 7))
+                if s64:
+                    a.e(ldr_d_o(12, dPp)); a.e(fcvtl4s(12, 12)); a.e(A.add_i(dPp, dPp, 8))
+                else:
+                    a.e(ldr_d_o(12, dPp)); a.e(fcvtl4s(12, 12))
+                    a.e(ldr_d_o(13, dPp, 8)); a.e(fcvtl4s(13, 13))
+                    a.e(A.add_i(dPp, dPp, 16))
+                a.b(lb + "b4q")
+                a.label(lb + "b4e")
+                for tok in range(4):
+                    rv = 16 + tok
+                    a.e(faddp4s(rv, rv, rv)); a.e(faddps(rv, rv)); a.e(fcvtns_w(dT1, rv)); a.e(sxtw_x(dT1, dT1))
+                    a.e(str_o(dT1, dD, 0))
+                    if tok < 3: a.e(A.add_r(dD, dD, dYs))
+                a.e(A.add_i(wT0, wT0, 4)); a.b(lb + "tk")
+            else:
+                a.e(ldr_o(wT1, wS, 128))
+                a.e(A.add_i(wT2, wT0, 4)); a.e(A.cmp_r(wT2, wT1)); a.bcond(8, lb + "t1")
             # 4-token tile starting at token wT0 for row wO
             a.e(mul_x(wT1, wO, wK)); a.e(lsr_i(wT1, wT1, 1)); a.e(ldr_o(wW, wS, 8)); a.e(A.add_r(wW, wW, wT1))
             a.e(ldr_o(wB, wS, 24))
@@ -1682,6 +1888,7 @@ def compile_code(code, funcs=None, embed=None):
             a.e(A.add_i(wT0, wT0, 4)); a.b(lb + "tk")
             # 1-token tail
             a.label(lb + "t1")
+            a.e(lsr_i(wN, wK, 5))
             a.e(ldr_o(wT1, wS, 128)); a.e(A.cmp_r(wT0, wT1)); a.bcond(2, lb + "rn")
             a.e(mul_x(wT1, wO, wK)); a.e(lsr_i(wT1, wT1, 1)); a.e(ldr_o(wW, wS, 8)); a.e(A.add_r(wW, wW, wT1))
             a.e(ldr_o(wB, wS, 24))

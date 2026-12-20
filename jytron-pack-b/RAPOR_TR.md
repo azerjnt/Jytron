@@ -308,6 +308,32 @@ Tek çekirdek (`taskset -c 0`), `4 × (2048×4096)` = 33.55M parametre.
 
 ---
 
-## 10. Kalan Sınırlar (v1.4)
-1. **Gerçek eğitilmiş `100 MB+` ağırlık + canlı ARM64 spekülatif dil döngüsü:** `MATMUL4` artık `T=8`'de `6.33 ms` (`B=4`) / `10.89 ms` (`B=8`) ile canlı çalışıyor; sıradaki adım `2-row × 4-tok` ARM64 denemesi ve soğuk-DRAM'da çalışan gerçek `100 MB+` eğitilmiş modeldir.
+## 10. v1.4 — AVX-512 VNNI `U2` + Kalıcı `pthread` Havuzu + 136 MiB Soğuk-DRAM + ARM64 Çift-Tamponlu `1r8t`
+
+### 10A. `x86_64` AVX-512 VNNI (`arac/jy_rt_x86.c` + `jy_rt.py`, `1188/1188` parite `diff=0`)
+- **`unpack_U2`** + inline asm `vpxord` (`jy_dpbusd0{,_m}`) + sıfır-alloc TLS `Xp` + `xsumT` + compile-time açılmış `mm{64,32}_{2x8,4x4,2xN}_rng` (`NT=2,3,5,6,7`) + `fp32_mv_avx512_rng` + kalıcı spin-then-sleep `pthread` havuzu (`JY_MAX_THR=8`, `JYTRON_THREADS`).
+- **`17.0 MiB` (`4×2048×4096`) `s64+half` gerçek `jy_rt.matmul4s` (`v1.3 → v1.4`):**
+  - `B=1`: `1.645 → 1.477 ms` (`T=1`, -%10.2) · **`T=2: 0.770 ms`** (`1.92×`)
+  - `B=4`: `3.069 → 2.896 ms` (`T=1`, -%5.6) · **`T=2: 1.455 ms`** (`0.364 ms/tok`, `1.99×`)
+  - `B=5`: `3.958 → 3.668 ms` (`T=1`, -%7.3) · **`T=2: 1.868 ms`** (`0.374 ms/tok`, `1.96×`)
+  - `B=8`: `5.905 →` **`4.689 ms`** (`T=1`, **-%20.6**) · **`T=2: 2.332 ms`** (`0.292 ms/tok`, **`2.01×`**)
+- **`bench_real_spec_128m.py` (`1t vs 1t`, `48/48 EXACT`):** `B=1 1.644 ms (7.44×)` · **`SPEC B4 1.126 ms/tok (10.87×)`** · **`SPEC B8 1.141 ms/tok (-%22.2 vs v1.3, 10.72×)`** · `MoE dense 0.468 ms (26.16×)` · **`MoE sp(75%) 0.258 ms (47.52×)`**.
+- **`arac/bench_cold_dram_spec_100m.py` (`32×2048×4096`, `136.0 MiB` `s64+half` vs `1.024,0 MiB` `FP32`, `L3=54 MiB` üstü gerçek soğuk-DRAM):**
+
+| Koşu | `FP32 B=1` (`1 GiB`) | `s64+half B=1` | `B=4` (`ms/tok`) | `B=8` (`ms/tok`) | `SPEC B4_k3_p70` (`EXACT 24/24`) | **`SPEC B8_k7_p85` (`EXACT 24/24`)** |
+|---|---:|---:|---:|---:|---:|---:|
+| **`T=1 vs T=1`** | `71.211 ms` (`15.08 GB/s`) | `14.385 ms` (`4.95×`) | `6.109 ms` (`11.66×`) | `4.677 ms` (`15.22×`) | `8.279 ms` (`8.60×`) | **`8.145 ms` (`8.74×`)** |
+| **`T=2 vs T=2`** | `36.633 ms` (`29.31 GB/s`) | `7.670 ms` (`4.78×`) | `3.268 ms` (`11.21×`) | `2.631 ms` (`13.92×`) | `4.594 ms` (`7.97×`) | **`4.325 ms` (`8.47×`)** |
+
+### 10B. Canlı ARM64 (`bq-uni-termux`): `arm64_mm_lab2.py` + `jyc2.py` v1.4 (`155523bf`)
+- **Çekirdek labı (`df246f26`, `9/9 diff=0`, `17.0 MiB` vs `numpy FP32 30.222 ms`):**
+  - `mv_k2_dual T=8 a32`: **`3.002 ms`** (`10.07×`) · `b4_1r4t_db T=8 a32`: **`4.251 ms`** (`1.063/tok`, `28.43×`) · **`b8_db_il T=8 a16`: `5.270 ms` (`0.659/tok`, `45.86×`, v1.3 `10.891 ms`'e göre -%51.6!)**.
+  - `b8_db_il` ölçekleme: `T=1 33.489` · `T=2 17.694 (1.89×)` · `T=4 9.748 (3.44×)` · `T=6 8.975 (3.73×)` · **`T=8 a32 5.994 / a16 5.270 ms (6.35×)`**.
+- **Derleyici `jyc2.py` (`155523bf`):** `64w`-grup `mm_xbuf` (`B8` + `B4_rem`), çift-tamponlu `b8_db_il` + `b4_1r4t_db` (`s64+half` ve `s32+half`), `grain=16` (`B>=8`), `MATMUL4 T=0` eşiği `4M MAC`. **80/80 yerel regresyon + 64/64 `ref == VNNI T2 == jyc2 ELF` + `10/10` canlı `bq-uni-termux` parite (`37ecd6b8`, `diff=0`)**:
+  - Canlı derlenmiş `17.0 MiB` ELF64 (`37ecd6b8`): `mv T=8 3.641 ms [min 2.009]` (`v1.3: 4.673 ms`) · `B=4 T=8 6.399 ms [min 3.888]` (`T=0: 6.407 ms`) · `B=5 T=8 8.034 ms [min 3.315]` · **`B=8 T=0 10.083 ms [min 7.499]` (`T=8: 10.433 ms`, `v1.3: 10.891 ms`)** · `s32 B=4 8.153 / B=8 12.024 ms` · `B=8 T=1 34.112 ms`.
+
+---
+
+## 11. Kalan Sınırlar (v1.5)
+1. **Gerçek ARM64 `futex` havuz gecikmesi:** Lab2'nin bariyersiz `5.270 ms` (`B=8`) hızı ile derlenmiş ELF'in `10.083 ms` (`min 7.499 ms`) sonucu arasındaki fark, `pool_wrk`'nin `20.000` spin sonrası her katman çağrısında `FUTEX_WAIT`/`FUTEX_WAKE` yapmasından kaynaklanıyor. `v1.5`'te uyarlamalı spin (`200k`) + koşullu `FUTEX_WAKE` ve gerçek `100 MB+` eğitilmiş ağırlıkla canlı dil döngüsü hedeflenmektedir.
 2. **`sonuc/` ikili ve JSON çıktıları:** `.gitignore` kapsamında olduğu için repoya eklenmez.

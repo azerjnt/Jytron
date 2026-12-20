@@ -717,6 +717,22 @@ class AArch64Emu:
                 out.extend(src[2 * i:2 * i + 2])
             self.v[rd][:] = out
             return
+        # ZIP1 vd.4h, vn.4h, vm.4h
+        if (w & 0xFFE0FC00) == 0x0E403800:
+            rd, rn, rm = w & 0x1F, (w >> 5) & 0x1F, (w >> 16) & 0x1F
+            a, b = bytes(self.v[rn]), bytes(self.v[rm])
+            out = bytearray(16)
+            for i in range(2):
+                out[4 * i:4 * i + 2] = a[2 * i:2 * i + 2]
+                out[4 * i + 2:4 * i + 4] = b[2 * i:2 * i + 2]
+            self.v[rd][:] = out
+            return
+        # LDR Ht, [xn, #imm12*2]
+        if (w & 0xFFC00000) == 0x7D400000:
+            rt, rn, imm12 = w & 0x1F, (w >> 5) & 0x1F, (w >> 10) & 0xFFF
+            addr = (self.x[rn] if rn == 31 else self._gx(rn)) + imm12 * 2
+            self.v[rt][:] = self.mem.read_bytes(addr, 2) + bytes(14)
+            return
         # LD1 {vt.16b}, [xn] / LD1 {vt..vt+3.16b}, [xn], #64 / LD1R
         if (w & 0xFFFFFC00) == 0x4C407000:
             rt, rn = w & 0x1F, (w >> 5) & 0x1F
