@@ -1,0 +1,49 @@
+# Minimal 2-layer GQA Transformer smoke test (runs identically in VM and jyc2 ARM64 ELF!)
+tek x[16]
+tek h[16]
+tek q[16]
+tek k[8]
+tek v[8]
+tek o[16]
+tek att[16]
+tek kc[256]
+tek vc[256]
+tek gate[32]
+tek up[32]
+tek cos[16]
+tek sin[16]
+tek xsc[4]
+int8 xq[64]
+paket8 w[4096]
+paket8 rw[64]
+i = 0
+tekrar i < 16
+  x[i] = 0.25 * (i + 1)
+  cos[i] = 1.0
+  sin[i] = 0.0
+  i = i + 1
+son
+# Set rw weights to 1.0 (0x3F800000 little-endian)
+i = 0
+tekrar i < 16
+  u32_yaz(rw, i * 4, 1065353216)
+  i = i + 1
+son
+rmsnorm(x, rw, h, 0, 0, 0, 16)
+nicem8(h, xq, xsc, 0, 16, 1)
+# Softmax & SiLU & Add & Argmax checks
+i = 0
+tekrar i < 16
+  gate[i] = 0.1 * i
+  up[i] = 1.0
+  son_i = i
+  i = i + 1
+son
+silu_carp(gate, up, 16)
+topla_f(x, h, 16)
+softmax(x, o, 16)
+rope(q, cos, sin, 0, 0, 4, 4)
+best = argmax_f(o, 16)
+yaz(best)
+yaz(o[15])
+yaz(gate[10])

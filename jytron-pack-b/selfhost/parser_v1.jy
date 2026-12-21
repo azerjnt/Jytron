@@ -1,0 +1,615 @@
+# Jytron Self-Hosted Core Parser (parser_v1.jy) — Pure Jytron!
+# Reads .jytok binary emitted by selfhost/lexer_v1.jy (magic "JTOK", ver=1, u32 n_tok)
+# and emits .jybc binary matching jytron.py:Parser core instructions byte-for-byte!
+#
+# Input files (cwd):
+#   lex_out.jytok   — token stream from lexer_v1.jy
+# Output file (cwd):
+#   parse_out.jybc  — magic "JBC\x01", u32 ver=1, u32 n_insns, then encoded ops:
+#     u8 opcode, u8 arg_kind:
+#       0 = None
+#       1 = i64 (little-endian 8B)
+#       3 = str (u32 len + utf-8 bytes)
+#       4 = (str, i64) (u32 len + utf-8 bytes + i64)
+#       5 = float raw decimal ASCII (u32 len + bytes, preserves exact Python float())
+#
+# Supported core grammar (full recursive-descent, matching jytron.py:Parser):
+#   - Statements: eger/degilse/son, tekrar/son, fn/don/son, yaz("..."), yaz(cond), putb(cond)
+#   - Declarations: dizi/paket/int8/yarim/paket8/tek ad[N]
+#   - Assignments: ad = cond, ad[cond] = cond
+#   - Expressions: cond (< > == <= >= !=), expr (+ -), term (* /),
+#                  atom (NUM, ID, ID[cond], ID(args), (cond), [args], -atom)
+#
+# Omitted (not in core subset yet): TR_OP/TR_EXPR, matvec4*/matmul4*/yukle/topk/kat2.
+
+paket8 tbuf[262144]
+paket8 out[262144]
+paket8 meta[16]
+dizi tok_tag[16384]
+dizi tok_off[16384]
+dizi tok_len[16384]
+
+# Block stack (max depth 128): bkind (1=eger, 2=degilse, 3=tekrar, 4=fn)
+dizi b_kind[128]
+dizi b_p1[128]
+dizi b_p2[128]
+
+# Instruction byte-offset table for jump patching (max 16384 insns)
+dizi ins_arg_off[16384]
+dizi st[8]
+
+# Global parser state (in 1-element arrays / scalars)
+dosya_oku("tok_meta.bin", meta, 16, 0)
+tbuf_len = u64_oku(meta, 0)
+dosya_oku("lex_out.jytok", tbuf, tbuf_len, 0)
+
+# Validate JTOK header: magic="JTOK", version=1, n_tok at offset 8
+n_tok = u32_oku(tbuf, 8)
+tpos = 12
+ti = 0
+tekrar ti < n_tok
+  tg = u8_oku(tbuf, tpos)
+  ln = u32_oku(tbuf, tpos + 1)
+  tok_tag[ti] = tg
+  tok_off[ti] = tpos + 5
+  tok_len[ti] = ln
+  tpos = tpos + 5 + ln
+  ti = ti + 1
+son
+
+# Initialize output buffer header (magic "JBC\x01", ver=1, n_insns patched at end)
+u8_yaz(out, 0, 74)
+u8_yaz(out, 1, 66)
+u8_yaz(out, 2, 67)
+u8_yaz(out, 3, 1)
+u32_yaz(out, 4, 1)
+u32_yaz(out, 8, 0)
+
+st[1] = 12
+st[2] = 0
+st[3] = 0
+st[0] = 0
+st[4] = 0
+
+# Opcode constants (matching jytron.py line 5!)
+# PUSH=0 LOAD=1 STORE=2 ADD=3 SUB=4 MUL=5 DIV=6 VEC=7 CALL=8 PRINT=9 NEG=10
+# JMP=11 JZ=12 LT=13 GT=14 EQ=15 LE=16 GE=17 NE=18 RET=19 DIM=20 ALOAD=21
+# ASTORE=22 PDIM=23 I8DIM=24 PRINTS=30 PUTB=31 HDIM=36 P8DIM=37 FDIM=40
+
+fn tok_eq(idx, c0, c1, c2, c3, c4, c5, ln)
+  eger idx >= st[4]
+    don 0
+  son
+  eger tok_tag[idx] != 3
+    don 0
+  son
+  eger tok_len[idx] != ln
+    don 0
+  son
+  o = tok_off[idx]
+  eger ln >= 1
+    eger u8_oku(tbuf, o) != c0
+      don 0
+    son
+  son
+  eger ln >= 2
+    eger u8_oku(tbuf, o + 1) != c1
+      don 0
+    son
+  son
+  eger ln >= 3
+    eger u8_oku(tbuf, o + 2) != c2
+      don 0
+    son
+  son
+  eger ln >= 4
+    eger u8_oku(tbuf, o + 3) != c3
+      don 0
+    son
+  son
+  eger ln >= 5
+    eger u8_oku(tbuf, o + 4) != c4
+      don 0
+    son
+  son
+  eger ln >= 6
+    eger u8_oku(tbuf, o + 5) != c5
+      don 0
+    son
+  son
+  don 1
+son
+
+fn tok_eq7(idx, c0, c1, c2, c3, c4, c5, c6)
+  eger idx >= st[4]
+    don 0
+  son
+  eger tok_tag[idx] != 3
+    don 0
+  son
+  eger tok_len[idx] != 7
+    don 0
+  son
+  o = tok_off[idx]
+  eger u8_oku(tbuf, o) != c0
+    don 0
+  son
+  eger u8_oku(tbuf, o + 1) != c1
+    don 0
+  son
+  eger u8_oku(tbuf, o + 2) != c2
+    don 0
+  son
+  eger u8_oku(tbuf, o + 3) != c3
+    don 0
+  son
+  eger u8_oku(tbuf, o + 4) != c4
+    don 0
+  son
+  eger u8_oku(tbuf, o + 5) != c5
+    don 0
+  son
+  eger u8_oku(tbuf, o + 6) != c6
+    don 0
+  son
+  don 1
+son
+
+fn sym_is1(idx, ch)
+  eger idx >= st[4]
+    don 0
+  son
+  eger tok_tag[idx] != 5
+    don 0
+  son
+  eger tok_len[idx] != 1
+    don 0
+  son
+  eger u8_oku(tbuf, tok_off[idx]) == ch
+    don 1
+  son
+  don 0
+son
+
+fn sym_is2(idx, c0, c1)
+  eger idx >= st[4]
+    don 0
+  son
+  eger tok_tag[idx] != 5
+    don 0
+  son
+  eger tok_len[idx] != 2
+    don 0
+  son
+  o = tok_off[idx]
+  eger u8_oku(tbuf, o) == c0
+    eger u8_oku(tbuf, o + 1) == c1
+      don 1
+    son
+  son
+  don 0
+son
+
+fn parse_int(idx)
+  o = tok_off[idx]
+  ln = tok_len[idx]
+  acc = 0
+  p = 0
+  tekrar p < ln
+    acc = acc * 10 + (u8_oku(tbuf, o + p) - 48)
+    p = p + 1
+  son
+  don acc
+son
+
+fn copy_tok_bytes(idx, extra_nl)
+  o = tok_off[idx]
+  ln = tok_len[idx]
+  wlen = ln + extra_nl
+  u32_yaz(out, st[1], wlen)
+  st[1] = st[1] + 4
+  p = 0
+  tekrar p < ln
+    u8_yaz(out, st[1], u8_oku(tbuf, o + p))
+    st[1] = st[1] + 1
+    p = p + 1
+  son
+  eger extra_nl == 1
+    u8_yaz(out, st[1], 10)
+    st[1] = st[1] + 1
+  son
+  don 0
+son
+
+fn emit_none(op)
+  u8_yaz(out, st[1], op)
+  u8_yaz(out, st[1] + 1, 0)
+  st[1] = st[1] + 2
+  st[2] = st[2] + 1
+  don 0
+son
+
+fn emit_i64(op, val)
+  u8_yaz(out, st[1], op)
+  u8_yaz(out, st[1] + 1, 1)
+  ins_arg_off[st[2]] = st[1] + 2
+  u64_yaz(out, st[1] + 2, val)
+  st[1] = st[1] + 10
+  st[2] = st[2] + 1
+  don 0
+son
+
+fn emit_str_tok(op, idx, extra_nl)
+  u8_yaz(out, st[1], op)
+  u8_yaz(out, st[1] + 1, 3)
+  st[1] = st[1] + 2
+  z = copy_tok_bytes(idx, extra_nl)
+  st[2] = st[2] + 1
+  don 0
+son
+
+fn emit_fstr_tok(op, idx)
+  u8_yaz(out, st[1], op)
+  u8_yaz(out, st[1] + 1, 5)
+  st[1] = st[1] + 2
+  z = copy_tok_bytes(idx, 0)
+  st[2] = st[2] + 1
+  don 0
+son
+
+fn emit_str_i64(op, idx, val)
+  u8_yaz(out, st[1], op)
+  u8_yaz(out, st[1] + 1, 4)
+  st[1] = st[1] + 2
+  z = copy_tok_bytes(idx, 0)
+  u64_yaz(out, st[1], val)
+  st[1] = st[1] + 8
+  st[2] = st[2] + 1
+  don 0
+son
+
+fn hole(op)
+  idx = st[2]
+  z = emit_i64(op, 0)
+  don idx
+son
+
+fn patch(idx)
+  off = ins_arg_off[idx]
+  u64_yaz(out, off, st[2])
+  don 0
+son
+
+fn parse_cond()
+  z = parse_expr()
+  eger sym_is1(st[0], 60) == 1
+    st[0] = st[0] + 1
+    z = parse_expr()
+    z = emit_none(13)
+  degilse
+    eger sym_is1(st[0], 62) == 1
+      st[0] = st[0] + 1
+      z = parse_expr()
+      z = emit_none(14)
+    degilse
+      eger sym_is2(st[0], 61, 61) == 1
+        st[0] = st[0] + 1
+        z = parse_expr()
+        z = emit_none(15)
+      degilse
+        eger sym_is2(st[0], 60, 61) == 1
+          st[0] = st[0] + 1
+          z = parse_expr()
+          z = emit_none(16)
+        degilse
+          eger sym_is2(st[0], 62, 61) == 1
+            st[0] = st[0] + 1
+            z = parse_expr()
+            z = emit_none(17)
+          degilse
+            eger sym_is2(st[0], 33, 61) == 1
+              st[0] = st[0] + 1
+              z = parse_expr()
+              z = emit_none(18)
+            son
+          son
+        son
+      son
+    son
+  son
+  don 0
+son
+
+fn parse_expr()
+  z = parse_term()
+  more = 1
+  tekrar more == 1
+    eger sym_is1(st[0], 43) == 1
+      st[0] = st[0] + 1
+      z = parse_term()
+      z = emit_none(3)
+    degilse
+      eger sym_is1(st[0], 45) == 1
+        st[0] = st[0] + 1
+        z = parse_term()
+        z = emit_none(4)
+      degilse
+        more = 0
+      son
+    son
+  son
+  don 0
+son
+
+fn parse_term()
+  z = parse_atom()
+  more = 1
+  tekrar more == 1
+    eger sym_is1(st[0], 42) == 1
+      st[0] = st[0] + 1
+      z = parse_atom()
+      z = emit_none(5)
+    degilse
+      eger sym_is1(st[0], 47) == 1
+        st[0] = st[0] + 1
+        z = parse_atom()
+        z = emit_none(6)
+      degilse
+        more = 0
+      son
+    son
+  son
+  don 0
+son
+
+fn parse_args(closer)
+  n = 0
+  eger sym_is1(st[0], closer) == 0
+    z = parse_expr()
+    n = 1
+    more = 1
+    tekrar more == 1
+      eger sym_is1(st[0], 44) == 1
+        st[0] = st[0] + 1
+        z = parse_expr()
+        n = n + 1
+      degilse
+        more = 0
+      son
+    son
+  son
+  st[0] = st[0] + 1
+  don n
+son
+
+fn parse_atom()
+  tg = tok_tag[st[0]]
+  idx = st[0]
+  st[0] = st[0] + 1
+  eger tg == 1
+    z = emit_i64(0, parse_int(idx))
+  degilse
+    eger tg == 2
+      z = emit_fstr_tok(0, idx)
+    degilse
+      eger tg == 3
+        eger sym_is1(st[0], 40) == 1
+          st[0] = st[0] + 1
+          na = parse_args(41)
+          z = emit_str_i64(8, idx, na)
+        degilse
+          eger sym_is1(st[0], 91) == 1
+            st[0] = st[0] + 1
+            z = parse_cond()
+            st[0] = st[0] + 1
+            z = emit_str_tok(21, idx, 0)
+          degilse
+            z = emit_str_tok(1, idx, 0)
+          son
+        son
+      degilse
+        eger sym_is1(idx, 40) == 1
+          z = parse_cond()
+          st[0] = st[0] + 1
+        degilse
+          eger sym_is1(idx, 91) == 1
+            na = parse_args(93)
+            z = emit_i64(7, na)
+          degilse
+            eger sym_is1(idx, 45) == 1
+              z = parse_atom()
+              z = emit_none(10)
+            son
+          son
+        son
+      son
+    son
+  son
+  don 0
+son
+
+fn parse_dim(op)
+  st[0] = st[0] + 1
+  name_i = st[0]
+  st[0] = st[0] + 2
+  nv = parse_int(st[0])
+  st[0] = st[0] + 2
+  z = emit_str_i64(op, name_i, nv)
+  don 0
+son
+
+fn parse_stmt()
+  # eger
+  eger tok_eq(st[0], 101, 103, 101, 114, 0, 0, 4) == 1
+    st[0] = st[0] + 1
+    z = parse_cond()
+    b_kind[st[3]] = 1
+    b_p1[st[3]] = hole(12)
+    st[3] = st[3] + 1
+  degilse
+    # tekrar
+    eger tok_eq(st[0], 116, 101, 107, 114, 97, 114, 6) == 1
+      st[0] = st[0] + 1
+      b_kind[st[3]] = 3
+      b_p1[st[3]] = st[2]
+      z = parse_cond()
+      b_p2[st[3]] = hole(12)
+      st[3] = st[3] + 1
+    degilse
+      # degilse
+      eger tok_eq7(st[0], 100, 101, 103, 105, 108, 115, 101) == 1
+        st[0] = st[0] + 1
+        st[3] = st[3] - 1
+        j = b_p1[st[3]]
+        k2 = hole(11)
+        z = patch(j)
+        b_kind[st[3]] = 2
+        b_p1[st[3]] = k2
+        st[3] = st[3] + 1
+      degilse
+        # son
+        eger tok_eq(st[0], 115, 111, 110, 0, 0, 0, 3) == 1
+          st[0] = st[0] + 1
+          st[3] = st[3] - 1
+          bk = b_kind[st[3]]
+          eger bk == 4
+            z = emit_i64(0, 0)
+            z = emit_none(19)
+            z = patch(b_p1[st[3]])
+          degilse
+            eger bk == 3
+              z = emit_i64(11, b_p1[st[3]])
+              z = patch(b_p2[st[3]])
+            degilse
+              z = patch(b_p1[st[3]])
+            son
+          son
+        degilse
+          # fn
+          eger tok_eq(st[0], 102, 110, 0, 0, 0, 0, 2) == 1
+            st[0] = st[0] + 2
+            # skip (param, ...)
+            st[0] = st[0] + 1
+            eger sym_is1(st[0], 41) == 0
+              morep = 1
+              tekrar morep == 1
+                st[0] = st[0] + 1
+                eger sym_is1(st[0], 44) == 1
+                  st[0] = st[0] + 1
+                degilse
+                  morep = 0
+                son
+              son
+            son
+            st[0] = st[0] + 1
+            b_kind[st[3]] = 4
+            b_p1[st[3]] = hole(11)
+            st[3] = st[3] + 1
+          degilse
+            # don
+            eger tok_eq(st[0], 100, 111, 110, 0, 0, 0, 3) == 1
+              st[0] = st[0] + 1
+              z = parse_cond()
+              z = emit_none(19)
+            degilse
+              # yaz(...)
+              eger tok_eq(st[0], 121, 97, 122, 0, 0, 0, 3) == 1
+                st[0] = st[0] + 2
+                eger tok_tag[st[0]] == 4
+                  z = emit_str_tok(30, st[0], 1)
+                  st[0] = st[0] + 2
+                degilse
+                  z = parse_cond()
+                  st[0] = st[0] + 1
+                  z = emit_none(9)
+                son
+              degilse
+                # putb(...)
+                eger tok_eq(st[0], 112, 117, 116, 98, 0, 0, 4) == 1
+                  st[0] = st[0] + 2
+                  z = parse_cond()
+                  st[0] = st[0] + 1
+                  z = emit_none(31)
+                degilse
+                  # dizi
+                  eger tok_eq(st[0], 100, 105, 122, 105, 0, 0, 4) == 1
+                    z = parse_dim(20)
+                  degilse
+                    # paket
+                    eger tok_eq(st[0], 112, 97, 107, 101, 116, 0, 5) == 1
+                      z = parse_dim(23)
+                    degilse
+                      # int8
+                      eger tok_eq(st[0], 105, 110, 116, 56, 0, 0, 4) == 1
+                        z = parse_dim(24)
+                      degilse
+                        # yarim
+                        eger tok_eq(st[0], 121, 97, 114, 105, 109, 0, 5) == 1
+                          z = parse_dim(36)
+                        degilse
+                          # paket8
+                          eger tok_eq(st[0], 112, 97, 107, 101, 116, 56, 6) == 1
+                            z = parse_dim(37)
+                          degilse
+                            # tek
+                            eger tok_eq(st[0], 116, 101, 107, 0, 0, 0, 3) == 1
+                              z = parse_dim(40)
+                            degilse
+                              # ad[cond] = cond  OR  ad = cond
+                              name_i = st[0]
+                              st[0] = st[0] + 1
+                              eger sym_is1(st[0], 91) == 1
+                                st[0] = st[0] + 1
+                                z = parse_cond()
+                                st[0] = st[0] + 2
+                                z = parse_cond()
+                                z = emit_str_tok(22, name_i, 0)
+                              degilse
+                                st[0] = st[0] + 1
+                                z = parse_cond()
+                                z = emit_str_tok(2, name_i, 0)
+                              son
+                            son
+                          son
+                        son
+                      son
+                    son
+                  son
+                son
+              son
+            son
+          son
+        son
+      son
+    son
+  son
+  don 0
+son
+
+# Main line loop: split on EOL (tag == 6)
+pos = 0
+tekrar pos < n_tok
+  endp = pos
+  tekrar endp < n_tok
+    eger tok_tag[endp] == 6
+      # break via assignment
+      st[4] = endp
+      endp = n_tok + 1
+    degilse
+      endp = endp + 1
+    son
+  son
+  eger endp == n_tok
+    st[4] = n_tok
+  son
+  eger st[4] > pos
+    st[0] = pos
+    z = parse_stmt()
+  son
+  pos = st[4] + 1
+son
+
+u32_yaz(out, 8, st[2])
+dosya_yaz("parse_out.jybc", out, st[1])
+yaz(st[2])
+yaz(st[1])

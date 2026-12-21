@@ -55,3 +55,21 @@ def write_elf(words, path):
     with open(path, "wb") as f:
         f.write(eh + ph + body)
     os.chmod(path, 0o755)
+
+def write_elf_with_rodata(words, path, rodata):
+    """Write an AArch64 ELF64 with separate PF_R|PF_X code and PF_R read-only data segments (W^X)."""
+    BASE, HDR = 0x400000, 64 + 2 * 56
+    body = b"".join(struct.pack("<I", x) for x in words)
+    code_end = HDR + len(body)
+    ro_off = (code_end + 0xFFF) & ~0xFFF
+    ro_va = BASE + ro_off
+    ro_len = len(rodata)
+    ident = b"\x7fELF" + bytes([2, 1, 1, 0]) + bytes(8)
+    eh = ident + struct.pack("<HHIQQQIHHHHHH", 2, 183, 1, BASE + HDR, 64, 0, 0, 64, 56, 2, 64, 0, 0)
+    ph_rx = struct.pack("<IIQQQQQQ", 1, 5, 0, BASE, BASE, code_end, code_end, 0x1000)
+    ph_ro = struct.pack("<IIQQQQQQ", 1, 4, ro_off, ro_va, ro_va, ro_len, ro_len, 0x1000)
+    pad = bytes(ro_off - code_end)
+    with open(path, "wb") as f:
+        f.write(eh + ph_rx + ph_ro + body + pad + rodata)
+    os.chmod(path, 0o755)
+    return ro_va
