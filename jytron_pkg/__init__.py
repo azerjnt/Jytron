@@ -1,4 +1,6 @@
 """Jytron package wrapper around the standalone C11 runtime and ARM64 ELF compiler."""
+from __future__ import annotations
+
 import os
 from pathlib import Path
 

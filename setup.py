@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import os
 import shutil
 import subprocess
@@ -30,9 +32,14 @@ CORE_MODULES = [
 
 
 def find_cc():
+    # native/jytron.c uses POSIX.1-2008 headers (<unistd.h>, getline, clock_gettime).
+    if os.name == "nt":
+        return None
     env_cc = os.environ.get("CC")
     if env_cc and shutil.which(env_cc):
-        return env_cc
+        base = os.path.basename(env_cc).lower()
+        if base not in ("cl", "cl.exe"):
+            return env_cc
     for c in ("cc", "gcc", "clang"):
         p = shutil.which(c)
         if p:
@@ -127,6 +134,10 @@ try:
         def get_tag(self):
             _, _, plat = super().get_tag()
             if not pure_py:
+                # Allow CI (manylinux2014 / macosx) to set the PyPI-compatible platform tag.
+                override = os.environ.get("JYTRON_WHEEL_PLAT", "").strip()
+                if override:
+                    plat = override
                 # Native binary does not link libpython, so it works on any Python 3.x on this OS/arch.
                 return "py3", "none", plat
             return "py3", "none", "any"
