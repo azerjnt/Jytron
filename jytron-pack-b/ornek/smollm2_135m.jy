@@ -1,0 +1,165 @@
+# SmolLM2-135M-Instruct in PURE Jytron (.jy) — compiled to zero-libc ARM64 NEON SDOT ELF via jyc2.py!
+# Parameters are read dynamically from smollm2.cfg (written from model.meta.json) -> NOT hardcoded to 135M!
+# Supports both row (mod=1) and s64 (mod=0) weights with native kayipsiz (act_g64=1, zero warnings).
+kalite("kayıpsız")
+
+paket8 w[146000000]
+paket8 cfg[4096]
+paket8 inbuf[4096]
+paket8 outbuf[256]
+tek x[576]
+tek h[576]
+tek q[576]
+tek k[192]
+tek v[192]
+tek o[576]
+tek gate[1536]
+tek up[1536]
+tek logits[49152]
+tek att[256]
+tek kc[1474560]
+tek vc[1474560]
+tek cos[8192]
+tek sin[8192]
+tek xsc[64]
+tek pbuf[2048]
+int8 xq[2048]
+
+# Read config header (u64 entries): [n_layer, d, d_ff, n_h, n_kv, hd, vocab, max_ctx, mod, jp8_bytes, tok_q, tok_s, out_n]
+dosya_oku("smollm2.cfg", cfg, 4096, 0)
+n_layer = u64_oku(cfg, 0)
+d = u64_oku(cfg, 8)
+d_ff = u64_oku(cfg, 16)
+n_h = u64_oku(cfg, 24)
+n_kv = u64_oku(cfg, 32)
+hd = u64_oku(cfg, 40)
+vocab = u64_oku(cfg, 48)
+max_ctx = u64_oku(cfg, 56)
+mod = u64_oku(cfg, 64)
+jp8_bytes = u64_oku(cfg, 72)
+tok_q = u64_oku(cfg, 80)
+tok_s = u64_oku(cfg, 88)
+out_n = u64_oku(cfg, 96)
+kv_dim = n_kv * hd
+
+# Load model weights, RoPE table, and input token packet
+dosya_oku("smollm2.jp8", w, jp8_bytes, 64)
+dosya_oku("rope_256.bin", cos, max_ctx * (hd / 2) * 4, 0)
+dosya_oku("rope_256.bin", sin, max_ctx * (hd / 2) * 4, max_ctx * (hd / 2) * 4)
+dosya_oku("in.bin", inbuf, 4096, 0)
+
+# in.bin: u32 mode(0), u32 n_p(4), u32 n_g(8), u32 toks[0..n_p-1](12..)
+# mode 0 = tg32 (prefill n_p, timed greedy decode n_g)
+# mode 1 = pp64 (timed prefill n_p)
+# mode 2 = PPL  (prefill n_p, write target softmax probs[0..n_p-2] to probs.bin)
+mode = u32_oku(inbuf, 0)
+n_p = u32_oku(inbuf, 4)
+n_g = u32_oku(inbuf, 8)
+
+fn ileri(tok, pos)
+  gom8(w, x, tok, tok_q, tok_s, d, mod)
+  l = 0
+  tekrar l < n_layer
+    base = 128 + l * 128
+    an_w = u64_oku(cfg, base)
+    fn_w = u64_oku(cfg, base + 8)
+    wq_q = u64_oku(cfg, base + 16)
+    wq_s = u64_oku(cfg, base + 24)
+    wk_q = u64_oku(cfg, base + 32)
+    wk_s = u64_oku(cfg, base + 40)
+    wv_q = u64_oku(cfg, base + 48)
+    wv_s = u64_oku(cfg, base + 56)
+    wo_q = u64_oku(cfg, base + 64)
+    wo_s = u64_oku(cfg, base + 72)
+    wg_q = u64_oku(cfg, base + 80)
+    wg_s = u64_oku(cfg, base + 88)
+    wu_q = u64_oku(cfg, base + 96)
+    wu_s = u64_oku(cfg, base + 104)
+    wd_q = u64_oku(cfg, base + 112)
+    wd_s = u64_oku(cfg, base + 120)
+
+    rmsnorm(x, w, h, 0, an_w, 0, d)
+    nicem8(h, xq, xsc, 0, d, 1)
+    dogrusal8(w, xq, xsc, q, wq_q, wq_s, 0, d, d, 1, mod)
+    dogrusal8(w, xq, xsc, k, wk_q, wk_s, 0, kv_dim, d, 1, mod)
+    dogrusal8(w, xq, xsc, v, wv_q, wv_s, 0, kv_dim, d, 1, mod)
+    rope(q, cos, sin, 0, pos, n_h, hd)
+    rope(k, cos, sin, 0, pos, n_kv, hd)
+    kv_yaz(k, v, kc, vc, l, pos, max_ctx, kv_dim)
+    gqa(q, kc, vc, o, att, l, pos, max_ctx, n_h, n_kv, hd)
+    nicem8(o, xq, xsc, 0, d, 1)
+    dogrusal8(w, xq, xsc, h, wo_q, wo_s, 0, d, d, 1, mod)
+    topla_f(x, h, d)
+
+    rmsnorm(x, w, h, 0, fn_w, 0, d)
+    nicem8(h, xq, xsc, 0, d, 1)
+    dogrusal8(w, xq, xsc, gate, wg_q, wg_s, 0, d_ff, d, 1, mod)
+    dogrusal8(w, xq, xsc, up, wu_q, wu_s, 0, d_ff, d, 1, mod)
+    silu_carp(gate, up, d_ff)
+    nicem8(gate, xq, xsc, 0, d_ff, 1)
+    dogrusal8(w, xq, xsc, h, wd_q, wd_s, 0, d, d_ff, 1, mod)
+    topla_f(x, h, d)
+    l = l + 1
+  son
+  rmsnorm(x, w, h, 0, out_n, 0, d)
+  nicem8(h, xq, xsc, 0, d, 1)
+  dogrusal8(w, xq, xsc, logits, tok_q, tok_s, 0, vocab, d, 1, mod)
+  don argmax_f(logits, vocab)
+son
+
+eger mode == 1
+  # pp64: timed prefill of n_p tokens
+  t0 = saat_ns()
+  pos = 0
+  last = 0
+  tekrar pos < n_p
+    tok = u32_oku(inbuf, 12 + pos * 4)
+    last = ileri(tok, pos)
+    pos = pos + 1
+  son
+  t1 = saat_ns()
+  u64_yaz(outbuf, 0, t1 - t0)
+  u32_yaz(outbuf, 8, last)
+  dosya_yaz("out.bin", outbuf, 12)
+degilse
+  eger mode == 2
+    # PPL: evaluate target token probabilities via in-place softmax (1020 B output for 256 tokens)
+    t0 = saat_ns()
+    pos = 0
+    lim = n_p - 1
+    tekrar pos < lim
+      tok = u32_oku(inbuf, 12 + pos * 4)
+      nxt = u32_oku(inbuf, 12 + (pos + 1) * 4)
+      last = ileri(tok, pos)
+      softmax(logits, logits, vocab)
+      pbuf[pos] = logits[nxt]
+      pos = pos + 1
+    son
+    t1 = saat_ns()
+    dosya_yaz("probs.bin", pbuf, lim * 4)
+    u64_yaz(outbuf, 0, t1 - t0)
+    u32_yaz(outbuf, 8, lim)
+    dosya_yaz("out.bin", outbuf, 12)
+  degilse
+    # tg32: un-timed prefill prompt tokens, then timed decode of n_g tokens (monotonic ns)
+    pos = 0
+    last = 0
+    tekrar pos < n_p
+      tok = u32_oku(inbuf, 12 + pos * 4)
+      last = ileri(tok, pos)
+      pos = pos + 1
+    son
+    u32_yaz(outbuf, 8, last)
+    t0 = saat_ns()
+    g = 1
+    tekrar g < n_g
+      last = ileri(last, pos)
+      u32_yaz(outbuf, 8 + g * 4, last)
+      pos = pos + 1
+      g = g + 1
+    son
+    t1 = saat_ns()
+    u64_yaz(outbuf, 0, t1 - t0)
+    dosya_yaz("out.bin", outbuf, 8 + n_g * 4)
+  son
+son

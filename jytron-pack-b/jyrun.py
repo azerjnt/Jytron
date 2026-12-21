@@ -12,7 +12,7 @@ for no, line in enumerate(open(src, encoding="utf-8"), 1):
     J.Parser(toks, code, blocks, funcs).statement()
 if blocks:
     sys.exit("Hata: son ile kapatilmamis blok var")
-w = jyc2.compile_code(code)
+w = jyc2.compile_code(code, funcs)
 if w is None:
     sys.exit("compile_code bir sey dondurmuyor, tail -n 3 jyc2.py ciktisini gonder")
 A.write_elf(w, out)

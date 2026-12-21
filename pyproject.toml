@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=61", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jytron"
+version = "1.0.0"
+description = "Jytron programming language: standalone native C11 runtime/VM + zero-libc ARM64 ELF compiler"
+readme = "README.md"
+requires-python = ">=3.8"
+license = {text = "Proprietary/Project"}
+keywords = ["language", "compiler", "vm", "arm64", "neon", "llm"]
+classifiers = [
+    "Programming Language :: C",
+    "Programming Language :: Python :: 3",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Topic :: Software Development :: Compilers",
+    "Topic :: Software Development :: Interpreters",
+]
+
+[project.urls]
+Homepage = "https://github.com/azerjnt/Jytron"
+Repository = "https://github.com/azerjnt/Jytron"
+Issues = "https://github.com/azerjnt/Jytron/issues"
+
+[project.scripts]
+jytron = "jytron_pkg.cli:main_jytron"
+jytronc = "jytron_pkg.cli:main_jytronc"
+jytron-py = "jytron_pkg.cli:main_jytron_py"

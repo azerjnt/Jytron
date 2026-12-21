@@ -1,0 +1,318 @@
+# Jytron v1 Self-Hosted Lexer (written in pure Jytron!)
+# Tokenizes any .jy source file (up to 65536 bytes) into deterministic binary .jytok bytecode,
+# byte-for-byte identical to Python jytron.lex() including comment stripping, int/float NUM,
+# ID (with full TR/EN ALIAS table loaded from alias.bin!), STR, 2-char SYM (==, !=, <=, >=), and EOL.
+#
+# Binary .jytok format:
+#   Header (12B): magic "JTOK" (0x4B4F544A LE), u32 version=1, u32 n_tokens
+#   Each token:   u8 tag (1=INT, 2=FLOAT, 3=ID, 4=STR, 5=SYM, 6=EOL), u32 len, <len bytes>
+#
+# Note: uses u8_oku / u8_yaz / u32_yaz / u64_oku (native ARM64 ldrb/strb via jyc2.py).
+
+paket8 meta[16]
+paket8 src[65536]
+paket8 atab[1024]
+paket8 out[262144]
+paket8 tokbuf[512]
+
+dosya_oku("lex_meta.bin", meta, 16, 0)
+n_src = u64_oku(meta, 0)
+n_alias = u64_oku(meta, 8)
+eger n_src > 0
+  dosya_oku("lex_in.jy", src, n_src, 0)
+son
+eger n_alias > 0
+  dosya_oku("alias.bin", atab, n_alias, 0)
+son
+
+# Write 12-byte header placeholder ("JTOK", version=1, n_tokens=0)
+u8_yaz(out, 0, 74)
+u8_yaz(out, 1, 84)
+u8_yaz(out, 2, 79)
+u8_yaz(out, 3, 75)
+u32_yaz(out, 4, 1)
+u32_yaz(out, 8, 0)
+opos = 12
+ntok = 0
+
+pos = 0
+in_cmt = 0
+tekrar pos < n_src
+  c = u8_oku(src, pos)
+  # Newline resets comment mode and emits EOL (tag=6, len=0)
+  eger c == 10
+    in_cmt = 0
+    u8_yaz(out, opos, 6)
+    u32_yaz(out, opos + 1, 0)
+    opos = opos + 5
+    ntok = ntok + 1
+    pos = pos + 1
+  degilse
+    eger in_cmt == 1
+      pos = pos + 1
+    degilse
+      # Whitespace: space(32), tab(9), cr(13)
+      is_ws = 0
+      eger c == 32
+        is_ws = 1
+      son
+      eger c == 9
+        is_ws = 1
+      son
+      eger c == 13
+        is_ws = 1
+      son
+      eger is_ws == 1
+        pos = pos + 1
+      degilse
+        # Comment '#' (35)
+        eger c == 35
+          in_cmt = 1
+          pos = pos + 1
+        degilse
+          # Number: '0'..'9' (48..57) -> tag 1 (INT) or 2 (FLOAT if '.' present)
+          is_dig = 0
+          eger c >= 48
+            eger c <= 57
+              is_dig = 1
+            son
+          son
+          eger is_dig == 1
+            tlen = 0
+            has_dot = 0
+            go = 1
+            tekrar go == 1
+              eger pos < n_src
+                d = u8_oku(src, pos)
+                d_ok = 0
+                eger d >= 48
+                  eger d <= 57
+                    d_ok = 1
+                  son
+                son
+                eger d_ok == 1
+                  u8_yaz(tokbuf, tlen, d)
+                  tlen = tlen + 1
+                  pos = pos + 1
+                degilse
+                  eger has_dot == 0
+                    eger d == 46
+                      has_dot = 1
+                      u8_yaz(tokbuf, tlen, d)
+                      tlen = tlen + 1
+                      pos = pos + 1
+                    degilse
+                      go = 0
+                    son
+                  degilse
+                    go = 0
+                  son
+                son
+              degilse
+                go = 0
+              son
+            son
+            tag = 1
+            eger has_dot == 1
+              tag = 2
+            son
+            u8_yaz(out, opos, tag)
+            u32_yaz(out, opos + 1, tlen)
+            opos = opos + 5
+            k = 0
+            tekrar k < tlen
+              u8_yaz(out, opos, u8_oku(tokbuf, k))
+              opos = opos + 1
+              k = k + 1
+            son
+            ntok = ntok + 1
+          degilse
+            # Identifier: [A-Za-z_][A-Za-z0-9_]* (matches ASCII regex in jytron.py)
+            is_id0 = 0
+            eger c >= 65
+              eger c <= 90
+                is_id0 = 1
+              son
+            son
+            eger c >= 97
+              eger c <= 122
+                is_id0 = 1
+              son
+            son
+            eger c == 95
+              is_id0 = 1
+            son
+            eger is_id0 == 1
+              tlen = 0
+              go = 1
+              tekrar go == 1
+                eger pos < n_src
+                  d = u8_oku(src, pos)
+                  d_ok = 0
+                  eger d >= 65
+                    eger d <= 90
+                      d_ok = 1
+                    son
+                  son
+                  eger d >= 97
+                    eger d <= 122
+                      d_ok = 1
+                    son
+                  son
+                  eger d >= 48
+                    eger d <= 57
+                      d_ok = 1
+                    son
+                  son
+                  eger d == 95
+                    d_ok = 1
+                  son
+                  eger d_ok == 1
+                    u8_yaz(tokbuf, tlen, d)
+                    tlen = tlen + 1
+                    pos = pos + 1
+                  degilse
+                    go = 0
+                  son
+                degilse
+                  go = 0
+                son
+              son
+              # Check alias.bin table: repeated [u8 src_len, src_bytes, u8 dst_len, dst_bytes]
+              ap = 0
+              found = 0
+              dst_ptr = 0
+              dst_len = 0
+              tekrar ap < n_alias
+                slen = u8_oku(atab, ap)
+                sptr = ap + 1
+                dlen = u8_oku(atab, sptr + slen)
+                dptr = sptr + slen + 1
+                eger found == 0
+                  eger slen == tlen
+                    eq = 1
+                    k = 0
+                    tekrar k < slen
+                      eger u8_oku(atab, sptr + k) != u8_oku(tokbuf, k)
+                        eq = 0
+                      son
+                      k = k + 1
+                    son
+                    eger eq == 1
+                      found = 1
+                      dst_ptr = dptr
+                      dst_len = dlen
+                    son
+                  son
+                son
+                ap = dptr + dlen
+              son
+              u8_yaz(out, opos, 3)
+              eger found == 1
+                u32_yaz(out, opos + 1, dst_len)
+                opos = opos + 5
+                k = 0
+                tekrar k < dst_len
+                  u8_yaz(out, opos, u8_oku(atab, dst_ptr + k))
+                  opos = opos + 1
+                  k = k + 1
+                son
+              degilse
+                u32_yaz(out, opos + 1, tlen)
+                opos = opos + 5
+                k = 0
+                tekrar k < tlen
+                  u8_yaz(out, opos, u8_oku(tokbuf, k))
+                  opos = opos + 1
+                  k = k + 1
+                son
+              son
+              ntok = ntok + 1
+            degilse
+              # String literal "..." (matches jytron.py TOKEN: "([^"]*)")
+              eger c == 34
+                pos = pos + 1
+                tlen = 0
+                go = 1
+                tekrar go == 1
+                  eger pos < n_src
+                    d = u8_oku(src, pos)
+                    eger d == 34
+                      pos = pos + 1
+                      go = 0
+                    degilse
+                      u8_yaz(tokbuf, tlen, d)
+                      tlen = tlen + 1
+                      pos = pos + 1
+                    son
+                  degilse
+                    go = 0
+                  son
+                son
+                u8_yaz(out, opos, 4)
+                u32_yaz(out, opos + 1, tlen)
+                opos = opos + 5
+                k = 0
+                tekrar k < tlen
+                  u8_yaz(out, opos, u8_oku(tokbuf, k))
+                  opos = opos + 1
+                  k = k + 1
+                son
+                ntok = ntok + 1
+              degilse
+                # Symbol: 2-char (==, !=, <=, >=) or 1-char
+                two = 0
+                eger pos + 1 < n_src
+                  c2 = u8_oku(src, pos + 1)
+                  eger c2 == 61
+                    eger c == 61
+                      two = 1
+                    son
+                    eger c == 33
+                      two = 1
+                    son
+                    eger c == 60
+                      two = 1
+                    son
+                    eger c == 62
+                      two = 1
+                    son
+                  son
+                son
+                u8_yaz(out, opos, 5)
+                eger two == 1
+                  u32_yaz(out, opos + 1, 2)
+                  u8_yaz(out, opos + 5, c)
+                  u8_yaz(out, opos + 6, u8_oku(src, pos + 1))
+                  opos = opos + 7
+                  pos = pos + 2
+                degilse
+                  u32_yaz(out, opos + 1, 1)
+                  u8_yaz(out, opos + 5, c)
+                  opos = opos + 6
+                  pos = pos + 1
+                son
+                ntok = ntok + 1
+              son
+            son
+          son
+        son
+      son
+    son
+  son
+son
+
+# Emit trailing EOL if source did not end with '\n'
+eger n_src > 0
+  eger u8_oku(src, n_src - 1) != 10
+    u8_yaz(out, opos, 6)
+    u32_yaz(out, opos + 1, 0)
+    opos = opos + 5
+    ntok = ntok + 1
+  son
+son
+
+u32_yaz(out, 8, ntok)
+dosya_yaz("lex_out.jytok", out, opos)
+yaz(ntok)
+yaz(opos)

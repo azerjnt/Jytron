@@ -1,0 +1,4 @@
+fn f()
+  don
+son
+yaz(f())

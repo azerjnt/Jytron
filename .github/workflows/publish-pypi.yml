@@ -1,0 +1,226 @@
+name: Build & Publish to PyPI
+
+on:
+  push:
+    tags:
+      - "v*"
+  pull_request:
+    paths:
+      - "pyproject.toml"
+      - "setup.py"
+      - "MANIFEST.in"
+      - "README.md"
+      - "native/**"
+      - "jytron_pkg/**"
+      - "jytron-pack-b/jy*.py"
+      - ".github/workflows/publish-pypi.yml"
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish built artifacts to PyPI (requires Trusted Publisher configured)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-sdist:
+    name: Build & test sdist
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Verify tag matches package version
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          PKG_VER="$(python -c 'import jytron_pkg; print(jytron_pkg.__version__)')"
+          echo "tag=${TAG_VER} pkg=${PKG_VER}"
+          test "$TAG_VER" = "$PKG_VER"
+
+      - name: Build sdist
+        run: |
+          python -m pip install --upgrade pip build setuptools wheel
+          python -m build --sdist --outdir dist
+
+      - name: Smoke-test sdist install (compiles native C11 binary)
+        run: |
+          python -m venv /tmp/jy-venv
+          /tmp/jy-venv/bin/pip install --no-deps dist/jytron-*.tar.gz
+          /tmp/jy-venv/bin/jytron --version | grep -q "standalone C11 VM"
+          test "$(/tmp/jy-venv/bin/jytron -c 'yaz(40 + 2)')" = "42"
+          test "$(printf 'x = 6\nfn kup(n)\n  don n * n * n\nson\nkup(x)\n' | /tmp/jy-venv/bin/jytron)" = "216"
+          test "$(printf 'x = 6\nfn kup(n)\n  don n * n * n\nson\nkup(x)\n' | /tmp/jy-venv/bin/jytron-py)" = "216"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-sdist
+          path: dist/*.tar.gz
+
+  build-linux-x86_64:
+    name: Build manylinux2014 x86_64 wheel
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and smoke-test wheel in manylinux2014_x86_64
+        run: |
+          mkdir -p dist
+          docker run --rm \
+            -e JYTRON_WHEEL_PLAT=manylinux2014_x86_64 \
+            -v "$PWD:/io" \
+            -w /io \
+            quay.io/pypa/manylinux2014_x86_64 \
+            bash -euo pipefail -c '
+              PY=/opt/python/cp311-cp311/bin/python
+              if [ ! -x "$PY" ]; then PY=$(ls /opt/python/cp31*-cp31*/bin/python | head -n1); fi
+              "$PY" -m pip install --upgrade pip setuptools wheel
+              "$PY" -m pip wheel . --no-deps --no-build-isolation -w dist/
+              ls -la dist/
+              "$PY" -m venv /tmp/jy-venv
+              /tmp/jy-venv/bin/pip install --no-index --no-deps dist/jytron-*-py3-none-manylinux2014_x86_64.whl
+              BIN=$(cd /tmp && /tmp/jy-venv/bin/python -c "import jytron_pkg; p = jytron_pkg.native_binary_path(); assert p, \"missing native binary\"; print(p)")
+              test -x "$BIN"
+              ldd "$BIN"
+              if ldd "$BIN" | grep -qi python; then echo "ERROR: links libpython!" >&2; exit 1; fi
+              /tmp/jy-venv/bin/jytron --version | grep -q "standalone C11 VM"
+              test "$(/tmp/jy-venv/bin/jytron -c "yaz(40 + 2)")" = "42"
+              test "$(printf "x = 6\nfn kup(n)\n  don n * n * n\nson\nkup(x)\n" | /tmp/jy-venv/bin/jytron)" = "216"
+              test "$(printf "x = 6\nfn kup(n)\n  don n * n * n\nson\nkup(x)\n" | /tmp/jy-venv/bin/jytron-py)" = "216"
+              rm -rf build *.egg-info
+              chmod -R a+rX dist
+            '
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux-x86_64
+          path: dist/*manylinux2014_x86_64.whl
+
+  build-linux-aarch64:
+    name: Build manylinux2014 aarch64 wheel
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Build and smoke-test wheel in manylinux2014_aarch64
+        run: |
+          mkdir -p dist
+          docker run --rm --platform linux/arm64 \
+            -e JYTRON_WHEEL_PLAT=manylinux2014_aarch64 \
+            -v "$PWD:/io" \
+            -w /io \
+            quay.io/pypa/manylinux2014_aarch64 \
+            bash -euo pipefail -c '
+              PY=/opt/python/cp311-cp311/bin/python
+              if [ ! -x "$PY" ]; then PY=$(ls /opt/python/cp31*-cp31*/bin/python | head -n1); fi
+              "$PY" -m pip install --upgrade pip setuptools wheel
+              "$PY" -m pip wheel . --no-deps --no-build-isolation -w dist/
+              ls -la dist/
+              "$PY" -m venv /tmp/jy-venv
+              /tmp/jy-venv/bin/pip install --no-index --no-deps dist/jytron-*-py3-none-manylinux2014_aarch64.whl
+              BIN=$(cd /tmp && /tmp/jy-venv/bin/python -c "import jytron_pkg; p = jytron_pkg.native_binary_path(); assert p, \"missing native binary\"; print(p)")
+              test -x "$BIN"
+              ldd "$BIN"
+              if ldd "$BIN" | grep -qi python; then echo "ERROR: links libpython!" >&2; exit 1; fi
+              /tmp/jy-venv/bin/jytron --version | grep -q "standalone C11 VM"
+              test "$(/tmp/jy-venv/bin/jytron -c "yaz(40 + 2)")" = "42"
+              test "$(printf "x = 6\nfn kup(n)\n  don n * n * n\nson\nkup(x)\n" | /tmp/jy-venv/bin/jytron)" = "216"
+              printf "yaz(\"Merhaba\")\nyaz(6 * 7)\n" > /tmp/hi.jy
+              /tmp/jy-venv/bin/jytronc /tmp/hi.jy -o /tmp/hi
+              OUT="$(/tmp/hi)"
+              test "$OUT" = "$(printf "Merhaba\n42")"
+              rm -rf build *.egg-info
+              chmod -R a+rX dist
+            '
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux-aarch64
+          path: dist/*manylinux2014_aarch64.whl
+
+  build-macos-arm64:
+    name: Build macOS arm64 wheel
+    runs-on: macos-latest
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+      JYTRON_WHEEL_PLAT: "macosx_11_0_arm64"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Build and smoke-test wheel on macOS arm64
+        run: |
+          python -m pip install --upgrade pip setuptools wheel
+          python -m pip wheel . --no-deps --no-build-isolation -w dist/
+          ls -la dist/
+          python -m venv /tmp/jy-venv
+          /tmp/jy-venv/bin/pip install --no-index --no-deps dist/jytron-*-py3-none-macosx_11_0_arm64.whl
+          BIN=$(cd /tmp && /tmp/jy-venv/bin/python -c "import jytron_pkg; p = jytron_pkg.native_binary_path(); assert p, 'missing native binary'; print(p)")
+          test -x "$BIN"
+          otool -L "$BIN"
+          if otool -L "$BIN" | tail -n +2 | grep -qi python; then echo "ERROR: links Python!" >&2; exit 1; fi
+          /tmp/jy-venv/bin/jytron --version | grep -q "standalone C11 VM"
+          test "$(/tmp/jy-venv/bin/jytron -c 'yaz(40 + 2)')" = "42"
+          test "$(printf 'x = 6\nfn kup(n)\n  don n * n * n\nson\nkup(x)\n' | /tmp/jy-venv/bin/jytron)" = "216"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos-arm64
+          path: dist/*macosx_11_0_arm64.whl
+
+  check-dist:
+    name: Check distributions with twine
+    needs: [build-sdist, build-linux-x86_64, build-linux-aarch64, build-macos-arm64]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Validate metadata and checksums
+        run: |
+          python -m pip install --upgrade pip twine
+          ls -lh dist/
+          sha256sum dist/*
+          twine check --strict dist/*
+
+  publish-pypi:
+    name: Publish to PyPI (Trusted Publishing)
+    needs: [check-dist]
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+      (github.event_name == 'workflow_dispatch' && inputs.publish == true)
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/jytron
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish package distributions to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          print-hash: true
