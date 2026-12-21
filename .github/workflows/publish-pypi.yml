@@ -82,9 +82,11 @@ jobs:
               if [ ! -x "$PY" ]; then PY=$(ls /opt/python/cp31*-cp31*/bin/python | head -n1); fi
               "$PY" -m pip install --upgrade pip setuptools wheel
               "$PY" -m pip wheel . --no-deps --no-build-isolation -w dist/
+              ls -la dist/
               "$PY" -m venv /tmp/jy-venv
               /tmp/jy-venv/bin/pip install --no-index --no-deps dist/jytron-*-py3-none-manylinux2014_x86_64.whl
-              BIN=$(/tmp/jy-venv/bin/python -c "import jytron_pkg; print(jytron_pkg.native_binary_path())")
+              BIN=$(cd /tmp && /tmp/jy-venv/bin/python -c "import jytron_pkg; p = jytron_pkg.native_binary_path(); assert p, \"missing native binary\"; print(p)")
+              test -x "$BIN"
               ldd "$BIN"
               if ldd "$BIN" | grep -qi python; then echo "ERROR: links libpython!" >&2; exit 1; fi
               /tmp/jy-venv/bin/jytron --version | grep -q "standalone C11 VM"
@@ -123,9 +125,11 @@ jobs:
               if [ ! -x "$PY" ]; then PY=$(ls /opt/python/cp31*-cp31*/bin/python | head -n1); fi
               "$PY" -m pip install --upgrade pip setuptools wheel
               "$PY" -m pip wheel . --no-deps --no-build-isolation -w dist/
+              ls -la dist/
               "$PY" -m venv /tmp/jy-venv
               /tmp/jy-venv/bin/pip install --no-index --no-deps dist/jytron-*-py3-none-manylinux2014_aarch64.whl
-              BIN=$(/tmp/jy-venv/bin/python -c "import jytron_pkg; print(jytron_pkg.native_binary_path())")
+              BIN=$(cd /tmp && /tmp/jy-venv/bin/python -c "import jytron_pkg; p = jytron_pkg.native_binary_path(); assert p, \"missing native binary\"; print(p)")
+              test -x "$BIN"
               ldd "$BIN"
               if ldd "$BIN" | grep -qi python; then echo "ERROR: links libpython!" >&2; exit 1; fi
               /tmp/jy-venv/bin/jytron --version | grep -q "standalone C11 VM"
@@ -161,11 +165,13 @@ jobs:
         run: |
           python -m pip install --upgrade pip setuptools wheel
           python -m pip wheel . --no-deps --no-build-isolation -w dist/
+          ls -la dist/
           python -m venv /tmp/jy-venv
           /tmp/jy-venv/bin/pip install --no-index --no-deps dist/jytron-*-py3-none-macosx_11_0_arm64.whl
-          BIN=$(/tmp/jy-venv/bin/python -c "import jytron_pkg; print(jytron_pkg.native_binary_path())")
+          BIN=$(cd /tmp && /tmp/jy-venv/bin/python -c "import jytron_pkg; p = jytron_pkg.native_binary_path(); assert p, 'missing native binary'; print(p)")
+          test -x "$BIN"
           otool -L "$BIN"
-          if otool -L "$BIN" | grep -qi python; then echo "ERROR: links Python!" >&2; exit 1; fi
+          if otool -L "$BIN" | tail -n +2 | grep -qi python; then echo "ERROR: links Python!" >&2; exit 1; fi
           /tmp/jy-venv/bin/jytron --version | grep -q "standalone C11 VM"
           test "$(/tmp/jy-venv/bin/jytron -c 'yaz(40 + 2)')" = "42"
           test "$(printf 'x = 6\nfn kup(n)\n  don n * n * n\nson\nkup(x)\n' | /tmp/jy-venv/bin/jytron)" = "216"

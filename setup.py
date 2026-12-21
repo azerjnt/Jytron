@@ -123,8 +123,15 @@ if _develop is not None:
 pure_py = os.environ.get("JYTRON_PURE_PY") == "1" or find_cc() is None
 
 try:
-    from wheel.bdist_wheel import bdist_wheel as _bdist_wheel
+    # setuptools >= 70.1 integrates bdist_wheel; fall back to wheel for older setuptools.
+    from setuptools.command.bdist_wheel import bdist_wheel as _bdist_wheel
+except ImportError:
+    try:
+        from wheel.bdist_wheel import bdist_wheel as _bdist_wheel
+    except ImportError:
+        _bdist_wheel = None
 
+if _bdist_wheel is not None:
     class BdistWheel(_bdist_wheel):
         def finalize_options(self):
             super().finalize_options()
@@ -143,8 +150,6 @@ try:
             return "py3", "none", "any"
 
     cmdclass["bdist_wheel"] = BdistWheel
-except ImportError:
-    pass
 
 setup(
     packages=["jytron_pkg"],
