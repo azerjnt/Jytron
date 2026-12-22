@@ -1,0 +1,3 @@
+[cap: @1 64B, arena 1024B]
+use "mod_math.ktp"
+sq(7) -> @1

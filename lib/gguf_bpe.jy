@@ -1,0 +1,610 @@
+# lib/gguf_bpe.jy - Phase 3: GGUF v2/v3 parser (QKV bias + untied lm_head) & BPE tokenizer
+# Pure Jytron (zero Python, zero C11, zero libc).
+# Depends on lib/sys_ram.jy (f32_to_f64).
+
+pack8 gg_buf[65536]
+pack8 gg_tmp_str[512]
+pack8 bpe_text[1024]
+pack8 bpe_out_buf[1024]
+array gg_meta[16]
+# gg_meta: 0:version, 1:n_tensors, 2:n_kv, 3:block_count, 4:emb_len,
+#          5:ff_len, 6:head_count, 7:head_count_kv, 8:bos_id, 9:eos_id,
+#          10:has_qkv_bias, 11:has_untied_lm_head, 12:data_start,
+#          13:alignment, 14:vocab_count, 15:merges_count
+f32 gg_eps[4]
+array gg_tok_off[512]
+array gg_tok_len[512]
+array gg_mrg_a[512]
+array gg_mrg_b[512]
+array gg_mrg_out[512]
+array gg_t_off[256]
+array gg_t_type[256]
+array gg_t_name_off[256]
+array gg_t_name_len[256]
+array bpe_ids[512]
+
+fn gg_u32(off)
+  return u8_read(gg_buf, off) | (u8_read(gg_buf, off + 1) << 8) | (u8_read(gg_buf, off + 2) << 16) | (u8_read(gg_buf, off + 3) << 24)
+end
+
+fn gg_u64(off)
+  lo = gg_u32(off)
+  hi = gg_u32(off + 4)
+  return lo | (hi << 32)
+end
+
+fn gg_align_up(v, al)
+  if al <= 1
+    return v
+  end
+  m = al - 1
+  return (v + m) & (0 - al)
+end
+
+fn gg_buf_eq_tmp(off, sl)
+  return buf_eq(gg_buf, gg_tmp_str, off, 0, sl)
+end
+
+fn gg_suf_eq_tmp(off, ln, sl)
+  if ln < sl
+    return 0
+  end
+  return buf_eq(gg_buf, gg_tmp_str, off + (ln - sl), 0, sl)
+end
+
+fn gg_scalar_size(vt)
+  if vt == 0
+    return 1
+  end
+  if vt == 1
+    return 1
+  end
+  if vt == 2
+    return 2
+  end
+  if vt == 3
+    return 2
+  end
+  if vt == 4
+    return 4
+  end
+  if vt == 5
+    return 4
+  end
+  if vt == 6
+    return 4
+  end
+  if vt == 7
+    return 1
+  end
+  if vt == 10
+    return 8
+  end
+  if vt == 11
+    return 8
+  end
+  if vt == 12
+    return 8
+  end
+  return 0 - 1
+end
+
+fn gg_skip_val(pos, vt, buflen, depth)
+  if depth > 4
+    return 0 - 1
+  end
+  if pos < 0
+    return 0 - 1
+  end
+  if vt == 8
+    if pos + 8 > buflen
+      return 0 - 1
+    end
+    sl = gg_u64(pos)
+    if sl < 0
+      return 0 - 1
+    end
+    if sl > buflen - (pos + 8)
+      return 0 - 1
+    end
+    return pos + 8 + sl
+  end
+  if vt == 9
+    if pos + 12 > buflen
+      return 0 - 1
+    end
+    et = gg_u32(pos)
+    cnt = gg_u64(pos + 4)
+    if cnt < 0
+      return 0 - 1
+    end
+    if cnt > buflen
+      return 0 - 1
+    end
+    p = pos + 12
+    i = 0
+    while i < cnt
+      p = gg_skip_val(p, et, buflen, depth + 1)
+      if p < 0
+        return 0 - 1
+      end
+      i = i + 1
+    end
+    return p
+  end
+  sz = gg_scalar_size(vt)
+  if sz < 0
+    return 0 - 1
+  end
+  if sz > buflen - pos
+    return 0 - 1
+  end
+  return pos + sz
+end
+
+fn gg_find_tok_slice(soff, slen)
+  n = gg_meta[14]
+  i = 0
+  while i < n
+    if gg_tok_len[i] == slen
+      if buf_eq(gg_buf, gg_buf, gg_tok_off[i], soff, slen) == 1
+        return i
+      end
+    end
+    i = i + 1
+  end
+  return 0 - 1
+end
+
+fn gg_find_tok_concat(aoff, alen, boff, blen)
+  n = gg_meta[14]
+  tot = alen + blen
+  i = 0
+  while i < n
+    if gg_tok_len[i] == tot
+      if buf_eq(gg_buf, gg_buf, gg_tok_off[i], aoff, alen) == 1
+        if buf_eq(gg_buf, gg_buf, gg_tok_off[i] + alen, boff, blen) == 1
+          return i
+        end
+      end
+    end
+    i = i + 1
+  end
+  return 0 - 1
+end
+
+fn gguf_parse(buflen)
+  if buflen < 24
+    return 0 - 1
+  end
+  magic = gg_u32(0)
+  if magic != 0x46554747
+    return 0 - 2
+  end
+  ver = gg_u32(4)
+  if ver != 2
+    if ver != 3
+      return 0 - 3
+    end
+  end
+  nt = gg_u64(8)
+  nkv = gg_u64(16)
+  if nt < 0
+    return 0 - 4
+  end
+  if nkv < 0
+    return 0 - 4
+  end
+  i = 0
+  while i < 16
+    gg_meta[i] = 0
+    i = i + 1
+  end
+  gg_meta[0] = ver
+  gg_meta[1] = nt
+  gg_meta[2] = nkv
+  gg_meta[8] = 0 - 1
+  gg_meta[9] = 0 - 1
+  gg_meta[13] = 32
+  gg_eps[0] = 0.0
+
+  p = 24
+  k = 0
+  while k < nkv
+    if p + 8 > buflen
+      return 0 - 4
+    end
+    kl = gg_u64(p)
+    koff = p + 8
+    if kl < 0
+      return 0 - 4
+    end
+    if kl > buflen - koff
+      return 0 - 4
+    end
+    p = koff + kl
+    if p + 4 > buflen
+      return 0 - 4
+    end
+    vt = gg_u32(p)
+    p = p + 4
+    matched = 0
+
+    if str_eq(gg_buf, koff, kl, "general.alignment") == 1
+      if vt == 4
+        if p + 4 > buflen
+          return 0 - 4
+        end
+        al_v = gg_u32(p)
+        if al_v == 0
+          return 0 - 4
+        end
+        if (al_v & (al_v - 1)) != 0
+          return 0 - 4
+        end
+        gg_meta[13] = al_v
+      end
+      p = gg_skip_val(p, vt, buflen, 0)
+      matched = 1
+    end
+    if matched == 0
+      sl_k = str_put(gg_tmp_str, 0, ".block_count")
+      if gg_suf_eq_tmp(koff, kl, sl_k) == 1
+        if p + 4 > buflen
+          return 0 - 4
+        end
+        gg_meta[3] = gg_u32(p)
+        p = gg_skip_val(p, vt, buflen, 0)
+        matched = 1
+      end
+    end
+    if matched == 0
+      sl_k = str_put(gg_tmp_str, 0, ".embedding_length")
+      if gg_suf_eq_tmp(koff, kl, sl_k) == 1
+        if p + 4 > buflen
+          return 0 - 4
+        end
+        gg_meta[4] = gg_u32(p)
+        p = gg_skip_val(p, vt, buflen, 0)
+        matched = 1
+      end
+    end
+    if matched == 0
+      sl_k = str_put(gg_tmp_str, 0, ".feed_forward_length")
+      if gg_suf_eq_tmp(koff, kl, sl_k) == 1
+        if p + 4 > buflen
+          return 0 - 4
+        end
+        gg_meta[5] = gg_u32(p)
+        p = gg_skip_val(p, vt, buflen, 0)
+        matched = 1
+      end
+    end
+    if matched == 0
+      sl_k = str_put(gg_tmp_str, 0, ".attention.head_count")
+      if gg_suf_eq_tmp(koff, kl, sl_k) == 1
+        if p + 4 > buflen
+          return 0 - 4
+        end
+        gg_meta[6] = gg_u32(p)
+        p = gg_skip_val(p, vt, buflen, 0)
+        matched = 1
+      end
+    end
+    if matched == 0
+      sl_k = str_put(gg_tmp_str, 0, ".attention.head_count_kv")
+      if gg_suf_eq_tmp(koff, kl, sl_k) == 1
+        if p + 4 > buflen
+          return 0 - 4
+        end
+        gg_meta[7] = gg_u32(p)
+        p = gg_skip_val(p, vt, buflen, 0)
+        matched = 1
+      end
+    end
+    if matched == 0
+      sl_k = str_put(gg_tmp_str, 0, ".attention.layer_norm_rms_epsilon")
+      if gg_suf_eq_tmp(koff, kl, sl_k) == 1
+        if p + 4 > buflen
+          return 0 - 4
+        end
+        gg_eps[0] = f32_to_f64(gg_u32(p))
+        p = gg_skip_val(p, vt, buflen, 0)
+        matched = 1
+      end
+    end
+    if matched == 0
+      if str_eq(gg_buf, koff, kl, "tokenizer.ggml.bos_token_id") == 1
+        if p + 4 > buflen
+          return 0 - 4
+        end
+        gg_meta[8] = gg_u32(p)
+        p = gg_skip_val(p, vt, buflen, 0)
+        matched = 1
+      end
+    end
+    if matched == 0
+      if str_eq(gg_buf, koff, kl, "tokenizer.ggml.eos_token_id") == 1
+        if p + 4 > buflen
+          return 0 - 4
+        end
+        gg_meta[9] = gg_u32(p)
+        p = gg_skip_val(p, vt, buflen, 0)
+        matched = 1
+      end
+    end
+    if matched == 0
+      if str_eq(gg_buf, koff, kl, "tokenizer.ggml.tokens") == 1
+        if vt != 9
+          return 0 - 5
+        end
+        if p + 12 > buflen
+          return 0 - 4
+        end
+        et = gg_u32(p)
+        if et != 8
+          return 0 - 5
+        end
+        cnt = gg_u64(p + 4)
+        if cnt < 0
+          return 0 - 4
+        end
+        if cnt > buflen
+          return 0 - 4
+        end
+        p = p + 12
+        ti = 0
+        while ti < cnt
+          if p + 8 > buflen
+            return 0 - 4
+          end
+          sl = gg_u64(p)
+          if sl < 0
+            return 0 - 4
+          end
+          if sl > buflen - (p + 8)
+            return 0 - 4
+          end
+          if ti < 512
+            gg_tok_off[ti] = p + 8
+            gg_tok_len[ti] = sl
+          end
+          p = p + 8 + sl
+          ti = ti + 1
+        end
+        if cnt < 512
+          gg_meta[14] = cnt
+        else
+          gg_meta[14] = 512
+        end
+        matched = 1
+      end
+    end
+    if matched == 0
+      if str_eq(gg_buf, koff, kl, "tokenizer.ggml.merges") == 1
+        if vt != 9
+          return 0 - 5
+        end
+        if p + 12 > buflen
+          return 0 - 4
+        end
+        et = gg_u32(p)
+        if et != 8
+          return 0 - 5
+        end
+        cnt = gg_u64(p + 4)
+        if cnt < 0
+          return 0 - 4
+        end
+        if cnt > buflen
+          return 0 - 4
+        end
+        p = p + 12
+        mi = 0
+        stored = 0
+        while mi < cnt
+          if p + 8 > buflen
+            return 0 - 4
+          end
+          sl = gg_u64(p)
+          soff = p + 8
+          if sl < 0
+            return 0 - 4
+          end
+          if sl > buflen - soff
+            return 0 - 4
+          end
+          sp = 0 - 1
+          j = 0
+          while j < sl
+            if sp < 0
+              if u8_read(gg_buf, soff + j) == 32
+                sp = j
+              end
+            end
+            j = j + 1
+          end
+          if sp > 0
+            if stored < 512
+              ia = gg_find_tok_slice(soff, sp)
+              ib = gg_find_tok_slice(soff + sp + 1, sl - sp - 1)
+              if ia >= 0
+                if ib >= 0
+                  ic = gg_find_tok_concat(soff, sp, soff + sp + 1, sl - sp - 1)
+                  if ic >= 0
+                    gg_mrg_a[stored] = ia
+                    gg_mrg_b[stored] = ib
+                    gg_mrg_out[stored] = ic
+                    stored = stored + 1
+                  end
+                end
+              end
+            end
+          end
+          p = soff + sl
+          mi = mi + 1
+        end
+        gg_meta[15] = stored
+        matched = 1
+      end
+    end
+    if matched == 0
+      p = gg_skip_val(p, vt, buflen, 0)
+    end
+    if p < 0
+      return 0 - 4
+    end
+    k = k + 1
+  end
+
+  # Parse tensor descriptors (detects QKV bias & untied lm_head)
+  ti = 0
+  while ti < nt
+    if p + 8 > buflen
+      return 0 - 4
+    end
+    nl = gg_u64(p)
+    noff = p + 8
+    if nl < 0
+      return 0 - 4
+    end
+    if nl > buflen - noff
+      return 0 - 4
+    end
+    p = noff + nl
+    if p + 4 > buflen
+      return 0 - 4
+    end
+    nd = gg_u32(p)
+    if nd > 8
+      return 0 - 4
+    end
+    if p + 4 + nd * 8 + 12 > buflen
+      return 0 - 4
+    end
+    p = p + 4 + nd * 8
+    tt = gg_u32(p)
+    toff = gg_u64(p + 4)
+    p = p + 12
+    if ti < 256
+      gg_t_name_off[ti] = noff
+      gg_t_name_len[ti] = nl
+      gg_t_type[ti] = tt
+      gg_t_off[ti] = toff
+    end
+    sl_t = str_put(gg_tmp_str, 0, ".attn_q.bias")
+    if gg_suf_eq_tmp(noff, nl, sl_t) == 1
+      gg_meta[10] = 1
+    end
+    sl_t = str_put(gg_tmp_str, 0, ".attn_k.bias")
+    if gg_suf_eq_tmp(noff, nl, sl_t) == 1
+      gg_meta[10] = 1
+    end
+    sl_t = str_put(gg_tmp_str, 0, ".attn_v.bias")
+    if gg_suf_eq_tmp(noff, nl, sl_t) == 1
+      gg_meta[10] = 1
+    end
+    if str_eq(gg_buf, noff, nl, "output.weight") == 1
+      gg_meta[11] = 1
+    end
+    ti = ti + 1
+  end
+
+  gg_meta[12] = gg_align_up(p, gg_meta[13])
+  return 1
+end
+
+fn bpe_encode(text_len, max_ids, add_bos)
+  n = 0
+  start_pos = 0
+  if add_bos == 1
+    if gg_meta[8] >= 0
+      if n < max_ids
+        bpe_ids[n] = gg_meta[8]
+        n = n + 1
+        start_pos = 1
+      end
+    end
+  end
+  # Initial single-byte token lookup
+  i = 0
+  while i < text_len
+    if n < max_ids
+      found = 0 - 1
+      bval = u8_read(bpe_text, i)
+      vi = 0
+      vn = gg_meta[14]
+      while vi < vn
+        if found < 0
+          if gg_tok_len[vi] == 1
+            if u8_read(gg_buf, gg_tok_off[vi]) == bval
+              found = vi
+            end
+          end
+        end
+        vi = vi + 1
+      end
+      if found < 0
+        return 0 - 1
+      end
+      bpe_ids[n] = found
+      n = n + 1
+    end
+    i = i + 1
+  end
+
+  # Iteratively apply lowest-rank merge pair (never merge BOS prefix)
+  nm = gg_meta[15]
+  merging = 1
+  while merging == 1
+    best_rank = nm
+    best_pos = 0 - 1
+    pos = start_pos
+    while pos + 1 < n
+      a = bpe_ids[pos]
+      b = bpe_ids[pos + 1]
+      r = 0
+      while r < best_rank
+        if gg_mrg_a[r] == a
+          if gg_mrg_b[r] == b
+            best_rank = r
+            best_pos = pos
+          end
+        end
+        r = r + 1
+      end
+      pos = pos + 1
+    end
+    if best_pos < 0
+      merging = 0
+    else
+      bpe_ids[best_pos] = gg_mrg_out[best_rank]
+      j = best_pos + 1
+      while j + 1 < n
+        bpe_ids[j] = bpe_ids[j + 1]
+        j = j + 1
+      end
+      n = n - 1
+    end
+  end
+  return n
+end
+
+fn bpe_decode(n_ids, max_out)
+  o = 0
+  i = 0
+  while i < n_ids
+    tid = bpe_ids[i]
+    if tid >= 0
+      if tid < gg_meta[14]
+        tl = gg_tok_len[tid]
+        if o + tl <= max_out
+          buf_copy(bpe_out_buf, gg_buf, o, gg_tok_off[tid], tl)
+          o = o + tl
+        end
+      end
+    end
+    i = i + 1
+  end
+  return o
+end

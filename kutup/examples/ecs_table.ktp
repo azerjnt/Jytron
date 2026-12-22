@@ -1,0 +1,34 @@
+// Kutup v1.0.0: table[N] SoA ECS, reactive cell, frame arena rewind, tick loop, sub-band match
+[cap: @1 256B, arena 4096B]
+units: table[4] { hp: i64, x: i64 }
+
+v10 = 10
+v25 = 25
+v3 = 3
+v10 -> units.hp[0]
+v25 -> units.hp[1]
+v3 -> units.x[0]
+
+state bonus: i64 = 5
+cell total = units.hp[0] + bonus
+total -> @1
+
+v10 -> bonus
+total -> @1
+
+frame
+  tmp = units.hp[1] + units.x[0]
+  tmp -> @1
+
+state ticks: i64 = 0
+0..4 | t ->
+  nt = ticks + 1
+  nt -> ticks
+ticks -> @1
+
+band: s4 = -5
+band ?
+  -7..-3 : "derin-eksi\n" -> @1
+  -2..-1 : "hafif-eksi\n" -> @1
+  0 : "notr\n" -> @1
+  1..7 : "arti\n" -> @1

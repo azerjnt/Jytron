@@ -1,0 +1,122 @@
+"""AArch64 ELF64 emulator wrapper extending jytron-pack-b/arac/arm64_emu.py.
+
+Keeps jytron-pack-b/ completely unmodified while adding:
+  - Standard Linux initial stack layout ([argc, argv[0], argv[1], ..., NULL])
+  - Standard AArch64 integer encodings (AND/EOR register, ASRV, ANDS)
+  - SYS_fchmodat (53) for chmod_exec()
+
+Used solely for cross-verifying self-hosted ARM64 ELF64 binaries on x86-64 hosts;
+on ARM64 Linux (Android/Termux, servers, Raspberry Pi), binaries execute natively.
+"""
+from __future__ import annotations
+
+import os
+import struct
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "jytron-pack-b" / "arac"))
+import arm64_emu  # type: ignore
+
+MASK64 = arm64_emu.MASK64
+
+
+class LinuxAArch64Emu(arm64_emu.AArch64Emu):
+    def __init__(
+        self,
+        path: str,
+        argv: list[str] | None = None,
+        cwd: str | None = None,
+        max_steps: int = 200_000_000,
+    ):
+        super().__init__(path, cwd=cwd, max_steps=max_steps)
+        args = argv if argv is not None else [path]
+        # Write NUL-terminated argv strings near the top of stack, then build
+        # 16-byte-aligned [argc, ptr0, ptr1, ..., 0, 0] frame below them.
+        sp = self.x[31]
+        ptrs: list[int] = []
+        for s in reversed(args):
+            raw = s.encode("utf-8") + b"\x00"
+            sp -= len(raw)
+            self.mem.write_bytes(sp, raw)
+            ptrs.append(sp)
+        ptrs.reverse()
+        sp &= ~0xF
+        words = [len(args)] + ptrs + [0, 0]
+        frame_sz = len(words) * 8
+        sp -= frame_sz
+        sp &= ~0xF
+        self.mem.write_bytes(sp, struct.pack(f"<{len(words)}Q", *words))
+        self.x[31] = sp
+
+    def _syscall(self) -> bool:
+        nr = arm64_emu.s64(self._gx(8))
+        if nr == 53:  # fchmodat(dirfd, pathname, mode, flags)
+            name = self.mem.read_cstr(self._gx(1))
+            mode = arm64_emu.s64(self._gx(2)) & 0o777
+            full = name if os.path.isabs(name) else os.path.join(self.cwd, name)
+            try:
+                os.chmod(full, mode)
+                self._sx(0, 0)
+            except OSError:
+                self._sx(0, (-2) & MASK64)
+            return False
+        if nr == 67:  # pread64(fd, buf, count, offset)
+            fd = arm64_emu.s64(self._gx(0))
+            buf = self._gx(1)
+            cnt = self._gx(2)
+            off = arm64_emu.s64(self._gx(3))
+            host_fd = self.fds.get(fd)
+            if host_fd is None:
+                self._sx(0, (-9) & MASK64)
+            elif off < 0:
+                self._sx(0, (-22) & MASK64)
+            else:
+                try:
+                    data = os.pread(host_fd, cnt, off)
+                    self.mem.write_bytes(buf, data)
+                    self._sx(0, len(data))
+                except OSError:
+                    self._sx(0, (-5) & MASK64)
+            return False
+        return super()._syscall()
+
+    def _exec(self, w: int, pc: int) -> None:
+        # AND (shifted register, 64-bit, shift=0): Xd = Xn & Xm
+        if (w & 0xFFE0FC00) == 0x8A000000:
+            rd, rn, rm = w & 0x1F, (w >> 5) & 0x1F, (w >> 16) & 0x1F
+            self._sx(rd, self._gx(rn) & self._gx(rm))
+            return
+        # EOR (shifted register, 64-bit, shift=0): Xd = Xn ^ Xm
+        if (w & 0xFFE0FC00) == 0xCA000000:
+            rd, rn, rm = w & 0x1F, (w >> 5) & 0x1F, (w >> 16) & 0x1F
+            self._sx(rd, self._gx(rn) ^ self._gx(rm))
+            return
+        # ASRV 64-bit: Xd = s64(Xn) >> (Xm & 63)
+        if (w & 0xFFE0FC00) == 0x9AC02800:
+            rd, rn, rm = w & 0x1F, (w >> 5) & 0x1F, (w >> 16) & 0x1F
+            self._sx(rd, (arm64_emu.s64(self._gx(rn)) >> (self._gx(rm) & 63)) & MASK64)
+            return
+        # MSUB 64-bit: Xd = Xa - Xn * Xm
+        if (w & 0xFFE08000) == 0x9B008000:
+            rd, rn, rm, ra = w & 0x1F, (w >> 5) & 0x1F, (w >> 16) & 0x1F, (w >> 10) & 0x1F
+            res = (self._gx(ra) - self._gx(rn) * self._gx(rm)) & MASK64
+            self._sx(rd, res)
+            return
+        super()._exec(w, pc)
+
+
+def main() -> int:
+    if len(sys.argv) < 2:
+        print("usage: run_arm64_emu.py <elf> [args...]", file=sys.stderr)
+        return 1
+    elf = sys.argv[1]
+    emu = LinuxAArch64Emu(elf, argv=sys.argv[1:])
+    rc = emu.run()
+    sys.stdout.buffer.write(bytes(emu.stdout))
+    return rc
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

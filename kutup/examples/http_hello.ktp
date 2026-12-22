@@ -1,0 +1,6 @@
+// Kutup v1.0.0: zero-libc capability-gated HTTP/1.1 TCP server with auto HTML escaping
+[cap: net(listen: "127.0.0.1:18080", max_reqs: 1), sandbox, arena 8192B]
+serve req -> @net
+  "/" : "<h1>Kutup v1.0</h1><p>zero-libc</p>" -> @conn(200, "text/html")
+  "/user" : html_escape("<script>xss</script>") -> @conn(200, "text/html")
+  _ : "not found" -> @conn(404, "text/plain")

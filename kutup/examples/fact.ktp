@@ -1,0 +1,9 @@
+// Kutup v0.2: saf kural + sinirli ozyineleme (ARM64 BL/RET + aralik korumasi rc=8).
+rule fact(n: 0..20) -> i64
+  n - 1 ?
+    - : 1
+    0 : 1
+    + : n * fact(n - 1)
+
+fact(6) -> @1
+fact(12) -> @1

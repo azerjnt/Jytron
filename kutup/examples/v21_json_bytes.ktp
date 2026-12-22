@@ -1,0 +1,9 @@
+[cap: @1 128B, arena 64B, ops 4096]
+
+payload: str = "{\"ok\": 1, \"temp\": -12, \"score\" : 4200}"
+find_byte(payload, 58) -> @1
+find_byte(payload, 90) -> @1
+json_int(payload, "ok") -> @1
+json_int(payload, "temp") -> @1
+json_int(payload, "score") -> @1
+json_int(payload, "missing") -> @1

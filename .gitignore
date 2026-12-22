@@ -4,5 +4,15 @@ dist/
 __pycache__/
 *.pyc
 native/jytron
+native/jytronc
+kutup/kutupc
+kutup/kutupc_asan
+kutup/kutup-fmt
+kutup/kutup-pkg
+kutup/kutup-lsp
+kutup/kutup-wayland
 jytron_pkg/bin/
 jytron_pkg/core/
+jytron-pack-b/ornek/smollm2_135m
+jytron-pack-b/selfhost/lexer_v1
+jytron-pack-b/selfhost/parser_v1

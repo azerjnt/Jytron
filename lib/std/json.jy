@@ -1,0 +1,93 @@
+# lib/std/json.jy - Pure-Jytron zero-alloc JSON scanner over pack8 buffer
+
+pack8 json_buf[8192]
+pack8 json_key[256]
+
+fn json_is_ws(b)
+  if b == 32
+    return 1
+  elif b == 9
+    return 1
+  elif b == 10
+    return 1
+  elif b == 13
+    return 1
+  end
+  return 0
+end
+
+fn json_skip_ws(pos, n)
+  while pos < n
+    if json_is_ws(json_buf[pos] & 255) == 0
+      break
+    end
+    pos = pos + 1
+  end
+  return pos
+end
+
+# Scan for "key": in json_buf[0..n); returns index of value start or -1
+fn json_find_key(n, klen)
+  i = 0
+  while i < n
+    b = json_buf[i] & 255
+    if b == 34
+      # match quoted key
+      j = 0
+      ok = 1
+      while j < klen
+        if i + 1 + j >= n
+          ok = 0
+          break
+        end
+        if (json_buf[i + 1 + j] & 255) != (json_key[j] & 255)
+          ok = 0
+          break
+        end
+        j = j + 1
+      end
+      if ok == 1
+        after = i + 1 + klen
+        if after < n
+          if (json_buf[after] & 255) == 34
+            p = json_skip_ws(after + 1, n)
+            if p < n
+              if (json_buf[p] & 255) == 58
+                return json_skip_ws(p + 1, n)
+              end
+            end
+          end
+        end
+      end
+    end
+    i = i + 1
+  end
+  return 0 - 1
+end
+
+fn json_read_i64(pos, n)
+  p = json_skip_ws(pos, n)
+  neg = 0
+  if p < n
+    b0 = json_buf[p] & 255
+    if b0 == 45
+      neg = 1
+      p = p + 1
+    end
+  end
+  val = 0
+  while p < n
+    b = json_buf[p] & 255
+    if b < 48
+      break
+    elif b > 57
+      break
+    end
+    val = val * 10 + (b - 48)
+    p = p + 1
+  end
+  if neg == 1
+    return 0 - val
+  end
+  return val
+end

@@ -181,7 +181,8 @@ class AArch64Emu:
         self.x[31] = sp_base + sp_size - 0x1000
 
     def _load_elf(self, path: str) -> int:
-        raw = open(path, "rb").read()
+        with open(path, "rb") as f:
+            raw = f.read()
         if raw[:4] != b"\x7fELF" or raw[4] != 2 or raw[5] != 1:
             raise ValueError("not ELF64 little-endian")
         e_type, e_machine, e_version, e_entry, e_phoff, e_shoff, e_flags, e_ehsize, e_phentsize, e_phnum = struct.unpack_from("<HHIQQQIHHH", raw, 16)
@@ -271,14 +272,30 @@ class AArch64Emu:
             else:
                 self._sx(0, cnt)
             return False
-        if nr == 222:  # mmap
+        if nr == 222:  # mmap (anon or file-backed read-only)
             length = self._gx(1)
             prot = self._gx(2)
+            flags = self._gx(3)
+            fd = s64(self._gx(4))
+            off = self._gx(5)
             if length == 0:
                 self._sx(0, (-22) & MASK64)
             else:
-                addr = self.mem.mmap_anon(length, prot & 7)
+                addr = self.mem.mmap_anon(length, (prot & 7) | 2)
+                if not (flags & 0x20) and fd >= 0 and fd in self.fds:
+                    try:
+                        data = os.pread(self.fds[fd], length, off)
+                        self.mem.write_bytes(addr, data)
+                    except OSError:
+                        self._sx(0, (-5) & MASK64)
+                        return False
+                elif fd >= 0 and not (flags & 0x20):
+                    self._sx(0, (-9) & MASK64)
+                    return False
                 self._sx(0, addr)
+            return False
+        if nr == 215:  # munmap (no-op in bump-backed emulator memory)
+            self._sx(0, 0)
             return False
         if nr == 56:  # openat
             name = self.mem.read_cstr(self._gx(1))
@@ -353,6 +370,17 @@ class AArch64Emu:
         if nr == 98:  # futex
             self._sx(0, 0)
             return False
+        if nr == 123:  # sched_getaffinity -> emulate 1-core mask
+            size = self._gx(1)
+            mask_ptr = self._gx(2)
+            if size >= 8:
+                buf = bytearray(min(size, 16))
+                buf[0] = 1
+                self.mem.write_bytes(mask_ptr, bytes(buf))
+                self._sx(0, len(buf))
+            else:
+                self._sx(0, (-22) & MASK64)  # EINVAL
+            return False
         raise NotImplementedError(f"unsupported syscall {nr} at pc=0x{self.pc:x}")
 
     def run(self) -> int:
@@ -377,8 +405,32 @@ class AArch64Emu:
         if w == 0xD65F03C0:
             self.pc = self._gx(30)
             return
-        # DMB ISH
-        if w == 0xD5033BBF:
+        # DMB ISH / YIELD / CLREX
+        if w in (0xD5033BBF, 0xD503203F):
+            return
+        if w == 0xD5033F5F:
+            self._excl_addr = None
+            return
+        # LDAXR xT, [xN] (64-bit)
+        if (w & 0xFFFFFC00) == 0xC85FFC00:
+            rt = w & 0x1F
+            rn = (w >> 5) & 0x1F
+            addr = self._gx(rn)
+            self._excl_addr = addr
+            self._sx(rt, self.mem.read_u64(addr))
+            return
+        # STLXR wS, xT, [xN] (64-bit)
+        if (w & 0xFFE0FC00) == 0xC800FC00:
+            rt = w & 0x1F
+            rn = (w >> 5) & 0x1F
+            rs = (w >> 16) & 0x1F
+            addr = self._gx(rn)
+            if getattr(self, "_excl_addr", None) == addr:
+                self.mem.write_u64(addr, self._gx(rt))
+                self._excl_addr = None
+                self._sx(rs, 0)
+            else:
+                self._sx(rs, 1)
             return
         # Unconditional B / BL
         if (w & 0x7C000000) == 0x14000000:
@@ -472,11 +524,14 @@ class AArch64Emu:
         if (w & 0xFFE0FC00) == 0xAA000000:
             self._sx(w & 0x1F, self._gx((w >> 5) & 0x1F) | self._gx((w >> 16) & 0x1F))
             return
+        if (w & 0xFFE0FC00) == 0x8A000000:
+            self._sx(w & 0x1F, self._gx((w >> 5) & 0x1F) & self._gx((w >> 16) & 0x1F))
+            return
         if (w & 0xFFE0FC00) == 0x8A200000:
             self._sx(w & 0x1F, self._gx((w >> 5) & 0x1F) & (~self._gx((w >> 16) & 0x1F)))
             return
-        if (w & 0xFFFFFC00) in (0x92400000, 0x92400400, 0x92400800, 0x92400C00, 0x92401000, 0x92401400):
-            mask = {0x92400000: 1, 0x92400400: 3, 0x92400800: 7, 0x92400C00: 15, 0x92401000: 31, 0x92401400: 63}[w & 0xFFFFFC00]
+        if (w & 0xFFFFFC00) in (0x92400000, 0x92400400, 0x92400800, 0x92400C00, 0x92401000, 0x92401400, 0x92401800, 0x92401C00):
+            mask = {0x92400000: 1, 0x92400400: 3, 0x92400800: 7, 0x92400C00: 15, 0x92401000: 31, 0x92401400: 63, 0x92401800: 127, 0x92401C00: 255}[w & 0xFFFFFC00]
             self._sx(w & 0x1F, self._gx((w >> 5) & 0x1F) & mask)
             return
         # UBFM (LSR / LSL immediate 64-bit)
@@ -551,6 +606,14 @@ class AArch64Emu:
             rn = (w >> 5) & 0x1F
             rm = (w >> 16) & 0x1F
             self._sx(rd, ((self._gx(rn) * self._gx(rm)) >> 64) & MASK64)
+            return
+        # CSEL
+        if (w & 0xFFE00C00) == 0x9A800000:
+            rd = w & 0x1F
+            rn = (w >> 5) & 0x1F
+            rm = (w >> 16) & 0x1F
+            cond = (w >> 12) & 0xF
+            self._sx(rd, self._gx(rn) if self._cond(cond) else self._gx(rm))
             return
         # CSINC (CSET)
         if (w & 0xFFE00C00) == 0x9A800400:

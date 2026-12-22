@@ -1,0 +1,72 @@
+# lib/std/hash.jy - Pure-Jytron open-addressing hash map (i64 -> i64)
+
+array ht_used[1024]
+array ht_key[1024]
+array ht_val[1024]
+
+fn h_mix(k)
+  x = k ^ (k >> 16)
+  x = (x * 0x45D9F3B) & 0x7FFFFFFF
+  x = x ^ (x >> 16)
+  return x
+end
+
+fn ht_init()
+  i = 0
+  while i < 1024
+    ht_used[i] = 0
+    ht_key[i] = 0
+    ht_val[i] = 0
+    i = i + 1
+  end
+  return 0
+end
+
+fn ht_put(key, val)
+  idx = h_mix(key) & 1023
+  step = 0
+  while step < 1024
+    slot = (idx + step) & 1023
+    if ht_used[slot] == 0
+      ht_used[slot] = 1
+      ht_key[slot] = key
+      ht_val[slot] = val
+      return 1
+    elif ht_key[slot] == key
+      ht_val[slot] = val
+      return 1
+    end
+    step = step + 1
+  end
+  return 0
+end
+
+fn ht_get(key, default_val)
+  idx = h_mix(key) & 1023
+  step = 0
+  while step < 1024
+    slot = (idx + step) & 1023
+    if ht_used[slot] == 0
+      return default_val
+    elif ht_key[slot] == key
+      return ht_val[slot]
+    end
+    step = step + 1
+  end
+  return default_val
+end
+
+fn ht_has(key)
+  idx = h_mix(key) & 1023
+  step = 0
+  while step < 1024
+    slot = (idx + step) & 1023
+    if ht_used[slot] == 0
+      return 0
+    elif ht_key[slot] == key
+      return 1
+    end
+    step = step + 1
+  end
+  return 0
+end

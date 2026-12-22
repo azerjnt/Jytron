@@ -1,0 +1,49 @@
+[cap: @1 512B, arena 1KB, ops 100000]
+// Kutup v2.0.0 zero-libm IEEE-754 math + optimizer showcase
+// Run with --report to observe folded/algebra/strength/dead_arms!
+pi_h: f64 = 1.5707963267948966
+a: f64 = sin(pi_h)
+b: f64 = cos(0.0)
+c: f64 = sqrt(2.0)
+d: f64 = sin(10.0)
+e: f64 = cos(10.0)
+m1 = min(-5, 9)
+m2 = max(-5, 9)
+cl = clamp(42, 0, 10)
+av = abs(-17)
+rm = 29 % 6
+// Optimizer test: algebraic x*1, x+0, strength x*16, dead 3-pole arm
+state x: i64 = 7
+opt1 = x * 1 + 0
+opt2 = x * 16
+dead = 1 ?
+  + : 99
+  0 : 0
+  - : -1
+
+"sin(pi/2)=" -> @1
+a -> @1
+"cos(0)=" -> @1
+b -> @1
+"sqrt(2)=" -> @1
+c -> @1
+"sin(10)=" -> @1
+d -> @1
+"cos(10)=" -> @1
+e -> @1
+"min=" -> @1
+m1 -> @1
+"max=" -> @1
+m2 -> @1
+"clamp=" -> @1
+cl -> @1
+"abs=" -> @1
+av -> @1
+"mod=" -> @1
+rm -> @1
+"opt1=" -> @1
+opt1 -> @1
+"opt2=" -> @1
+opt2 -> @1
+"dead=" -> @1
+dead -> @1

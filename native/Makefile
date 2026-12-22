@@ -1,26 +1,31 @@
 CC ?= cc
 CFLAGS ?= -O2 -std=c11 -Wall -Wextra -Wshadow -Wno-unused-parameter
-LDFLAGS ?= -lm
+LDFLAGS ?= -lm -pthread
 PREFIX ?= $(HOME)/.local
 BINDIR ?= $(PREFIX)/bin
 
 .PHONY: all install uninstall clean test
 
-all: jytron
+all: jytron jytronc
 
-jytron: jytron.c sha256.h
+jytron: jytron.c jytronc.h jyasm.h sha256.h
 	$(CC) $(CFLAGS) -o $@ jytron.c $(LDFLAGS)
+
+jytronc: jytron
+	ln -sf jytron jytronc
 
 install: jytron
 	install -d "$(DESTDIR)$(BINDIR)"
 	install -m 755 jytron "$(DESTDIR)$(BINDIR)/jytron"
+	ln -sf jytron "$(DESTDIR)$(BINDIR)/jytronc"
 
 uninstall:
-	rm -f "$(DESTDIR)$(BINDIR)/jytron"
+	rm -f "$(DESTDIR)$(BINDIR)/jytron" "$(DESTDIR)$(BINDIR)/jytronc"
 
-test: jytron
+test: jytron jytronc
 	./jytron --version
-	./jytron -c 'yaz(40 + 2)'
+	./jytronc --version
+	./jytron -c 'print(40 + 2)'
 
 clean:
-	rm -f jytron
+	rm -f jytron jytronc

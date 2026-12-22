@@ -10,9 +10,11 @@ on:
       - "setup.py"
       - "MANIFEST.in"
       - "README.md"
+      - "install.sh"
       - "native/**"
       - "jytron_pkg/**"
-      - "jytron-pack-b/jy*.py"
+      - "examples/**"
+      - "tests/**"
       - ".github/workflows/publish-pypi.yml"
   workflow_dispatch:
     inputs:
@@ -49,14 +51,21 @@ jobs:
           python -m pip install --upgrade pip build setuptools wheel
           python -m build --sdist --outdir dist
 
-      - name: Smoke-test sdist install (compiles native C11 binary)
+      - name: Smoke-test sdist install (compiles pure-C11 binary, zero Python runtime)
         run: |
           python -m venv /tmp/jy-venv
           /tmp/jy-venv/bin/pip install --no-deps dist/jytron-*.tar.gz
-          /tmp/jy-venv/bin/jytron --version | grep -q "standalone C11 VM"
-          test "$(/tmp/jy-venv/bin/jytron -c 'yaz(40 + 2)')" = "42"
-          test "$(printf 'x = 6\nfn kup(n)\n  don n * n * n\nson\nkup(x)\n' | /tmp/jy-venv/bin/jytron)" = "216"
-          test "$(printf 'x = 6\nfn kup(n)\n  don n * n * n\nson\nkup(x)\n' | /tmp/jy-venv/bin/jytron-py)" = "216"
+          test ! -e /tmp/jy-venv/bin/jytron-py
+          /tmp/jy-venv/bin/jytron --version | grep -q "standalone C11 runtime"
+          /tmp/jy-venv/bin/jytronc --version | grep -q "standalone C11 ARM64 AOT"
+          test "$(/tmp/jy-venv/bin/jytron -c 'print(40 + 2)')" = "42"
+          test "$(printf 'x = 6\nfn cube(n)\n  return n * n * n\nend\nprint(cube(x))\n' | /tmp/jy-venv/bin/jytron)" = "216"
+          printf 'print("Hello")\nprint(6 * 7)\n' > /tmp/hi.jy
+          /tmp/jy-venv/bin/jytronc /tmp/hi.jy -o /tmp/hi.elf
+          test -s /tmp/hi.elf
+          /tmp/jy-venv/bin/jytron build /tmp/hi.jy -o /tmp/hi2.elf
+          cmp /tmp/hi.elf /tmp/hi2.elf
+          python -m unittest discover -s tests -v
 
       - uses: actions/upload-artifact@v4
         with:
@@ -85,14 +94,15 @@ jobs:
               ls -la dist/
               "$PY" -m venv /tmp/jy-venv
               /tmp/jy-venv/bin/pip install --no-index --no-deps dist/jytron-*-py3-none-manylinux2014_x86_64.whl
-              BIN=$(cd /tmp && /tmp/jy-venv/bin/python -c "import jytron_pkg; p = jytron_pkg.native_binary_path(); assert p, \"missing native binary\"; print(p)")
+              BIN=$(cd /tmp && /tmp/jy-venv/bin/python -c "import jytron_pkg; p = jytron_pkg.native_binary_path(); assert p, \"missing native binary\"; assert not (p.parent.parent / \"core\").exists(), \"unexpected core/ dir\"; print(p)")
               test -x "$BIN"
+              test ! -e /tmp/jy-venv/bin/jytron-py
               ldd "$BIN"
               if ldd "$BIN" | grep -qi python; then echo "ERROR: links libpython!" >&2; exit 1; fi
-              /tmp/jy-venv/bin/jytron --version | grep -q "standalone C11 VM"
-              test "$(/tmp/jy-venv/bin/jytron -c "yaz(40 + 2)")" = "42"
-              test "$(printf "x = 6\nfn kup(n)\n  don n * n * n\nson\nkup(x)\n" | /tmp/jy-venv/bin/jytron)" = "216"
-              test "$(printf "x = 6\nfn kup(n)\n  don n * n * n\nson\nkup(x)\n" | /tmp/jy-venv/bin/jytron-py)" = "216"
+              /tmp/jy-venv/bin/jytron --version | grep -q "standalone C11 runtime"
+              /tmp/jy-venv/bin/jytronc --version | grep -q "standalone C11 ARM64 AOT"
+              test "$(/tmp/jy-venv/bin/jytron -c "print(40 + 2)")" = "42"
+              test "$(printf "x = 6\nfn cube(n)\n  return n * n * n\nend\nprint(cube(x))\n" | /tmp/jy-venv/bin/jytron)" = "216"
               rm -rf build *.egg-info
               chmod -R a+rX dist
             '
@@ -128,17 +138,19 @@ jobs:
               ls -la dist/
               "$PY" -m venv /tmp/jy-venv
               /tmp/jy-venv/bin/pip install --no-index --no-deps dist/jytron-*-py3-none-manylinux2014_aarch64.whl
-              BIN=$(cd /tmp && /tmp/jy-venv/bin/python -c "import jytron_pkg; p = jytron_pkg.native_binary_path(); assert p, \"missing native binary\"; print(p)")
+              BIN=$(cd /tmp && /tmp/jy-venv/bin/python -c "import jytron_pkg; p = jytron_pkg.native_binary_path(); assert p, \"missing native binary\"; assert not (p.parent.parent / \"core\").exists(), \"unexpected core/ dir\"; print(p)")
               test -x "$BIN"
+              test ! -e /tmp/jy-venv/bin/jytron-py
               ldd "$BIN"
               if ldd "$BIN" | grep -qi python; then echo "ERROR: links libpython!" >&2; exit 1; fi
-              /tmp/jy-venv/bin/jytron --version | grep -q "standalone C11 VM"
-              test "$(/tmp/jy-venv/bin/jytron -c "yaz(40 + 2)")" = "42"
-              test "$(printf "x = 6\nfn kup(n)\n  don n * n * n\nson\nkup(x)\n" | /tmp/jy-venv/bin/jytron)" = "216"
-              printf "yaz(\"Merhaba\")\nyaz(6 * 7)\n" > /tmp/hi.jy
+              /tmp/jy-venv/bin/jytron --version | grep -q "standalone C11 runtime"
+              /tmp/jy-venv/bin/jytronc --version | grep -q "standalone C11 ARM64 AOT"
+              test "$(/tmp/jy-venv/bin/jytron -c "print(40 + 2)")" = "42"
+              test "$(printf "x = 6\nfn cube(n)\n  return n * n * n\nend\nprint(cube(x))\n" | /tmp/jy-venv/bin/jytron)" = "216"
+              printf "print(\"Hello from ARM64\")\nprint(6 * 7)\n" > /tmp/hi.jy
               /tmp/jy-venv/bin/jytronc /tmp/hi.jy -o /tmp/hi
               OUT="$(/tmp/hi)"
-              test "$OUT" = "$(printf "Merhaba\n42")"
+              test "$OUT" = "$(printf "Hello from ARM64\n42")"
               rm -rf build *.egg-info
               chmod -R a+rX dist
             '
@@ -168,13 +180,15 @@ jobs:
           ls -la dist/
           python -m venv /tmp/jy-venv
           /tmp/jy-venv/bin/pip install --no-index --no-deps dist/jytron-*-py3-none-macosx_11_0_arm64.whl
-          BIN=$(cd /tmp && /tmp/jy-venv/bin/python -c "import jytron_pkg; p = jytron_pkg.native_binary_path(); assert p, 'missing native binary'; print(p)")
+          BIN=$(cd /tmp && /tmp/jy-venv/bin/python -c "import jytron_pkg; p = jytron_pkg.native_binary_path(); assert p, 'missing native binary'; assert not (p.parent.parent / 'core').exists(), 'unexpected core/ dir'; print(p)")
           test -x "$BIN"
+          test ! -e /tmp/jy-venv/bin/jytron-py
           otool -L "$BIN"
           if otool -L "$BIN" | tail -n +2 | grep -qi python; then echo "ERROR: links Python!" >&2; exit 1; fi
-          /tmp/jy-venv/bin/jytron --version | grep -q "standalone C11 VM"
-          test "$(/tmp/jy-venv/bin/jytron -c 'yaz(40 + 2)')" = "42"
-          test "$(printf 'x = 6\nfn kup(n)\n  don n * n * n\nson\nkup(x)\n' | /tmp/jy-venv/bin/jytron)" = "216"
+          /tmp/jy-venv/bin/jytron --version | grep -q "standalone C11 runtime"
+          /tmp/jy-venv/bin/jytronc --version | grep -q "standalone C11 ARM64 AOT"
+          test "$(/tmp/jy-venv/bin/jytron -c 'print(40 + 2)')" = "42"
+          test "$(printf 'x = 6\nfn cube(n)\n  return n * n * n\nend\nprint(cube(x))\n' | /tmp/jy-venv/bin/jytron)" = "216"
 
       - uses: actions/upload-artifact@v4
         with:

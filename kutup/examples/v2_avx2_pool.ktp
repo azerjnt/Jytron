@@ -1,0 +1,14 @@
+[cap: cpu 2, file("v2_bigvec.s4"), arena 524288B, @1 256B, pool_min 65536]
+// Kutup v2.0.0: 262,144-element s4 dot product -> AVX2 VPMADDUBSW+VPMADDWD+VPADDD + futex pool!
+w: s4[262144] <- file[0..131072]
+state acc: i64 = 0
+t0 = clock_ns()
+0..1000 | r ->
+  s = (w * w) -> sum
+  na = acc + s
+  na -> acc
+t1 = clock_ns()
+"acc=" -> @1
+acc -> @1
+"ns=" -> @1
+(t1 - t0) -> @1

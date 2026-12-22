@@ -1,0 +1,252 @@
+/*
+ * kutup_assets.h — Zero-dependency pure C11 binary encoders (PNG, WAV),
+ * 256-entry IEEE CRC-32 lookup table, HTML/JSON escape, and 5x7 ASCII bitmap font.
+ */
+#ifndef KUTUP_ASSETS_H
+#define KUTUP_ASSETS_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+
+/* Build 256-entry IEEE 802.3 CRC-32 lookup table (poly 0xEDB88320) */
+static inline void ka_crc32_make_table(uint32_t tbl[256]) {
+    for (uint32_t i = 0; i < 256; i++) {
+        uint32_t c = i;
+        for (int b = 0; b < 8; b++) {
+            uint32_t mask = (uint32_t)-(int32_t)(c & 1u);
+            c = (c >> 1) ^ (0xEDB88320u & mask);
+        }
+        tbl[i] = c;
+    }
+}
+
+static inline uint32_t ka_crc32_update(uint32_t crc, const uint8_t *buf, size_t len) {
+    uint32_t tbl[256];
+    ka_crc32_make_table(tbl);
+    for (size_t i = 0; i < len; i++) {
+        crc = tbl[(crc ^ buf[i]) & 0xFFu] ^ (crc >> 8);
+    }
+    return crc;
+}
+
+static inline uint32_t ka_crc32(const uint8_t *buf, size_t len) {
+    return ~ka_crc32_update(0xFFFFFFFFu, buf, len);
+}
+
+static inline void ka_put_be32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24);
+    p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);
+    p[3] = (uint8_t)(v);
+}
+
+static inline void ka_put_le32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v);
+    p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16);
+    p[3] = (uint8_t)(v >> 24);
+}
+
+static inline void ka_put_le16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v);
+    p[1] = (uint8_t)(v >> 8);
+}
+
+static inline char *ka_html_escape(const char *s, size_t len, size_t *out_len) {
+    size_t cap = len * 6 + 1;
+    char *out = (char *)malloc(cap);
+    if (!out) return NULL;
+    size_t w = 0;
+    for (size_t i = 0; i < len; i++) {
+        char c = s[i];
+        if (c == '&') { memcpy(out + w, "&amp;", 5); w += 5; }
+        else if (c == '<') { memcpy(out + w, "&lt;", 4); w += 4; }
+        else if (c == '>') { memcpy(out + w, "&gt;", 4); w += 4; }
+        else if (c == '"') { memcpy(out + w, "&quot;", 6); w += 6; }
+        else if (c == '\'') { memcpy(out + w, "&#39;", 5); w += 5; }
+        else out[w++] = c;
+    }
+    out[w] = '\0';
+    if (out_len) *out_len = w;
+    return out;
+}
+
+static inline char *ka_json_escape(const char *s, size_t len, size_t *out_len) {
+    size_t cap = len * 6 + 1;
+    char *out = (char *)malloc(cap);
+    if (!out) return NULL;
+    static const char hex[] = "0123456789abcdef";
+    size_t w = 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '"') { out[w++] = '\\'; out[w++] = '"'; }
+        else if (c == '\\') { out[w++] = '\\'; out[w++] = '\\'; }
+        else if (c == '\n') { out[w++] = '\\'; out[w++] = 'n'; }
+        else if (c == '\r') { out[w++] = '\\'; out[w++] = 'r'; }
+        else if (c == '\t') { out[w++] = '\\'; out[w++] = 't'; }
+        else if (c == '\b') { out[w++] = '\\'; out[w++] = 'b'; }
+        else if (c == '\f') { out[w++] = '\\'; out[w++] = 'f'; }
+        else if (c < 0x20) {
+            out[w++] = '\\'; out[w++] = 'u'; out[w++] = '0'; out[w++] = '0';
+            out[w++] = hex[(c >> 4) & 0xF];
+            out[w++] = hex[c & 0xF];
+        } else {
+            out[w++] = (char)c;
+        }
+    }
+    out[w] = '\0';
+    if (out_len) *out_len = w;
+    return out;
+}
+
+static inline int ka_ends_with_ci(const char *s, const char *suf) {
+    size_t ls = strlen(s), lf = strlen(suf);
+    if (ls < lf) return 0;
+    const char *p = s + ls - lf;
+    for (size_t i = 0; i < lf; i++) {
+        char a = p[i], b = suf[i];
+        if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+        if (b >= 'A' && b <= 'Z') b = (char)(b + 32);
+        if (a != b) return 0;
+    }
+    return 1;
+}
+
+/* Compute fixed 33-byte PNG prefix (sig + IHDR) for RGB24 W x H */
+static inline void ka_png_prefix(uint8_t out[33], uint32_t w, uint32_t h) {
+    static const uint8_t sig[8] = {0x89,'P','N','G',0x0D,0x0A,0x1A,0x0A};
+    memcpy(out, sig, 8);
+    ka_put_be32(out + 8, 13);
+    memcpy(out + 12, "IHDR", 4);
+    ka_put_be32(out + 16, w);
+    ka_put_be32(out + 20, h);
+    out[24] = 8; /* bit depth */
+    out[25] = 2; /* truecolor RGB */
+    out[26] = 0; /* deflate */
+    out[27] = 0; /* adaptive filter */
+    out[28] = 0; /* non-interlaced */
+    ka_put_be32(out + 29, ka_crc32(out + 12, 17));
+}
+
+/* Compute 44-byte RIFF/WAVE header for PCM16 mono 44100 Hz, n_samples samples */
+static inline void ka_wav_header(uint8_t out[44], uint32_t n_samples) {
+    uint32_t data_bytes = n_samples * 2u;
+    memcpy(out + 0, "RIFF", 4);
+    ka_put_le32(out + 4, 36u + data_bytes);
+    memcpy(out + 8, "WAVE", 4);
+    memcpy(out + 12, "fmt ", 4);
+    ka_put_le32(out + 16, 16u);
+    ka_put_le16(out + 20, 1u);     /* PCM */
+    ka_put_le16(out + 22, 1u);     /* mono */
+    ka_put_le32(out + 24, 44100u); /* sample rate */
+    ka_put_le32(out + 28, 88200u); /* byte rate */
+    ka_put_le16(out + 32, 2u);     /* block align */
+    ka_put_le16(out + 34, 16u);    /* bits per sample */
+    memcpy(out + 36, "data", 4);
+    ka_put_le32(out + 40, data_bytes);
+}
+
+/* Compact public-domain 5x7 ASCII bitmap font (chars 32..127, 5 column bytes each, bit 0 = top row) */
+static const uint8_t KA_FONT5X7[96][5] = {
+    {0x00,0x00,0x00,0x00,0x00}, /* 32 ' ' */
+    {0x00,0x00,0x5F,0x00,0x00}, /* 33 '!' */
+    {0x00,0x07,0x00,0x07,0x00}, /* 34 '"' */
+    {0x14,0x7F,0x14,0x7F,0x14}, /* 35 '#' */
+    {0x24,0x2A,0x7F,0x2A,0x12}, /* 36 '$' */
+    {0x23,0x13,0x08,0x64,0x62}, /* 37 '%' */
+    {0x36,0x49,0x55,0x22,0x50}, /* 38 '&' */
+    {0x00,0x05,0x03,0x00,0x00}, /* 39 ''' */
+    {0x00,0x1C,0x22,0x41,0x00}, /* 40 '(' */
+    {0x00,0x41,0x22,0x1C,0x00}, /* 41 ')' */
+    {0x14,0x08,0x3E,0x08,0x14}, /* 42 '*' */
+    {0x08,0x08,0x3E,0x08,0x08}, /* 43 '+' */
+    {0x00,0x50,0x30,0x00,0x00}, /* 44 ',' */
+    {0x08,0x08,0x08,0x08,0x08}, /* 45 '-' */
+    {0x00,0x60,0x60,0x00,0x00}, /* 46 '.' */
+    {0x20,0x10,0x08,0x04,0x02}, /* 47 '/' */
+    {0x3E,0x51,0x49,0x45,0x3E}, /* 48 '0' */
+    {0x00,0x42,0x7F,0x40,0x00}, /* 49 '1' */
+    {0x42,0x61,0x51,0x49,0x46}, /* 50 '2' */
+    {0x21,0x41,0x45,0x4B,0x31}, /* 51 '3' */
+    {0x18,0x14,0x12,0x7F,0x10}, /* 52 '4' */
+    {0x27,0x45,0x45,0x45,0x39}, /* 53 '5' */
+    {0x3C,0x4A,0x49,0x49,0x30}, /* 54 '6' */
+    {0x01,0x71,0x09,0x05,0x03}, /* 55 '7' */
+    {0x36,0x49,0x49,0x49,0x36}, /* 56 '8' */
+    {0x06,0x49,0x49,0x29,0x1E}, /* 57 '9' */
+    {0x00,0x36,0x36,0x00,0x00}, /* 58 ':' */
+    {0x00,0x56,0x36,0x00,0x00}, /* 59 ';' */
+    {0x08,0x14,0x22,0x41,0x00}, /* 60 '<' */
+    {0x14,0x14,0x14,0x14,0x14}, /* 61 '=' */
+    {0x00,0x41,0x22,0x14,0x08}, /* 62 '>' */
+    {0x02,0x01,0x51,0x09,0x06}, /* 63 '?' */
+    {0x32,0x49,0x79,0x41,0x3E}, /* 64 '@' */
+    {0x7E,0x11,0x11,0x11,0x7E}, /* 65 'A' */
+    {0x7F,0x49,0x49,0x49,0x36}, /* 66 'B' */
+    {0x3E,0x41,0x41,0x41,0x22}, /* 67 'C' */
+    {0x7F,0x41,0x41,0x22,0x1C}, /* 68 'D' */
+    {0x7F,0x49,0x49,0x49,0x41}, /* 69 'E' */
+    {0x7F,0x09,0x09,0x09,0x01}, /* 70 'F' */
+    {0x3E,0x41,0x49,0x49,0x7A}, /* 71 'G' */
+    {0x7F,0x08,0x08,0x08,0x7F}, /* 72 'H' */
+    {0x00,0x41,0x7F,0x41,0x00}, /* 73 'I' */
+    {0x20,0x40,0x41,0x3F,0x01}, /* 74 'J' */
+    {0x7F,0x08,0x14,0x22,0x41}, /* 75 'K' */
+    {0x7F,0x40,0x40,0x40,0x40}, /* 76 'L' */
+    {0x7F,0x02,0x0C,0x02,0x7F}, /* 77 'M' */
+    {0x7F,0x04,0x08,0x10,0x7F}, /* 78 'N' */
+    {0x3E,0x41,0x41,0x41,0x3E}, /* 79 'O' */
+    {0x7F,0x09,0x09,0x09,0x06}, /* 80 'P' */
+    {0x3E,0x41,0x51,0x21,0x5E}, /* 81 'Q' */
+    {0x7F,0x09,0x19,0x29,0x46}, /* 82 'R' */
+    {0x46,0x49,0x49,0x49,0x31}, /* 83 'S' */
+    {0x01,0x01,0x7F,0x01,0x01}, /* 84 'T' */
+    {0x3F,0x40,0x40,0x40,0x3F}, /* 85 'U' */
+    {0x1F,0x20,0x40,0x20,0x1F}, /* 86 'V' */
+    {0x3F,0x40,0x38,0x40,0x3F}, /* 87 'W' */
+    {0x63,0x14,0x08,0x14,0x63}, /* 88 'X' */
+    {0x07,0x08,0x70,0x08,0x07}, /* 89 'Y' */
+    {0x61,0x51,0x49,0x45,0x43}, /* 90 'Z' */
+    {0x00,0x7F,0x41,0x41,0x00}, /* 91 '[' */
+    {0x02,0x04,0x08,0x10,0x20}, /* 92 '\' */
+    {0x00,0x41,0x41,0x7F,0x00}, /* 93 ']' */
+    {0x04,0x02,0x01,0x02,0x04}, /* 94 '^' */
+    {0x40,0x40,0x40,0x40,0x40}, /* 95 '_' */
+    {0x00,0x01,0x02,0x04,0x00}, /* 96 '`' */
+    {0x20,0x54,0x54,0x54,0x78}, /* 97 'a' */
+    {0x7F,0x48,0x44,0x44,0x38}, /* 98 'b' */
+    {0x38,0x44,0x44,0x44,0x20}, /* 99 'c' */
+    {0x38,0x44,0x44,0x48,0x7F}, /* 100 'd' */
+    {0x38,0x54,0x54,0x54,0x18}, /* 101 'e' */
+    {0x08,0x7E,0x09,0x01,0x02}, /* 102 'f' */
+    {0x0C,0x52,0x52,0x52,0x3E}, /* 103 'g' */
+    {0x7F,0x08,0x04,0x04,0x78}, /* 104 'h' */
+    {0x00,0x44,0x7D,0x40,0x00}, /* 105 'i' */
+    {0x20,0x40,0x44,0x3D,0x00}, /* 106 'j' */
+    {0x7F,0x10,0x28,0x44,0x00}, /* 107 'k' */
+    {0x00,0x41,0x7F,0x40,0x00}, /* 108 'l' */
+    {0x7C,0x04,0x18,0x04,0x78}, /* 109 'm' */
+    {0x7C,0x08,0x04,0x04,0x78}, /* 110 'n' */
+    {0x38,0x44,0x44,0x44,0x38}, /* 111 'o' */
+    {0x7C,0x14,0x14,0x14,0x08}, /* 112 'p' */
+    {0x08,0x14,0x14,0x18,0x7C}, /* 113 'q' */
+    {0x7C,0x08,0x04,0x04,0x08}, /* 114 'r' */
+    {0x48,0x54,0x54,0x54,0x20}, /* 115 's' */
+    {0x04,0x3F,0x44,0x40,0x20}, /* 116 't' */
+    {0x3C,0x40,0x40,0x20,0x7C}, /* 117 'u' */
+    {0x1C,0x20,0x40,0x20,0x1C}, /* 118 'v' */
+    {0x3C,0x40,0x30,0x40,0x3C}, /* 119 'w' */
+    {0x44,0x28,0x10,0x28,0x44}, /* 120 'x' */
+    {0x0C,0x50,0x50,0x50,0x3C}, /* 121 'y' */
+    {0x44,0x64,0x54,0x4C,0x44}, /* 122 'z' */
+    {0x00,0x08,0x36,0x41,0x00}, /* 123 '{' */
+    {0x00,0x00,0x7F,0x00,0x00}, /* 124 '|' */
+    {0x00,0x41,0x36,0x08,0x00}, /* 125 '}' */
+    {0x10,0x08,0x08,0x10,0x08}, /* 126 '~' */
+    {0x7F,0x7F,0x7F,0x7F,0x7F}  /* 127 DEL */
+};
+
+#endif /* KUTUP_ASSETS_H */
