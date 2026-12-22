@@ -1,0 +1,137 @@
+# examples/jytron_llm.jy - Universal Zero-Libc GGUF Inference Runner (Wave 8)
+# Usage:
+#   jytron build examples/jytron_llm.jy -o jytron_llm.elf
+#   ./jytron_llm.elf <model.gguf> [threads] [cpu_mode: 0=balanced,1=eco,2=turbo] [token_id] [evict: 0=auto,1=on,2=off] [n_steps]
+#
+# Automatically detects:
+#   - CPU capabilities (AT_HWCAP: ARMv8.2+ SDOT.4s vs ARMv8.0 NEON SMULL fallback — zero SIGILL!)
+#   - Available RAM (/proc/meminfo MemAvailable) -> auto MADV_SEQUENTIAL + per-layer MADV_DONTNEED
+#     eviction when model exceeds 60% of free RAM (prevents OOM/LMK on 3 GB / 6 GB phones!)
+#   - CPU core count (nproc, clamped 1..8)
+#   - Compact FP16 KV cache max_seq (2x context per MB vs FP32; fits 135M .. 14B models)
+
+quality("fast")
+include "../lib/transformer_stream.jy"
+
+pack8 cli_arg[64]
+
+fn cli_parse_int(ln)
+  v = 0
+  i = 0
+  while i < ln
+    c = u8_read(cli_arg, i)
+    if c < 48
+      return v
+    end
+    if c > 57
+      return v
+    end
+    v = v * 10 + (c - 48)
+    i = i + 1
+  end
+  return v
+end
+
+ac = argc()
+if ac < 2
+  print("Usage: jytron_llm.elf <model.gguf> [threads] [cpu_mode: 0=bal,1=eco,2=turbo] [tok_id]")
+  print(0 - 1)
+else
+  plen = argv(ts_path, 1)
+  if plen <= 0
+    print(0 - 2)
+  else
+    cpu_mode = 0
+    if ac >= 4
+      ml = argv(cli_arg, 3)
+      if ml > 0
+        cpu_mode = cli_parse_int(ml)
+      end
+    end
+    spin_b = set_cpu_mode(cpu_mode)
+    caps = cpu_caps()
+    rc = ts_open_gguf(plen)
+    print(rc)
+    if rc == 0
+      if ac >= 3
+        tl = argv(cli_arg, 2)
+        if tl > 0
+          nt_req = cli_parse_int(tl)
+          if nt_req >= 1
+            if nt_req <= 8
+              ts_st[24] = nt_req
+            end
+          end
+        end
+      end
+      tok = 1
+      if ac >= 5
+        kl = argv(cli_arg, 4)
+        if kl > 0
+          tok = cli_parse_int(kl)
+        end
+      end
+      if ac >= 6
+        el = argv(cli_arg, 5)
+        if el > 0
+          ev_opt = cli_parse_int(el)
+          if ev_opt == 1
+            ts_st[26] = 1
+            if ts_st[25] == 1
+              tmp = file_madvise(ts_mmap_meta, 0, ts_st[1], 2)
+            end
+          end
+          if ev_opt == 2
+            ts_st[26] = 0
+          end
+        end
+      end
+      n_steps = 1
+      if ac >= 7
+        sl = argv(cli_arg, 6)
+        if sl > 0
+          n_steps = cli_parse_int(sl)
+          if n_steps < 1
+            n_steps = 1
+          end
+          if n_steps > ts_st[20]
+            n_steps = ts_st[20]
+          end
+        end
+      end
+      ts_st[23] = 1
+      # Diagnostics: caps (bit0=SDOT,bit1=NEON,bit2=FP16), spin_budget, threads, avail_ram_mb,
+      #              evict_mode (1=MADV_DONTNEED/layer), max_seq_fp16_kv, d, ffn, layers, vocab
+      print(caps)
+      print(spin_b)
+      print(ts_st[24])
+      print(ts_st[27])
+      print(ts_st[26])
+      print(ts_st[20])
+      print(ts_st[9])
+      print(ts_st[10])
+      print(ts_st[13])
+      print(ts_st[15])
+      t0 = clock_ns()
+      nxt = tok
+      st_i = 0
+      while st_i < n_steps
+        nxt = ts_forward_token(nxt, st_i, 0)
+        if nxt < 0
+          st_i = n_steps
+        else
+          st_i = st_i + 1
+        end
+      end
+      dt_ms = (clock_ns() - t0) / 1000000.0
+      print(nxt)
+      print(dt_ms)
+      print(ts_top_id[0])
+      print(ts_top_id[1])
+      print(ts_top_id[2])
+      print(ts_top_id[3])
+      print(ts_top_id[4])
+      tmp = ts_close()
+    end
+  end
+end

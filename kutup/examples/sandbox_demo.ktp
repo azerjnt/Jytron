@@ -1,4 +1,4 @@
-// Kutup v1.0.0: Linux seccomp-bpf allowlist + RLIMIT_CPU zero-libc sealed ELF64
+// Kutup v2.1.0: Linux seccomp-bpf allowlist + RLIMIT_CPU zero-libc sealed ELF64
 [cap: sandbox, cpu_sec 2, @1 64B, arena 1024B]
 "sandbox ok\n" -> @1
 x: s4 = 5
