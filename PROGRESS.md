@@ -162,6 +162,32 @@
     - Honest scope note: `kutupc_self.ktp` compiles the Kutup-Core subset (`src: bytes[131072]` -> AArch64 ELF64), not the entire multi-target C compiler.
   - **Local W7 verification:** `native/jytron` (`265,696 B`, 0 warnings), `kutup/kutupc` (`396,472 B`), `kutup/kutupc_asan` (`12,229,728 B`), `/tmp/jytron_w7_asan` clean; `tests/test_kutup.py` `9/9 OK` (`3.202 s`); full `unittest discover -s tests -v` **`31/31 OK` (`46.858 s`)**.
 
+## Jytron v2.1.0 — Wave 8 Universal ARMv8.0/8.2+ Portability, Low-CPU Adaptive Spin & Real-Silicon `MADV_DONTNEED` Benchmarks
+- **Version alignment:** Bumped Jytron `2.0.0 -> 2.1.0` (`pyproject.toml`, `jytron_pkg/__init__.py`, `setup.py`, `native/jytron.c`, `tests/test_jytron.py`), matching `KUTUP_VERSION "2.1.0"`. Removed stale `v1.0.0` header comments in `kutup/kutupc.c`, `kutup/kutup_x64.h`, `kutup/kutup_arm64_ext.h`, and `kutup/examples/*.ktp`.
+- **Key Wave 8 changes:**
+  - Runtime `AT_HWCAP` (`ASIMDDP`, bit 20) dispatch across `native/jytronc.h`, `native/jytron.c`, `selfhost/jytronc.jy`, `kutup/kutup_arm64_ext.h`, and `kutup/kutupc.c` with overflow-safe ARMv8.0 `SMULL`/`SMULL2`+`SADDLP.4s` fallback (zero `SIGILL` on `hwcap=0`).
+  - Adaptive spin budget (`g_cpu_spin_budget=64`, Kutup pool `8192 -> 64`) + `cpu_caps()`, `set_cpu_mode(0=bal/64, 1=eco/0, 2=turbo/512)`, `file_madvise(meta,off,len,adv)`.
+  - `quality("fast")`-gated vectorized quantized kernels (`Q8_0`, `Q4_K`, `Q5_0`, `Q6_K`, `F16`) + `lib/transformer_stream.jy` scaling (`135M..14B`, FP16 `pack8` KV, chunked `<=4096`-row matvec, RoPE `ts_rope_c/s[256]` cache, auto `MADV_SEQUENTIAL` + per-layer/chunk `MADV_DONTNEED`/`MADV_WILLNEED`).
+  - Standalone CLI `examples/jytron_llm.jy` (`327,779 B` ARM64 ELF64, `sha256=5d74957b15f9040fd40f84d119622fc9db64ce3fb20a6676357533e92533c00d`): `<model.gguf> [threads] [cpu_mode] [tok_id] [evict: 0=auto,1=on,2=off] [n_steps]`.
+- **Real 8-core `aarch64` phone benchmarks (`bq-uni-termux`, `MemTotal=5,889,036 kB`, `MemAvailable~1.36 GiB`, `asimddp`, jobs `7891afb3` / `de99a6bc` / `e92c86fb`, `exit_code=0`):**
+  - **1-step sweep (`cpu_mode=0`, `spin=64`, `caps=7` = `SDOT|NEON|FPHP`, bit-exact `nxt`/`top5` across `1T/4T/8T`):**
+    | Model | `1T` fwd (tok/s) | `4T` fwd (tok/s) | `8T` fwd (tok/s) | vs W7 baseline |
+    |---|---|---|---|---|
+    | `SmolLM2-135M-Q4_K_M` (`100.6 MB`) | `523.1 ms` (`1.91`) | **`389.6 ms` (`2.57`)** | `446.5 ms` (`2.24`) | **`13.3×` faster** vs W7 scalar `8T` (`5,183.78 ms`) |
+    | `SmolLM2-135M-f16` (`258.3 MB`) | `865.1 ms` (`1.16`) | **`465.7 ms` (`2.15`)** | `475.4 ms` (`2.10`) | **`1.48×` faster** `1T` (vs `1,280.86 ms`), `1.25×` `8T` (vs `595.01 ms`) |
+    | `SmolLM2-360M-Q8_0` (`368.5 MB`) | `1,209.1 ms` (`0.83`) | `646.5 ms` (`1.55`) | **`637.4 ms` (`1.57`)** | **`1.11×` faster** `1T` (vs `1,343.99 ms`), `4T ev=1`: `633.4 ms` (`1.58`) |
+  - **`cpu_mode` spin sweep (`4T`, 2 steps):**
+    - `135m_q4k`: `eco(0)` `914.5 ms` (`cpu 1161.1 ms`) | **`bal(64)` `866.6 ms` (`cpu 1134.5 ms`, fastest + lowest CPU)** | `turbo(512)` `898.8 ms` (`cpu 1198.1 ms`).
+    - `360m_q8`: `eco(0)` `1284.0 ms` (`cpu 1803.9 ms`) | `bal(64)` `1290.2 ms` (`cpu 1826.9 ms`) | `turbo(512)` `1294.8 ms` (`cpu 1796.1 ms`) (~0.8% spread).
+  - **`MADV_DONTNEED` peak RSS A/B (`4T`, 4-token decode, job `de99a6bc`, `EVICT4_OK`, bit-identical `nxt`/`top5`):**
+    | Model (size) | `ev=2` (off) fwd / wall / RSS | `ev=1` (on) fwd / wall / RSS | Peak RSS Reduction |
+    |---|---|---|---|
+    | `135m_q4k` (`100.6 MB`) | `2039.9 ms` / `2168.2 ms` / `95.1 MB` | **`2034.9 ms` / `2119.0 ms` / `11.3 MB`** | **`8.4×` smaller** (`-49 ms` wall) |
+    | `135m_f16` (`258.3 MB`) | `2181.2 ms` / `2334.0 ms` / `250.4 MB` | **`2200.7 ms` / `2287.9 ms` / `11.4 MB`** | **`22.0×` smaller** (`-46 ms` wall) |
+    | `360m_q8` (`368.5 MB`) | `3101.4 ms` / `3242.9 ms` / `364.7 MB` | **`3004.0 ms` / `3092.6 ms` / `11.4 MB`** | **`32.0×` smaller** (`-150 ms` wall!) |
+  - **Self-hosted Wave 8 `jytronc_s1.elf` on real phone (job `e92c86fb`, `S1_PHONE_OK`):** `611,452 B` (`sha256=f6a677b1...`) compiled `w8_smoke.jy` -> `12,289 B` in `22.2 ms`, output **`[3, 64, 0, 512, 262144, 0, 0, 0, 0]`**; also compiled `w7/jytronc.jy` in `270.7 ms` -> `459,868 B`.
+- **Verification:** `make -C native && make -C kutup` (0 warnings, `-Werror`), `jytron 2.1.0` / `jytronc 2.1.0`, `python3 -m unittest discover -s tests -v` -> **`37/37 OK` (`52.865 s`)**.
+
 ## Honest Out-of-Environment Matrix (Cannot Execute Here)
 | Item | Status | Reason |
 |---|---|---|

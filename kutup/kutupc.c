@@ -1,11 +1,11 @@
 /*
- * Kutup v1.0.0 Compiler (pure C11, zero external libraries).
+ * Kutup v2.1.0 Compiler (pure C11, zero external libraries).
  * Multi-target: aarch64-linux (W^X zero-libc ELF64, NEON SDOT.4s, futex pool, rt-SHA256),
  *               x86_64-linux  (W^X zero-libc ELF64, CMOV, SSE2 f64, seccomp-bpf, HTTP/1.1),
  *               wasm32 / web  (compact WebAssembly + zero-dependency standalone HTML/JS),
  *               wgsl          (WebGPU WGSL fragment/compute shaders).
  *
- * Features in v1.0.0:
+ * Features in v2.1.0:
  *   - Progressive [cap: ...] seals (--seal / --report / --no-fold / --target)
  *   - Channels @0/@in (rc=9), @1/@out, @2/@err
  *   - Types: s4 ([-7..+7], rc=6), i64/u8/i32/u64 (rc=5), f32/f64 (IEEE-754), str, html_escape
@@ -3082,9 +3082,14 @@ static void emit_expr(Codegen *cg, Expr *e) {
                 break;
             }
             int chunks = va->pad_len / 16;
-            char l_lp[32], l_lp16[32];
+            char l_lp[32], l_lp16[32], l_v8[32], l_red[32], l_hw[32];
             snprintf(l_lp, sizeof(l_lp), ".dot_%d", cg->label_seq++);
             snprintf(l_lp16, sizeof(l_lp16), ".dot16_%d", cg->label_seq++);
+            snprintf(l_v8, sizeof(l_v8), ".dotv8_%d", cg->label_seq++);
+            snprintf(l_red, sizeof(l_red), ".dotr_%d", cg->label_seq++);
+            snprintf(l_hw, sizeof(l_hw), ".dhw_%d", cg->label_seq++);
+            /* Runtime AT_HWCAP_ASIMDDP dispatch: ARMv8.2+ SDOT.4s vs ARMv8.0 SMULL/SADDLP.4s */
+            ka64_emit_probe_hwcap_sdot(&cg->a, 16, l_hw);
             uint64_t m0 = emit_mark(cg);
             if (va->vec_is_const) { cg->need_ro_base = 1; ja_add_imm_any(&cg->a, 9, 19, (uint64_t)va->vec_ro_off, 15); }
             else ja_add_imm_any(&cg->a, 9, 20, va->slot_off, 15);
@@ -3095,6 +3100,7 @@ static void emit_expr(Codegen *cg, Expr *e) {
             ja_e(&cg->a, ja_dup_4s_w(1, 31));
             ja_e(&cg->a, ja_dup_4s_w(2, 31));
             ja_e(&cg->a, ja_dup_4s_w(3, 31));
+            ja_cbz(&cg->a, 16, l_v8);
             ops_since(cg, m0);
 
             int q4 = chunks / 4;
@@ -3132,6 +3138,22 @@ static void emit_expr(Codegen *cg, Expr *e) {
                 ja_cbnz(&cg->a, 11, l_lp16);
                 cg->ops_cur += ((uint64_t)cg->a.len - ml) * (uint64_t)rem;
             }
+            ja_b(&cg->a, l_red);
+            /* ARMv8.0 NEON fallback: overflow-safe int8*int8 -> int16 -> int32 (zero SIGILL) */
+            ja_label(&cg->a, l_v8);
+            ja_e(&cg->a, ja_ldr_q(4, 9, 0));
+            ja_e(&cg->a, ja_ldr_q(5, 10, 0));
+            ja_e(&cg->a, ja_smull_8h(6, 4, 5));
+            ja_e(&cg->a, ja_smull2_8h(7, 4, 5));
+            ja_e(&cg->a, ja_saddlp_4s(6, 6));
+            ja_e(&cg->a, ja_saddlp_4s(7, 7));
+            ja_e(&cg->a, ka64_add_v_4s(0, 0, 6));
+            ja_e(&cg->a, ka64_add_v_4s(1, 1, 7));
+            ja_e(&cg->a, ja_add_i(9, 9, 16));
+            ja_e(&cg->a, ja_add_i(10, 10, 16));
+            ja_e(&cg->a, ja_sub_i(11, 11, 1));
+            ja_cbnz(&cg->a, 11, l_v8);
+            ja_label(&cg->a, l_red);
             uint64_t m1 = emit_mark(cg);
             ja_e(&cg->a, ka64_add_v_4s(0, 0, 1));
             ja_e(&cg->a, ka64_add_v_4s(2, 2, 3));
@@ -4753,7 +4775,7 @@ static void compile_program(Program *prog, Codegen *cg, int no_fold) {
 
     /* Emit _start prologue */
     uint64_t m_pro = emit_mark(cg);
-    int emit_ro = 1; /* always allow v1.0.0 cold helpers (PNG/WAV/f64/net/sandbox) to emit rodata safely */
+    int emit_ro = 1; /* always allow cold helpers (PNG/WAV/f64/net/sandbox) to emit rodata safely */
     ja_emit_ro_base(&cg->a, 19);
     if (cg->arena_bytes > 0) {
         if (cg->use_mmap_arena) {
@@ -4819,7 +4841,7 @@ static void compile_program(Program *prog, Codegen *cg, int no_fold) {
     ja_e(&cg->a, JA_SVC);
     ops_since(cg, me);
 
-    /* Cold v1.0.0 runtime helpers */
+    /* Cold runtime helpers */
     if (cg->rt_sha256_enabled) emit_sha256_verify_fn(cg);
     if (cg->need_f64_print_fn) {
         size_t minus_off = ja_ro_append(&cg->a, "-", 1, 1);

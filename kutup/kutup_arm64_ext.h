@@ -919,9 +919,9 @@ static inline void ka64_emit_http_get(JyAsm *a, const Stmt *s, uint64_t dst_off,
 
 /*
  * Hybrid spin+futex persistent 8-slot clone/NEON SDOT.4s worker pool ([cap: cpu N]).
- * Key optimizations over v1.0.0:
+ * Key optimizations over v1.x:
  *   1. Adaptive threshold (pool_min, default 65536): small/medium vectors bypass futex completely!
- *   2. Bounded spin-wait (2048 YIELD cycles) on both worker epoch & parent done_epoch!
+ *   2. Bounded spin-wait (64 YIELD cycles, configurable) on both worker epoch & parent done_epoch!
  *   3. Atomic sleeping flag per slot: skips FUTEX_WAKE_PRIVATE syscall when worker is already spinning!
  *
  * Pool header (mmap'd 128 KB = 8 slots x 16 KB):
@@ -954,10 +954,59 @@ static inline uint32_t ka64_stlxr_x(int s, int t, int n) {
 }
 static inline uint32_t ka64_clrex(void) { return 0xD5033F5FU; }
 
+/* Probe Linux AT_HWCAP_ASIMDDP (bit 20) via /proc/self/auxv without libc/rodata.
+ * Stores 1 if SDOT.4s is supported, else 0 (ARMv8.0 NEON safe fallback) into dst_reg.
+ * Clobbers x0..x8, x12..x15. Preserves x9..x11, x19..x28, and sp. */
+static inline void ka64_emit_probe_hwcap_sdot(JyAsm *a, int dst_reg, const char *pfx) {
+    char l_scan[48], l_next[48], l_close[48], l_done[48];
+    snprintf(l_scan, sizeof(l_scan), "%s_sc", pfx);
+    snprintf(l_next, sizeof(l_next), "%s_nx", pfx);
+    snprintf(l_close, sizeof(l_close), "%s_cl", pfx);
+    snprintf(l_done, sizeof(l_done), "%s_dn", pfx);
+    ja_e(a, ja_sub_i(31, 31, 544));
+    ja_load_u64(a, 12, 0x65732F636F72702FULL); /* "/proc/se" */
+    ja_load_u64(a, 13, 0x00767875612F666CULL); /* "lf/auxv\0" */
+    ja_e(a, ja_str_o(12, 31, 512));
+    ja_e(a, ja_str_o(13, 31, 520));
+    ja_load_u64(a, dst_reg, 0);
+    ja_load_i64(a, 0, -100);          /* AT_FDCWD */
+    ja_e(a, ja_add_i(1, 31, 512));
+    ja_load_u64(a, 2, 0);             /* O_RDONLY */
+    ja_load_u64(a, 3, 0);
+    ja_load_u64(a, 8, 56); ja_e(a, JA_SVC);
+    ja_e(a, ja_cmp_i(0, 0)); ja_bcond(a, JA_LT, l_done);
+    ja_e(a, ja_mov(15, 0));           /* fd */
+    ja_e(a, ja_add_i(1, 31, 0));      /* sp (NOT ja_mov which encodes XZR!) */
+    ja_load_u64(a, 2, 512);
+    ja_load_u64(a, 8, 63); ja_e(a, JA_SVC); /* SYS_read */
+    ja_e(a, ja_cmp_i(0, 16)); ja_bcond(a, JA_LT, l_close);
+    ja_e(a, ja_add_i(12, 31, 0));     /* sp cursor */
+    ja_e(a, ja_add_r(13, 12, 0));     /* sp + bytes_read */
+    ja_label(a, l_scan);
+    ja_e(a, ja_add_i(14, 12, 16));
+    ja_e(a, ja_cmp_r(14, 13)); ja_bcond(a, JA_GT, l_close);
+    ja_e(a, ja_ldr_o(14, 12, 0));     /* auxv tag */
+    ja_cbz(a, 14, l_close);           /* AT_NULL */
+    ja_e(a, ja_cmp_i(14, 16)); ja_bcond(a, JA_NE, l_next);
+    ja_e(a, ja_ldr_o(14, 12, 8));     /* AT_HWCAP value */
+    ja_e(a, ja_lsr_i(14, 14, 20));
+    ja_e(a, 0x92400000U | (14U << 5) | (uint32_t)dst_reg); /* and dst_reg, x14, #1 */
+    ja_b(a, l_close);
+    ja_label(a, l_next);
+    ja_e(a, ja_add_i(12, 12, 16));
+    ja_b(a, l_scan);
+    ja_label(a, l_close);
+    ja_e(a, ja_mov(0, 15));
+    ja_load_u64(a, 8, 57); ja_e(a, JA_SVC); /* SYS_close */
+    ja_label(a, l_done);
+    ja_e(a, ja_add_i(31, 31, 544));
+}
+
 static inline void ka64_emit_futex_pool_fns(JyAsm *a, int pool_min) {
     if (pool_min <= 0) pool_min = K_DEFAULT_POOL_MIN;
 
-    /* .k_dot_slice: x1=ptr_a, x2=ptr_b, x3=start, x4=end -> x0=sum (4x unrolled NEON SDOT.4s!) */
+    /* .k_dot_slice: x1=ptr_a, x2=ptr_b, x3=start, x4=end, x24=pool -> x0=sum
+     * Runtime AT_HWCAP dispatch via [x24+0xB8]: ASIMDDP SDOT.4s vs ARMv8.0 SMULL/SADDLP.4s! */
     ja_label(a, ".k_dot_slice");
     ja_e(a, ja_add_r(1, 1, 3));
     ja_e(a, ja_add_r(2, 2, 3));
@@ -967,6 +1016,8 @@ static inline void ka64_emit_futex_pool_fns(JyAsm *a, int pool_min) {
     ja_e(a, ja_dup_4s_w(2, 31));
     ja_e(a, ja_dup_4s_w(3, 31));
     ja_load_u64(a, 0, 0);
+    ja_e(a, ja_ldr_o(6, 24, 0xB8));
+    ja_cbz(a, 6, ".kds_v8_16");
     ja_label(a, ".kds_64");
     ja_e(a, ja_cmp_i(5, 64)); ja_bcond(a, JA_LT, ".kds_16");
     ja_e(a, ja_ldr_q(4, 1, 0));  ja_e(a, ja_ldr_q(5, 2, 0));
@@ -990,6 +1041,21 @@ static inline void ka64_emit_futex_pool_fns(JyAsm *a, int pool_min) {
     ja_e(a, ja_add_i(2, 2, 16));
     ja_e(a, ja_sub_i(5, 5, 16));
     ja_b(a, ".kds_16");
+    /* ARMv8.0 NEON fallback: zero SIGILL, overflow-safe int8*int8 -> int16 -> int32 */
+    ja_label(a, ".kds_v8_16");
+    ja_e(a, ja_cmp_i(5, 16)); ja_bcond(a, JA_LT, ".kds_tail");
+    ja_e(a, ja_ldr_q(4, 1, 0));
+    ja_e(a, ja_ldr_q(5, 2, 0));
+    ja_e(a, ja_smull_8h(6, 4, 5));
+    ja_e(a, ja_smull2_8h(7, 4, 5));
+    ja_e(a, ja_saddlp_4s(6, 6));
+    ja_e(a, ja_saddlp_4s(7, 7));
+    ja_e(a, ka64_add_v_4s(0, 0, 6));
+    ja_e(a, ka64_add_v_4s(1, 1, 7));
+    ja_e(a, ja_add_i(1, 1, 16));
+    ja_e(a, ja_add_i(2, 2, 16));
+    ja_e(a, ja_sub_i(5, 5, 16));
+    ja_b(a, ".kds_v8_16");
     ja_label(a, ".kds_tail");
     ja_e(a, ka64_add_v_4s(0, 0, 1));
     ja_e(a, ka64_add_v_4s(2, 2, 3));
@@ -1044,7 +1110,7 @@ static inline void ka64_emit_futex_pool_fns(JyAsm *a, int pool_min) {
     ja_e(a, ja_mov(25, 15));
     ja_load_u64(a, 26, 0); /* last_epoch */
     ja_label(a, ".kpw_spin_init");
-    ja_load_u64(a, 27, 8192); /* spin budget */
+    ja_load_u64(a, 27, 64); /* balanced low-CPU spin budget before futex park */
     ja_label(a, ".kpw_spin");
     ja_e(a, ja_ldar_w(9, 24));
     ja_e(a, ja_cmp_r(9, 26)); ja_bcond(a, JA_NE, ".kpw_go");
@@ -1116,6 +1182,8 @@ static inline void ka64_emit_futex_pool_fns(JyAsm *a, int pool_min) {
     ja_e(a, ka64_str_w_imm(25, 24, 8));
     ja_load_u64(a, 9, (uint64_t)pool_min);
     ja_e(a, ka64_str_w_imm(9, 24, 12));
+    ka64_emit_probe_hwcap_sdot(a, 11, ".kpi_hw");
+    ja_e(a, ja_str_o(11, 24, 0xB8)); /* runtime AT_HWCAP_ASIMDDP flag (0=ARMv8.0 NEON, 1=SDOT.4s) */
     ja_load_u64(a, 26, 1);
     ja_label(a, ".kpi_sp");
     ja_e(a, ja_cmp_r(26, 25)); ja_bcond(a, JA_GE, ".kpi_ok");

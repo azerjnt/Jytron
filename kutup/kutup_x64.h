@@ -1,7 +1,7 @@
 /*
- * kutup_x64.h — Full zero-libc strict W^X x86_64-linux ELF64 backend for Kutup v1.0.0.
+ * kutup_x64.h — Full zero-libc strict W^X x86_64-linux ELF64 backend for Kutup v2.1.0.
  *
- * Implements EVERY Kutup v1.0.0 construct natively on x86_64-linux:
+ * Implements EVERY Kutup v2.1.0 construct natively on x86_64-linux:
  *   - Progressive [cap: ...], @0/@in (rc=9), @1/@out, @2/@err
  *   - i64/u8/i32/u64/s4 (-8 guard rc=6), f64/f32 (SSE2), str, html_escape
  *   - s4[N] dot product (unrolled/indexed, SSE2-ready), table[N] SoA ECS, bytes[N]

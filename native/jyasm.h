@@ -331,6 +331,26 @@ static inline uint32_t ja_fcvtns_xd(int d, int n) { return 0x9E600000U | ((uint3
 
 /* ---------------- NEON & ARMv8 Crypto SHA-256 encoders ---------------- */
 static inline uint32_t ja_add4s(int d, int n, int m) { return 0x4EA08400U | ((uint32_t)m << 16) | ((uint32_t)n << 5) | (uint32_t)d; }
+static inline uint32_t ja_addv_4s(int d, int n) { return 0x4EB1B800U | ((uint32_t)n << 5) | (uint32_t)d; }
+static inline uint32_t ja_smull_8h(int d, int n, int m) { return 0x0E20C000U | ((uint32_t)m << 16) | ((uint32_t)n << 5) | (uint32_t)d; }
+static inline uint32_t ja_smull2_8h(int d, int n, int m) { return 0x4E20C000U | ((uint32_t)m << 16) | ((uint32_t)n << 5) | (uint32_t)d; }
+static inline uint32_t ja_saddlp_4s(int d, int n) { return 0x4E602800U | ((uint32_t)n << 5) | (uint32_t)d; }
+static inline uint32_t ja_and_16b(int d, int n, int m) { return 0x4E201C00U | ((uint32_t)m << 16) | ((uint32_t)n << 5) | (uint32_t)d; }
+static inline uint32_t ja_orr_16b(int d, int n, int m) { return 0x4EA01C00U | ((uint32_t)m << 16) | ((uint32_t)n << 5) | (uint32_t)d; }
+static inline uint32_t ja_sub_16b(int d, int n, int m) { return 0x6E208400U | ((uint32_t)m << 16) | ((uint32_t)n << 5) | (uint32_t)d; }
+static inline uint32_t ja_cmtst_16b(int d, int n, int m) { return 0x4E208C00U | ((uint32_t)m << 16) | ((uint32_t)n << 5) | (uint32_t)d; }
+static inline uint32_t ja_ushr_16b(int d, int n, int shift) { return 0x6F000400U | ((uint32_t)(16 - shift) << 16) | ((uint32_t)n << 5) | (uint32_t)d; }
+static inline uint32_t ja_shl_16b(int d, int n, int shift) { return 0x4F085400U | ((uint32_t)shift << 16) | ((uint32_t)n << 5) | (uint32_t)d; }
+static inline uint32_t ja_dup_16b_w(int d, int n) { return 0x4E010C00U | ((uint32_t)n << 5) | (uint32_t)d; }
+static inline uint32_t ja_dup_2d_x(int d, int n) { return 0x4E080C00U | ((uint32_t)n << 5) | (uint32_t)d; }
+static inline uint32_t ja_movi_16b(int d, uint32_t imm8) { return 0x4F00E400U | (((imm8 >> 5) & 7U) << 16) | ((imm8 & 31U) << 5) | (uint32_t)d; }
+static inline uint32_t ja_ext_16b(int d, int n, int m, int imm4) { return 0x6E000000U | ((uint32_t)m << 16) | ((uint32_t)(imm4 & 15) << 11) | ((uint32_t)n << 5) | (uint32_t)d; }
+static inline uint32_t ja_fcvtl_4s(int d, int n) { return 0x0E217800U | ((uint32_t)n << 5) | (uint32_t)d; }
+static inline uint32_t ja_fcvtl2_4s(int d, int n) { return 0x4E217800U | ((uint32_t)n << 5) | (uint32_t)d; }
+static inline uint32_t ja_fmla_4s(int d, int n, int m) { return 0x4E20CC00U | ((uint32_t)m << 16) | ((uint32_t)n << 5) | (uint32_t)d; }
+static inline uint32_t ja_fadd_4s(int d, int n, int m) { return 0x4E20D400U | ((uint32_t)m << 16) | ((uint32_t)n << 5) | (uint32_t)d; }
+static inline uint32_t ja_ldr_w_r_s(int t, int n, int m) { return 0xB8606800U | ((uint32_t)m << 16) | ((uint32_t)n << 5) | (uint32_t)t; }
+static inline uint32_t ja_str_s_r2(int t, int n, int m) { return 0xBC206800U | ((uint32_t)m << 16) | ((uint32_t)n << 5) | (uint32_t)t; }
 static inline uint32_t ja_mov16b(int d, int n) { return 0x4EA01C00U | ((uint32_t)n << 16) | ((uint32_t)n << 5) | (uint32_t)d; }
 static inline uint32_t ja_rev32_16b(int d, int n) { return 0x6E200800U | ((uint32_t)n << 5) | (uint32_t)d; }
 static inline uint32_t ja_sha256h(int d, int n, int m) { return 0x5E004000U | ((uint32_t)m << 16) | ((uint32_t)n << 5) | (uint32_t)d; }

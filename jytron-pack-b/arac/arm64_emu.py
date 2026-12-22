@@ -171,6 +171,7 @@ class AArch64Emu:
         self.exit_code: int | None = None
         self.steps = 0
         self.wx_violations = 0
+        self.forbid_sdot = False
         self.code_words: dict[int, int] = {}
         self.entry = self._load_elf(path)
         self.pc = self.entry
@@ -179,6 +180,14 @@ class AArch64Emu:
         sp_size = 16 * 1024 * 1024
         self.mem.map(sp_base, sp_size, 3)
         self.x[31] = sp_base + sp_size - 0x1000
+
+    def set_auxv_hwcap(self, hwcap: int, forbid_sdot: bool = False):
+        self.forbid_sdot = forbid_sdot
+        sp = self.x[31] - 0x80
+        self.x[31] = sp
+        # [argc=0, argv_null=0, envp_null=0, AT_HWCAP=16, hwcap, AT_NULL=0, 0]
+        for i, val in enumerate([0, 0, 0, 16, hwcap & MASK64, 0, 0]):
+            self.mem.write_u64(sp + i * 8, val)
 
     def _load_elf(self, path: str) -> int:
         with open(path, "rb") as f:
@@ -297,8 +306,15 @@ class AArch64Emu:
         if nr == 215:  # munmap (no-op in bump-backed emulator memory)
             self._sx(0, 0)
             return False
+        if nr == 233:  # madvise (no-op advisory hint in emulator)
+            self._sx(0, 0)
+            return False
         if nr == 56:  # openat
             name = self.mem.read_cstr(self._gx(1))
+            if name == "/proc/self/auxv":
+                # Never leak host x86_64 AT_HWCAP into an emulated AArch64 binary.
+                self._sx(0, (-2) & MASK64)
+                return False
             flags = s64(self._gx(2)) & 0xFFFF
             mode = s64(self._gx(3)) & 0o777
             full = name if os.path.isabs(name) else os.path.join(self.cwd, name)
@@ -1038,6 +1054,8 @@ class AArch64Emu:
             self.v[rd][:] = bytes(tab[i] if i < 16 else 0 for i in self.v[rm])
             return
         if (w & 0xFFE0FC00) == 0x4E809400:  # sdot.4s vd, vn.16b, vm.16b
+            if self.forbid_sdot:
+                raise RuntimeError(f"SIGILL: SDOT.4s executed on ARMv8.0 CPU at pc=0x{pc:x}")
             rd, rn, rm = w & 0x1F, (w >> 5) & 0x1F, (w >> 16) & 0x1F
             acc = self._vu32(rd)
             a, b = self.v[rn], self.v[rm]
@@ -1478,6 +1496,72 @@ class AArch64Emu:
             rd, rn = w & 0x1F, (w >> 5) & 0x1F
             hs = struct.unpack_from("<4H", self.v[rn], 0)
             self._set_vu32(rd, [f16_to_f32_u32(h) for h in hs])
+            return
+        if (w & 0xFFFFFC00) == 0x4E217800:  # fcvtl2 vd.4s, vn.8h
+            rd, rn = w & 0x1F, (w >> 5) & 0x1F
+            hs = struct.unpack_from("<4H", self.v[rn], 8)
+            self._set_vu32(rd, [f16_to_f32_u32(h) for h in hs])
+            return
+        if (w & 0xFFE0FC00) == 0x0E20C000:  # smull vd.8h, vn.8b, vm.8b
+            rd, rn, rm = w & 0x1F, (w >> 5) & 0x1F, (w >> 16) & 0x1F
+            out = [(s8(self.v[rn][i]) * s8(self.v[rm][i])) & 0xFFFF for i in range(8)]
+            self.v[rd][:] = struct.pack("<8H", *out)
+            return
+        if (w & 0xFFE0FC00) == 0x4E20C000:  # smull2 vd.8h, vn.16b, vm.16b
+            rd, rn, rm = w & 0x1F, (w >> 5) & 0x1F, (w >> 16) & 0x1F
+            out = [(s8(self.v[rn][8 + i]) * s8(self.v[rm][8 + i])) & 0xFFFF for i in range(8)]
+            self.v[rd][:] = struct.pack("<8H", *out)
+            return
+        if (w & 0xFFFFFC00) == 0x4E602800:  # saddlp vd.4s, vn.8h
+            rd, rn = w & 0x1F, (w >> 5) & 0x1F
+            hs = struct.unpack_from("<8h", self.v[rn], 0)
+            self._set_vu32(rd, [(hs[2 * i] + hs[2 * i + 1]) & MASK32 for i in range(4)])
+            return
+        if (w & 0xFFE0FC00) == 0x4E201C00:  # and vd.16b, vn.16b, vm.16b
+            rd, rn, rm = w & 0x1F, (w >> 5) & 0x1F, (w >> 16) & 0x1F
+            self.v[rd][:] = bytes(self.v[rn][i] & self.v[rm][i] for i in range(16))
+            return
+        if (w & 0xFFE0FC00) == 0x4EA01C00:  # orr vd.16b, vn.16b, vm.16b
+            rd, rn, rm = w & 0x1F, (w >> 5) & 0x1F, (w >> 16) & 0x1F
+            self.v[rd][:] = bytes(self.v[rn][i] | self.v[rm][i] for i in range(16))
+            return
+        if (w & 0xFFE0FC00) == 0x6E208400:  # sub vd.16b, vn.16b, vm.16b
+            rd, rn, rm = w & 0x1F, (w >> 5) & 0x1F, (w >> 16) & 0x1F
+            self.v[rd][:] = bytes((self.v[rn][i] - self.v[rm][i]) & 0xFF for i in range(16))
+            return
+        if (w & 0xFFE0FC00) == 0x4E208C00:  # cmtst vd.16b, vn.16b, vm.16b
+            rd, rn, rm = w & 0x1F, (w >> 5) & 0x1F, (w >> 16) & 0x1F
+            self.v[rd][:] = bytes(0xFF if (self.v[rn][i] & self.v[rm][i]) else 0x00 for i in range(16))
+            return
+        if (w & 0xFFF8FC00) == 0x6F080400:  # ushr vd.16b, vn.16b, #shift
+            rd, rn = w & 0x1F, (w >> 5) & 0x1F
+            shift = 16 - ((w >> 16) & 0x7F)
+            self.v[rd][:] = bytes((self.v[rn][i] >> shift) & 0xFF for i in range(16))
+            return
+        if (w & 0xFFF8FC00) == 0x4F085400:  # shl vd.16b, vn.16b, #shift
+            rd, rn = w & 0x1F, (w >> 5) & 0x1F
+            shift = ((w >> 16) & 0x7F) - 8
+            self.v[rd][:] = bytes((self.v[rn][i] << shift) & 0xFF for i in range(16))
+            return
+        if (w & 0xFFFFFC00) == 0x4E010C00:  # dup vd.16b, wn
+            rd, rn = w & 0x1F, (w >> 5) & 0x1F
+            bval = self._gx(rn) & 0xFF
+            self.v[rd][:] = bytes([bval] * 16)
+            return
+        if (w & 0xFFFFFC00) == 0x4E080C00:  # dup vd.2d, xn
+            rd, rn = w & 0x1F, (w >> 5) & 0x1F
+            self.v[rd][:] = struct.pack("<2Q", self._gx(rn), self._gx(rn))
+            return
+        if (w & 0xFFF8FC00) == 0x4F00E400:  # movi vd.16b, #imm8
+            rd = w & 0x1F
+            imm8 = (((w >> 16) & 7) << 5) | ((w >> 5) & 31)
+            self.v[rd][:] = bytes([imm8] * 16)
+            return
+        if (w & 0xFFE08400) == 0x6E000000:  # ext vd.16b, vn.16b, vm.16b, #imm4
+            rd, rn, rm = w & 0x1F, (w >> 5) & 0x1F, (w >> 16) & 0x1F
+            imm4 = (w >> 11) & 15
+            cat = bytes(self.v[rn]) + bytes(self.v[rm])
+            self.v[rd][:] = cat[imm4:imm4 + 16]
             return
         if (w & 0xFFFFFC00) == 0x4E21D800:  # scvtf vd.4s, vn.4s
             rd, rn = w & 0x1F, (w >> 5) & 0x1F

@@ -1,4 +1,4 @@
-// Kutup v1.0.0: table[N] SoA ECS, reactive cell, frame arena rewind, tick loop, sub-band match
+// Kutup v2.1.0: table[N] SoA ECS, reactive cell, frame arena rewind, tick loop, sub-band match
 [cap: @1 256B, arena 4096B]
 units: table[4] { hp: i64, x: i64 }
 

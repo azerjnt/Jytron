@@ -1,4 +1,4 @@
-// Kutup v1.0.0: zero-libc RIFF WAV 44.1kHz 16-bit mono PCM synthesizer
+// Kutup v2.1.0: zero-libc RIFF WAV 44.1kHz 16-bit mono PCM synthesizer
 [cap: out_file("v1_tone.wav"), arena 32768B]
 snd: audio[4000]
 0..4000 | i ->

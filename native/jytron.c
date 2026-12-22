@@ -6,6 +6,10 @@
  * zero-libc ARM64 Linux ELF64 AOT compiler (`jytron build` / `jytronc`).
  */
 #define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#endif
 
 #include <ctype.h>
 #include <dirent.h>
@@ -27,12 +31,38 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__linux__) && defined(__aarch64__)
+#include <sys/auxv.h>
+#elif defined(__APPLE__) && defined(__aarch64__)
+#include <sys/types.h>
+#include <sys/sysctl.h>
+#endif
 
 #include "sha256.h"
 
-#define JYTRON_VERSION "2.0.0"
+#define JYTRON_VERSION "2.1.0"
 
 static int g_prog_argc = 0;
+static int g_cpu_spin_budget = 64;
+
+static int64_t jy_detect_cpu_caps(void) {
+    int64_t caps = 0;
+#if defined(__linux__) && defined(__aarch64__)
+    unsigned long hw = getauxval(AT_HWCAP);
+    caps |= 2; /* NEON mandatory on AArch64 */
+    if (hw & (1UL << 20)) caps |= 1; /* HWCAP_ASIMDDP (SDOT.4s) */
+    if (hw & (1UL << 9))  caps |= 4; /* HWCAP_FPHP */
+#elif defined(__APPLE__) && defined(__aarch64__)
+    caps |= 2 | 4;
+    int v = 0;
+    size_t sz = sizeof(v);
+    if (sysctlbyname("hw.optional.arm.FEAT_DotProd", &v, &sz, NULL, 0) == 0 && v) caps |= 1;
+#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    __builtin_cpu_init();
+    if (__builtin_cpu_supports("avx2")) caps |= 8;
+#endif
+    return caps;
+}
 static char **g_prog_argv = NULL;
 
 /* ---------------- Opcodes ---------------- */
@@ -269,6 +299,9 @@ static const TrSpec TR_EXPRS[] = {
     {"f16_matvec_mmap",  0, 3, 4},
     {"q5_0_matvec_mmap", 0, 3, 4},
     {"q6_k_matvec_mmap", 0, 3, 4},
+    {"file_madvise",     0, 1, 3},
+    {"cpu_caps",         0, 0, 0},
+    {"set_cpu_mode",     0, 0, 1},
     {NULL, 0, 0, 0}
 };
 
@@ -3137,6 +3170,41 @@ static void vm_run_from(VM *vm, size_t start_pc) {
                     ((int64_t *)ma->data)[1] = 0;
                     ((int64_t *)ma->data)[2] = 0;
                     vm_push(vm, val_int(0));
+                } else if (strcmp(op, "file_madvise") == 0) {
+                    ArrayBuf *ma = vm_req_arr(vm, ins->names[0], ARR_I64, "file_madvise");
+                    int64_t off = vals[0], len = vals[1], adv_id = vals[2];
+                    if (ma->len < 3) die(2, "file_madvise: meta array needs >= 3 elements");
+                    int64_t sz = ((int64_t *)ma->data)[1];
+                    int64_t addr = ((int64_t *)ma->data)[2];
+                    if (addr == 0 || sz <= 0 || off < 0 || off >= sz || len <= 0) {
+                        vm_push(vm, val_int(-1));
+                    } else {
+                        if (len > sz - off) len = sz - off;
+                        long pgl = sysconf(_SC_PAGESIZE);
+                        uintptr_t pg = (pgl > 0) ? (uintptr_t)pgl : 4096U;
+                        uintptr_t s = ((uintptr_t)addr + (uintptr_t)off) & ~(pg - 1U);
+                        uintptr_t e = ((uintptr_t)addr + (uintptr_t)off + (uintptr_t)len + pg - 1U) & ~(pg - 1U);
+                        int rc = 0;
+#ifdef MADV_SEQUENTIAL
+                        int madv = MADV_NORMAL;
+                        if (adv_id == 1) madv = MADV_RANDOM;
+                        else if (adv_id == 2) madv = MADV_SEQUENTIAL;
+                        else if (adv_id == 3) madv = MADV_WILLNEED;
+                        else if (adv_id == 4) madv = MADV_DONTNEED;
+                        rc = madvise((void *)s, (size_t)(e - s), madv);
+#else
+                        (void)s; (void)e; (void)adv_id;
+#endif
+                        vm_push(vm, val_int((int64_t)rc));
+                    }
+                } else if (strcmp(op, "cpu_caps") == 0) {
+                    vm_push(vm, val_int(jy_detect_cpu_caps()));
+                } else if (strcmp(op, "set_cpu_mode") == 0) {
+                    int64_t m = vals[0];
+                    if (m == 1) g_cpu_spin_budget = 0;
+                    else if (m == 2) g_cpu_spin_budget = 512;
+                    else g_cpu_spin_budget = 64;
+                    vm_push(vm, val_int((int64_t)g_cpu_spin_budget));
                 } else if (strcmp(op, "mmap_u8_read") == 0) {
                     ArrayBuf *ma = vm_req_arr(vm, ins->names[0], ARR_I64, "mmap_u8_read");
                     int64_t off = vals[0];

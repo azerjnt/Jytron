@@ -1,4 +1,4 @@
-// Kutup v1.0.0: zero-libc RFC 2083 PNG encoder (CRC-32 + Adler-32 + zlib stored IDAT)
+// Kutup v2.1.0: zero-libc RFC 2083 PNG encoder (CRC-32 + Adler-32 + zlib stored IDAT)
 [cap: out_file("v1_scene.png"), arena 32768B]
 img: canvas[64, 64]
 0..64 | y ->
