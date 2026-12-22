@@ -1,0 +1,99 @@
+# lib/std/str.jy - Pure-Jytron byte-string utilities over pack8 buffers
+
+pack8 std_sa[4096]
+pack8 std_sb[4096]
+
+fn str_is_digit(b)
+  if b >= 48
+    if b <= 57
+      return 1
+    end
+  end
+  return 0
+end
+
+fn str_is_space(b)
+  if b == 32
+    return 1
+  elif b == 9
+    return 1
+  elif b == 10
+    return 1
+  elif b == 13
+    return 1
+  end
+  return 0
+end
+
+fn str_to_lower_b(b)
+  if b >= 65
+    if b <= 90
+      return b + 32
+    end
+  end
+  return b
+end
+
+fn str_eq_ab(aoff, alen, boff, blen)
+  if alen != blen
+    return 0
+  end
+  i = 0
+  while i < alen
+    if (std_sa[aoff + i] & 255) != (std_sb[boff + i] & 255)
+      return 0
+    end
+    i = i + 1
+  end
+  return 1
+end
+
+fn str_find_byte_a(off, ln, needle)
+  i = 0
+  while i < ln
+    if (std_sa[off + i] & 255) == (needle & 255)
+      return i
+    end
+    i = i + 1
+  end
+  return 0 - 1
+end
+
+fn str_parse_i64_a(off, ln)
+  if ln <= 0
+    return 0
+  end
+  i = 0
+  neg = 0
+  b0 = std_sa[off] & 255
+  if b0 == 45
+    neg = 1
+    i = 1
+  elif b0 == 43
+    i = 1
+  end
+  val = 0
+  while i < ln
+    b = std_sa[off + i] & 255
+    if str_is_digit(b) == 0
+      break
+    end
+    val = val * 10 + (b - 48)
+    i = i + 1
+  end
+  if neg == 1
+    return 0 - val
+  end
+  return val
+end
+
+fn str_fnv1a_a(off, ln)
+  h = 2166136261
+  i = 0
+  while i < ln
+    h = h ^ (std_sa[off + i] & 255)
+    h = (h * 16777619) & 0xFFFFFFFF
+    i = i + 1
+  end
+  return h
+end

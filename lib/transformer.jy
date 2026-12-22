@@ -1,0 +1,603 @@
+# lib/transformer.jy - Phase 3/4: Pure-Jytron end-to-end GGUF Transformer runner
+# Zero Python, zero C11, zero libc, zero libm.
+# Supports: RMSNorm, RoPE (split-half / NeoX), optional QKV bias, GQA + KV cache,
+#           SwiGLU FFN, tied (token_embd.weight) or untied (output.weight) lm_head,
+#           F32 and F16 GGUF tensors, BPE encode/decode autoregressive generation.
+# Depends on lib/sys_ram.jy (f16_to_f64, f32_to_f64) and lib/gguf_bpe.jy (gg_buf, gg_meta, gg_eps, bpe_*).
+
+f32 tr_x[256]
+f32 tr_xb[256]
+f32 tr_q[256]
+f32 tr_k[256]
+f32 tr_v[256]
+f32 tr_att[256]
+f32 tr_gate[512]
+f32 tr_up[512]
+f32 tr_scores[64]
+f32 tr_logits[256]
+f32 tr_kcache[8192]
+f32 tr_vcache[8192]
+
+# Per-layer tensor offset table (max 4 layers x 16 slots = 64; -1 = absent)
+# Slot layout per layer:
+#   0: attn_norm.weight, 1: attn_q.weight, 2: attn_k.weight, 3: attn_v.weight,
+#   4: attn_q.bias,      5: attn_k.bias,   6: attn_v.bias,   7: attn_output.weight,
+#   8: ffn_norm.weight,  9: ffn_gate.weight, 10: ffn_up.weight, 11: ffn_down.weight
+array tr_l_off[64]
+array tr_l_typ[64]
+# Global tensors: 0:token_embd.weight, 1:output_norm.weight, 2:output.weight
+array tr_g_off[4]
+array tr_g_typ[4]
+# Runtime config: 0:max_seq, 1:rope_base_int
+array tr_cfg[4]
+
+fn tr_sqrt(x)
+  if x <= 0.0
+    return 0.0
+  end
+  # Rescale into [0.25, 4.0] by powers of 4 for fast accurate Newton-Raphson.
+  s = 1.0
+  v = x
+  while v > 4.0
+    v = v * 0.25
+    s = s * 2.0
+  end
+  while v < 0.25
+    v = v * 4.0
+    s = s * 0.5
+  end
+  y = 0.5 * (v + 1.0)
+  i = 0
+  while i < 16
+    y = 0.5 * (y + v / y)
+    i = i + 1
+  end
+  return y * s
+end
+
+fn tr_exp(x)
+  if x > 80.0
+    return tr_exp(80.0)
+  end
+  if x < 0.0 - 80.0
+    return 0.0
+  end
+  ln2 = 0.6931471805599453
+  kf = x / ln2
+  k = 0
+  if kf >= 0.0
+    k = int(kf + 0.5)
+  else
+    k = 0 - int((0.0 - kf) + 0.5)
+  end
+  r = x - float(k) * ln2
+  # Degree-10 Taylor polynomial on |r| <= ln(2)/2
+  term = 1.0
+  sum = 1.0
+  i = 1
+  while i <= 10
+    term = term * r / float(i)
+    sum = sum + term
+    i = i + 1
+  end
+  return sum * sr_pow2_f64(k)
+end
+
+fn tr_wrap_pi(x)
+  two_pi = 6.283185307179586
+  pi = 3.141592653589793
+  v = x
+  while v > pi
+    v = v - two_pi
+  end
+  while v < 0.0 - pi
+    v = v + two_pi
+  end
+  return v
+end
+
+fn tr_sin(x)
+  r = tr_wrap_pi(x)
+  r2 = r * r
+  term = r
+  sum = r
+  i = 1
+  while i <= 7
+    denom = float((2 * i) * (2 * i + 1))
+    term = (0.0 - term) * r2 / denom
+    sum = sum + term
+    i = i + 1
+  end
+  return sum
+end
+
+fn tr_cos(x)
+  r = tr_wrap_pi(x)
+  r2 = r * r
+  term = 1.0
+  sum = 1.0
+  i = 1
+  while i <= 7
+    denom = float((2 * i - 1) * (2 * i))
+    term = (0.0 - term) * r2 / denom
+    sum = sum + term
+    i = i + 1
+  end
+  return sum
+end
+
+fn tr_pow_freq(base, exp_frac)
+  # Computes base^(-exp_frac) via exp(-exp_frac * ln(base)) using binary ln approx.
+  # Uses iterative square-root reduction for ln(base): ln(b) = 2^m * ln(b^(1/2^m)).
+  if base <= 1.0
+    return 1.0
+  end
+  v = base
+  m = 0
+  while v > 1.01
+    v = tr_sqrt(v)
+    m = m + 1
+  end
+  # atanh series for ln(v): u = (v-1)/(v+1), ln(v) = 2 * (u + u^3/3 + u^5/5 + u^7/7)
+  u = (v - 1.0) / (v + 1.0)
+  u2 = u * u
+  ln_v = 2.0 * (u + u * u2 / 3.0 + u * u2 * u2 / 5.0 + u * u2 * u2 * u2 / 7.0)
+  ln_b = ln_v * sr_pow2_f64(m)
+  return tr_exp(0.0 - exp_frac * ln_b)
+end
+
+fn tr_read_w(base_off, ttype, idx)
+  if ttype == 0
+    return f32_to_f64(gg_u32(base_off + idx * 4))
+  end
+  if ttype == 1
+    p = base_off + idx * 2
+    h = u8_read(gg_buf, p) | (u8_read(gg_buf, p + 1) << 8)
+    return f16_to_f64(h)
+  end
+  return 0.0
+end
+
+fn tr_parse_uint_slice(off, ln)
+  v = 0
+  i = 0
+  if ln <= 0
+    return 0 - 1
+  end
+  while i < ln
+    c = u8_read(gg_buf, off + i)
+    if c < 48
+      return 0 - 1
+    end
+    if c > 57
+      return 0 - 1
+    end
+    v = v * 10 + (c - 48)
+    i = i + 1
+  end
+  return v
+end
+
+fn tr_bind_tensors()
+  # Indexes parsed GGUF tensors into tr_g_* and tr_l_* tables (supports up to 4 layers).
+  i = 0
+  while i < 64
+    tr_l_off[i] = 0 - 1
+    tr_l_typ[i] = 0 - 1
+    i = i + 1
+  end
+  i = 0
+  while i < 4
+    tr_g_off[i] = 0 - 1
+    tr_g_typ[i] = 0 - 1
+    i = i + 1
+  end
+  ds = gg_meta[12]
+  nt = gg_meta[1]
+  ti = 0
+  while ti < nt
+    if ti < 256
+      noff = gg_t_name_off[ti]
+      nl = gg_t_name_len[ti]
+      tt = gg_t_type[ti]
+      aoff = ds + gg_t_off[ti]
+      if str_eq(gg_buf, noff, nl, "token_embd.weight") == 1
+        tr_g_off[0] = aoff
+        tr_g_typ[0] = tt
+      end
+      if str_eq(gg_buf, noff, nl, "output_norm.weight") == 1
+        tr_g_off[1] = aoff
+        tr_g_typ[1] = tt
+      end
+      if str_eq(gg_buf, noff, nl, "output.weight") == 1
+        tr_g_off[2] = aoff
+        tr_g_typ[2] = tt
+      end
+      if nl > 5
+        if str_eq(gg_buf, noff, 4, "blk.") == 1
+          # Find dot after layer index
+          dot = 0 - 1
+          j = 4
+          while j < nl
+            if dot < 0
+              if u8_read(gg_buf, noff + j) == 46
+                dot = j
+              end
+            end
+            j = j + 1
+          end
+          if dot > 4
+            li = tr_parse_uint_slice(noff + 4, dot - 4)
+            if li >= 0
+              if li < 4
+                soff = noff + dot + 1
+                slen = nl - dot - 1
+                slot = 0 - 1
+                if str_eq(gg_buf, soff, slen, "attn_norm.weight") == 1
+                  slot = 0
+                end
+                if str_eq(gg_buf, soff, slen, "attn_q.weight") == 1
+                  slot = 1
+                end
+                if str_eq(gg_buf, soff, slen, "attn_k.weight") == 1
+                  slot = 2
+                end
+                if str_eq(gg_buf, soff, slen, "attn_v.weight") == 1
+                  slot = 3
+                end
+                if str_eq(gg_buf, soff, slen, "attn_q.bias") == 1
+                  slot = 4
+                end
+                if str_eq(gg_buf, soff, slen, "attn_k.bias") == 1
+                  slot = 5
+                end
+                if str_eq(gg_buf, soff, slen, "attn_v.bias") == 1
+                  slot = 6
+                end
+                if str_eq(gg_buf, soff, slen, "attn_output.weight") == 1
+                  slot = 7
+                end
+                if str_eq(gg_buf, soff, slen, "ffn_norm.weight") == 1
+                  slot = 8
+                end
+                if str_eq(gg_buf, soff, slen, "ffn_gate.weight") == 1
+                  slot = 9
+                end
+                if str_eq(gg_buf, soff, slen, "ffn_up.weight") == 1
+                  slot = 10
+                end
+                if str_eq(gg_buf, soff, slen, "ffn_down.weight") == 1
+                  slot = 11
+                end
+                if slot >= 0
+                  tr_l_off[li * 16 + slot] = aoff
+                  tr_l_typ[li * 16 + slot] = tt
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+    ti = ti + 1
+  end
+  # Validate required global tensors
+  if tr_g_off[0] < 0
+    return 0 - 1
+  end
+  if tr_g_off[1] < 0
+    return 0 - 1
+  end
+  return 1
+end
+
+fn tr_rmsnorm_to_xb(w_off, w_typ, d, eps)
+  ss = 0.0
+  i = 0
+  while i < d
+    v = tr_x[i]
+    ss = ss + v * v
+    i = i + 1
+  end
+  scale = 1.0 / tr_sqrt(ss / float(d) + eps)
+  i = 0
+  while i < d
+    tr_xb[i] = tr_x[i] * scale * tr_read_w(w_off, w_typ, i)
+    i = i + 1
+  end
+  return 0
+end
+
+fn tr_rmsnorm_inplace_x(w_off, w_typ, d, eps)
+  ss = 0.0
+  i = 0
+  while i < d
+    v = tr_x[i]
+    ss = ss + v * v
+    i = i + 1
+  end
+  scale = 1.0 / tr_sqrt(ss / float(d) + eps)
+  i = 0
+  while i < d
+    tr_x[i] = tr_x[i] * scale * tr_read_w(w_off, w_typ, i)
+    i = i + 1
+  end
+  return 0
+end
+
+fn tr_matvec_row(w_off, w_typ, cols, r, src_id)
+  # src_id: 0 = tr_xb, 1 = tr_att, 2 = tr_gate
+  base = r * cols
+  acc = 0.0
+  c = 0
+  while c < cols
+    wv = tr_read_w(w_off, w_typ, base + c)
+    xv = 0.0
+    if src_id == 0
+      xv = tr_xb[c]
+    end
+    if src_id == 1
+      xv = tr_att[c]
+    end
+    if src_id == 2
+      xv = tr_gate[c]
+    end
+    acc = acc + wv * xv
+    c = c + 1
+  end
+  return acc
+end
+
+fn tr_apply_rope_pair(is_k, h_off, hd, pos, rope_base)
+  half_d = hd / 2
+  i = 0
+  while i < half_d
+    freq = tr_pow_freq(rope_base, float(2 * i) / float(hd))
+    ang = float(pos) * freq
+    co = tr_cos(ang)
+    si = tr_sin(ang)
+    if is_k == 0
+      x0 = tr_q[h_off + i]
+      x1 = tr_q[h_off + i + half_d]
+      tr_q[h_off + i] = x0 * co - x1 * si
+      tr_q[h_off + i + half_d] = x0 * si + x1 * co
+    else
+      x0 = tr_k[h_off + i]
+      x1 = tr_k[h_off + i + half_d]
+      tr_k[h_off + i] = x0 * co - x1 * si
+      tr_k[h_off + i + half_d] = x0 * si + x1 * co
+    end
+    i = i + 1
+  end
+  return 0
+end
+
+fn tr_forward_token(tok_id, pos)
+  n_layers = gg_meta[3]
+  d = gg_meta[4]
+  d_ff = gg_meta[5]
+  n_heads = gg_meta[6]
+  n_kv = gg_meta[7]
+  vocab = gg_meta[14]
+  eps = gg_eps[0]
+  if eps <= 0.0
+    eps = 0.00001
+  end
+  max_seq = tr_cfg[0]
+  rope_base = float(tr_cfg[1])
+  # Validate buffer bounds before indexing global scratch/cache arrays
+  if n_layers < 0
+    return 0 - 1
+  end
+  if n_layers > 4
+    return 0 - 1
+  end
+  if d <= 0
+    return 0 - 1
+  end
+  if d > 256
+    return 0 - 1
+  end
+  if d_ff <= 0
+    return 0 - 1
+  end
+  if d_ff > 512
+    return 0 - 1
+  end
+  if n_heads <= 0
+    return 0 - 1
+  end
+  if n_kv <= 0
+    return 0 - 1
+  end
+  if n_heads > 256
+    return 0 - 1
+  end
+  if vocab <= 0
+    return 0 - 1
+  end
+  if vocab > 256
+    return 0 - 1
+  end
+  if max_seq <= 0
+    return 0 - 1
+  end
+  if pos < 0
+    return 0 - 1
+  end
+  if pos >= max_seq
+    return 0 - 1
+  end
+  if pos >= 64
+    return 0 - 1
+  end
+  hd = d / n_heads
+  kv_dim = n_kv * hd
+  kv_mul = n_heads / n_kv
+  if n_layers * max_seq * kv_dim > 8192
+    return 0 - 1
+  end
+  if rope_base <= 0.0
+    rope_base = 10000.0
+  end
+
+  # 1. Token embedding lookup
+  eoff = tr_g_off[0]
+  etyp = tr_g_typ[0]
+  i = 0
+  while i < d
+    tr_x[i] = tr_read_w(eoff, etyp, tok_id * d + i)
+    i = i + 1
+  end
+
+  # 2. Transformer layers
+  li = 0
+  while li < n_layers
+    lb = li * 16
+    tr_rmsnorm_to_xb(tr_l_off[lb + 0], tr_l_typ[lb + 0], d, eps)
+
+    # Q, K, V projections (+ optional QKV bias!)
+    r = 0
+    while r < d
+      qv = tr_matvec_row(tr_l_off[lb + 1], tr_l_typ[lb + 1], d, r, 0)
+      if tr_l_off[lb + 4] >= 0
+        qv = qv + tr_read_w(tr_l_off[lb + 4], tr_l_typ[lb + 4], r)
+      end
+      tr_q[r] = qv
+      r = r + 1
+    end
+    r = 0
+    while r < kv_dim
+      kv = tr_matvec_row(tr_l_off[lb + 2], tr_l_typ[lb + 2], d, r, 0)
+      if tr_l_off[lb + 5] >= 0
+        kv = kv + tr_read_w(tr_l_off[lb + 5], tr_l_typ[lb + 5], r)
+      end
+      tr_k[r] = kv
+      vv = tr_matvec_row(tr_l_off[lb + 3], tr_l_typ[lb + 3], d, r, 0)
+      if tr_l_off[lb + 6] >= 0
+        vv = vv + tr_read_w(tr_l_off[lb + 6], tr_l_typ[lb + 6], r)
+      end
+      tr_v[r] = vv
+      r = r + 1
+    end
+
+    # RoPE (split-half / NeoX)
+    h = 0
+    while h < n_heads
+      tr_apply_rope_pair(0, h * hd, hd, pos, rope_base)
+      h = h + 1
+    end
+    h = 0
+    while h < n_kv
+      tr_apply_rope_pair(1, h * hd, hd, pos, rope_base)
+      h = h + 1
+    end
+
+    # Store K, V in KV cache
+    cbase = (li * max_seq + pos) * kv_dim
+    i = 0
+    while i < kv_dim
+      tr_kcache[cbase + i] = tr_k[i]
+      tr_vcache[cbase + i] = tr_v[i]
+      i = i + 1
+    end
+
+    # Grouped-Query Attention + stable softmax
+    inv_sq = 1.0 / tr_sqrt(float(hd))
+    h = 0
+    while h < n_heads
+      kvh = h / kv_mul
+      qoff = h * hd
+      max_s = 0.0 - 1000000000.0
+      t = 0
+      while t <= pos
+        koff = (li * max_seq + t) * kv_dim + kvh * hd
+        sc = 0.0
+        j = 0
+        while j < hd
+          sc = sc + tr_q[qoff + j] * tr_kcache[koff + j]
+          j = j + 1
+        end
+        sc = sc * inv_sq
+        tr_scores[t] = sc
+        if sc > max_s
+          max_s = sc
+        end
+        t = t + 1
+      end
+      esum = 0.0
+      t = 0
+      while t <= pos
+        ev = tr_exp(tr_scores[t] - max_s)
+        tr_scores[t] = ev
+        esum = esum + ev
+        t = t + 1
+      end
+      j = 0
+      while j < hd
+        acc = 0.0
+        t = 0
+        while t <= pos
+          voff = (li * max_seq + t) * kv_dim + kvh * hd
+          acc = acc + (tr_scores[t] / esum) * tr_vcache[voff + j]
+          t = t + 1
+        end
+        tr_att[qoff + j] = acc
+        j = j + 1
+      end
+      h = h + 1
+    end
+
+    # Attention output projection + residual
+    r = 0
+    while r < d
+      tr_x[r] = tr_x[r] + tr_matvec_row(tr_l_off[lb + 7], tr_l_typ[lb + 7], d, r, 1)
+      r = r + 1
+    end
+
+    # FFN RMSNorm + SwiGLU + residual
+    tr_rmsnorm_to_xb(tr_l_off[lb + 8], tr_l_typ[lb + 8], d, eps)
+    r = 0
+    while r < d_ff
+      gv = tr_matvec_row(tr_l_off[lb + 9], tr_l_typ[lb + 9], d, r, 0)
+      uv = tr_matvec_row(tr_l_off[lb + 10], tr_l_typ[lb + 10], d, r, 0)
+      silu_g = gv / (1.0 + tr_exp(0.0 - gv))
+      tr_gate[r] = silu_g * uv
+      r = r + 1
+    end
+    r = 0
+    while r < d
+      tr_x[r] = tr_x[r] + tr_matvec_row(tr_l_off[lb + 11], tr_l_typ[lb + 11], d_ff, r, 2)
+      r = r + 1
+    end
+
+    li = li + 1
+  end
+
+  # 3. Final RMSNorm + tied/untied lm_head
+  tr_rmsnorm_inplace_x(tr_g_off[1], tr_g_typ[1], d, eps)
+  lm_off = tr_g_off[0]
+  lm_typ = tr_g_typ[0]
+  if tr_g_off[2] >= 0
+    lm_off = tr_g_off[2]
+    lm_typ = tr_g_typ[2]
+  end
+  v = 0
+  best = 0
+  best_val = 0.0 - 1000000000.0
+  while v < vocab
+    acc = 0.0
+    c = 0
+    while c < d
+      acc = acc + tr_read_w(lm_off, lm_typ, v * d + c) * tr_x[c]
+      c = c + 1
+    end
+    tr_logits[v] = acc
+    if acc > best_val
+      best_val = acc
+      best = v
+    end
+    v = v + 1
+  end
+  return best
+end

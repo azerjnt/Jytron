@@ -1,0 +1,156 @@
+# lib/jq4k.jy - Phase 1: JQ4K (4.500 bpw) codec & NEON SDOT-accelerated matvec
+# Exact match to jytron-pack-b/arac/export_jq4k.py:
+#   asym64: 36 bytes / 64 weights = [d_b:f16, m_eff:f16, q:32B split-half nibbles]
+#           w_hat[i] = d_b * (q_u[i] - 8) + m_eff
+#   sym32 : 18 bytes / 32 weights = [d_b:f16, q:16B split-half nibbles]
+#           w_hat[i] = d_b * (q_u[i] - 8)
+# Depends on lib/sys_ram.jy (f16_to_f64).
+# Uses module-level typed buffers so code compiles identically on VM, Stage 0, and self-hosted Jytron.
+
+pack8 jq_wbuf[65536]
+pack8 jq_xq[1024]
+pack8 jq_tmp_qs[64]
+array jq_xsum[16]
+f32 jq_xsc[16]
+f32 jq_out_f[1024]
+
+fn jq4k_asym64_row_bytes(cols)
+  return (cols / 64) * 36
+end
+
+fn jq4k_sym32_row_bytes(cols)
+  return (cols / 32) * 18
+end
+
+fn jq4k_u16_le(off)
+  return u8_read(jq_wbuf, off) | (u8_read(jq_wbuf, off + 1) << 8)
+end
+
+fn jq4k_asym64_dequant(woff, cols)
+  nb = cols / 64
+  g = 0
+  while g < nb
+    boff = woff + g * 36
+    d_b = f16_to_f64(jq4k_u16_le(boff))
+    m_eff = f16_to_f64(jq4k_u16_le(boff + 2))
+    j = 0
+    while j < 32
+      bv = u8_read(jq_wbuf, boff + 4 + j)
+      q_lo = (bv & 15) - 8
+      q_hi = ((bv >> 4) & 15) - 8
+      jq_out_f[g * 64 + j] = d_b * float(q_lo) + m_eff
+      jq_out_f[g * 64 + j + 32] = d_b * float(q_hi) + m_eff
+      j = j + 1
+    end
+    g = g + 1
+  end
+  return cols
+end
+
+fn jq4k_sym32_dequant(woff, cols)
+  nb = cols / 32
+  g = 0
+  while g < nb
+    boff = woff + g * 18
+    d_b = f16_to_f64(jq4k_u16_le(boff))
+    j = 0
+    while j < 16
+      bv = u8_read(jq_wbuf, boff + 2 + j)
+      q_lo = (bv & 15) - 8
+      q_hi = ((bv >> 4) & 15) - 8
+      jq_out_f[g * 32 + j] = d_b * float(q_lo)
+      jq_out_f[g * 32 + j + 16] = d_b * float(q_hi)
+      j = j + 1
+    end
+    g = g + 1
+  end
+  return cols
+end
+
+fn jq4k_asym64_dot_q8(woff, cols)
+  # Uses ARMv8.2 NEON SDOT.4s via dot_i8() on each 64-weight super-block.
+  nb = cols / 64
+  acc = 0.0
+  g = 0
+  while g < nb
+    boff = woff + g * 36
+    d_b = f16_to_f64(jq4k_u16_le(boff))
+    m_eff = f16_to_f64(jq4k_u16_le(boff + 2))
+    j = 0
+    while j < 32
+      bv = u8_read(jq_wbuf, boff + 4 + j)
+      q_lo = (bv & 15) - 8
+      q_hi = ((bv >> 4) & 15) - 8
+      u8_write(jq_tmp_qs, j, q_lo & 255)
+      u8_write(jq_tmp_qs, j + 32, q_hi & 255)
+      j = j + 1
+    end
+    s_dot = dot_i8(jq_tmp_qs, jq_xq, 0, g * 64, 64)
+    term = d_b * float(s_dot) + m_eff * float(jq_xsum[g])
+    acc = acc + jq_xsc[g] * term
+    g = g + 1
+  end
+  return acc
+end
+
+fn jq4k_asym64_matvec_q8(woff, rows, cols)
+  rb = jq4k_asym64_row_bytes(cols)
+  r = 0
+  while r < rows
+    jq_out_f[r] = jq4k_asym64_dot_q8(woff + r * rb, cols)
+    r = r + 1
+  end
+  return rows
+end
+
+fn jq4k_quant_x_f32_to_q8(cols)
+  # Quantizes jq_out_f[0..cols-1] into jq_xq, jq_xsum, jq_xsc (symmetric per-64 block).
+  nb = cols / 64
+  g = 0
+  while g < nb
+    amax = 0.0
+    j = 0
+    while j < 64
+      v = jq_out_f[g * 64 + j]
+      if v < 0.0
+        v = 0.0 - v
+      end
+      if v > amax
+        amax = v
+      end
+      j = j + 1
+    end
+    sc = 0.0
+    inv = 0.0
+    if amax > 0.0
+      sc = amax / 127.0
+      inv = 1.0 / sc
+    end
+    jq_xsc[g] = sc
+    sum_q = 0
+    j = 0
+    while j < 64
+      q = 0
+      if inv > 0.0
+        fv = jq_out_f[g * 64 + j] * inv
+        if fv >= 0.0
+          q = int(fv + 0.5)
+        else
+          q = 0 - int((0.0 - fv) + 0.5)
+        end
+        if q > 127
+          q = 127
+        end
+        if q < 0 - 127
+          q = 0 - 127
+        end
+      end
+      u8_write(jq_xq, g * 64 + j, q & 255)
+      sum_q = sum_q + q
+      j = j + 1
+    end
+    jq_xsum[g] = sum_q
+    g = g + 1
+  end
+  return nb
+end

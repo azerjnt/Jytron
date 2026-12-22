@@ -1,0 +1,25 @@
+[cap: @1 128B, arena 128B, ops 2048]
+
+shape Msg
+    Ping
+    Num(i64)
+    Err(i64)
+
+a: Msg = Num(42)
+b: Msg = Ping
+c: Msg = Err(-7)
+
+a ?
+    Ping: "ping\n" -> @1
+    Num(v): v * 2 -> @1
+    Err(code): code -> @1
+
+b ?
+    Ping: "ping\n" -> @1
+    Num(v): v -> @1
+    Err(code): code -> @1
+
+c ?
+    Ping: "ping\n" -> @1
+    Num(v): v -> @1
+    Err(code): code -> @1

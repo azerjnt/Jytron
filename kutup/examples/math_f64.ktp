@@ -1,0 +1,16 @@
+// Kutup v1.0.0: f64 hardware floating-point, typed scalars, str, and XSS-safe html_escape
+[cap: @1 128B, arena 1024B]
+pi: f64 = 3.1415
+r: f64 = 2.0
+area: f64 = pi * r * r
+area -> @1
+
+neg: f64 = -1.25
+neg -> @1
+
+b: u8 = 200
+b -> @1
+
+safe: str = html_escape("<script>alert(1)</script>")
+safe -> @1
+"\n" -> @1

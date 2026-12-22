@@ -1,46 +1,59 @@
 /*
  * Jytron Standalone Native Runtime & VM (C11, zero Python, zero external deps).
- * Implements the full Jytron v19 language: lexer, bytecode compiler, stack VM,
- * interactive REPL, inline `-c`, FIPS 180-4 SHA-256, and bit-exact IEEE-754
- * binary32 FMA/SDOT kernels (`kalite("kayıpsız" | "hızlı")`).
+ * Implements the full English Jytron 2.0 language: lexer, bytecode compiler,
+ * stack VM, interactive REPL, inline `-c`, FIPS 180-4 SHA-256, IEEE-754 binary32
+ * Transformer kernels (`quality("lossless" | "fast")`), and the standalone
+ * zero-libc ARM64 Linux ELF64 AOT compiler (`jytron build` / `jytronc`).
  */
 #define _POSIX_C_SOURCE 200809L
 
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <fenv.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "sha256.h"
 
-#define JYTRON_VERSION "1.0.0"
+#define JYTRON_VERSION "2.0.0"
 
-/* ---------------- Opcodes (matches jytron.py 0..42) ---------------- */
+static int g_prog_argc = 0;
+static char **g_prog_argv = NULL;
+
+/* ---------------- Opcodes ---------------- */
 enum Op {
     OP_PUSH = 0, OP_LOAD, OP_STORE, OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_VEC,
     OP_CALL, OP_PRINT, OP_NEG, OP_JMP, OP_JZ, OP_LT, OP_GT, OP_EQ, OP_LE,
     OP_GE, OP_NE, OP_RET, OP_DIM, OP_ALOAD, OP_ASTORE, OP_PDIM, OP_I8DIM,
-    OP_NOKTA4, OP_MATVEC4, OP_KATMAN4F, OP_KAT2, OP_YUKLE, OP_PRINTS, OP_PUTB,
+    OP_DOT4, OP_MATVEC4, OP_LAYER4F, OP_LAYER2, OP_LOAD_BIN, OP_PRINTS, OP_PUTB,
     OP_MATMUL4, OP_SMATVEC4, OP_TOPK, OP_MATVEC4E, OP_HDIM, OP_P8DIM,
-    OP_MATVEC8, OP_MATMUL8, OP_FDIM, OP_TR_OP, OP_TR_EXPR
+    OP_MATVEC8, OP_MATMUL8, OP_FDIM, OP_TR_OP, OP_TR_EXPR,
+    OP_MOD, OP_SHL, OP_SHR, OP_BAND, OP_BXOR, OP_BOR, OP_POP,
+    OP_STR_EQ, OP_STR_PUT
 };
 
 static const char *OP_NAMES[] = {
     "PUSH","LOAD","STORE","ADD","SUB","MUL","DIV","VEC","CALL","PRINT","NEG",
     "JMP","JZ","LT","GT","EQ","LE","GE","NE","RET","DIM","ALOAD","ASTORE",
-    "PDIM","I8DIM","NOKTA4","MATVEC4","KATMAN4F","KAT2","YUKLE","PRINTS",
+    "PDIM","I8DIM","DOT4","MATVEC4","LAYER4F","LAYER2","LOAD_BIN","PRINTS",
     "PUTB","MATMUL4","SMATVEC4","TOPK","MATVEC4E","HDIM","P8DIM","MATVEC8",
-    "MATMUL8","FDIM","TR_OP","TR_EXPR"
+    "MATMUL8","FDIM","TR_OP","TR_EXPR",
+    "MOD","SHL","SHR","BAND","BXOR","BOR","POP","STR_EQ","STR_PUT"
 };
 
 static const int8_t JY_TABLO[16] = {
@@ -60,19 +73,19 @@ static void die(int code, const char *fmt, ...) {
 
 static void *xmalloc(size_t n) {
     void *p = malloc(n ? n : 1);
-    if (!p) die(2, "bellek yetersiz (%zu bayt)", n);
+    if (!p) die(2, "out of memory (%zu bytes)", n);
     return p;
 }
 
 static void *xcalloc(size_t cnt, size_t sz) {
     void *p = calloc(cnt ? cnt : 1, sz ? sz : 1);
-    if (!p) die(2, "bellek yetersiz (%zu x %zu bayt)", cnt, sz);
+    if (!p) die(2, "out of memory (%zu x %zu bytes)", cnt, sz);
     return p;
 }
 
 static void *xrealloc(void *ptr, size_t n) {
     void *p = realloc(ptr, n ? n : 1);
-    if (!p) die(2, "bellek yetersiz (%zu bayt)", n);
+    if (!p) die(2, "out of memory (%zu bytes)", n);
     return p;
 }
 
@@ -167,26 +180,12 @@ static int64_t jy_monotonic_ns(void) {
     return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
 }
 
-static const char *tr_alias(const char *id) {
-    static const char *const pairs[][2] = {
-        {"print", "yaz"}, {"if", "eger"}, {"else", "degilse"}, {"end", "son"},
-        {"while", "tekrar"}, {"return", "don"}, {"array", "dizi"},
-        {"pack", "paket"}, {"pack8", "paket8"}, {"load", "yukle"},
-        {"half", "yarim"}, {"f32", "tek"}, {"read_bin", "dosya_oku"},
-        {"write_bin", "dosya_yaz"}, {"lin8", "dogrusal8"}, {"add_f", "topla_f"},
-        {"silu_mul", "silu_carp"}, {"quant8", "nicem8"}, {"embed8", "gom8"},
-        {"kv_write", "kv_yaz"}, {"clock_ns", "saat_ns"}
-    };
-    for (size_t i = 0; i < sizeof(pairs) / sizeof(pairs[0]); i++) {
-        if (strcmp(id, pairs[i][0]) == 0) return pairs[i][1];
-    }
-    return id;
-}
+static const char *tr_alias(const char *id) { return id; }
 
 static bool is_builtin_name(const char *id) {
     static const char *const names[] = {
-        "topla", "nokta", "uzunluk", "int", "float",
-        "matmul", "kuantla", "bayt", "boyut16", "rastgele", "hata"
+        "sum", "dot", "len", "int", "float",
+        "matmul", "quant", "bytes", "size16", "random", "error"
     };
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
         if (strcmp(id, names[i]) == 0) return true;
@@ -200,25 +199,28 @@ typedef struct {
 } TrSpec;
 
 static const TrSpec TR_STMTS[] = {
-    {"dosya_oku",     1, 1, 2},
-    {"dosya_oku_sha", 2, 1, 2},
-    {"dosya_yaz",     1, 1, 1},
-    {"kalite",        1, 0, 0},
-    {"gom8",          0, 2, 5},
+    {"read_bin",      1, 1, 2},
+    {"read_bin_sha",  2, 1, 2},
+    {"write_bin",     1, 1, 1},
+    {"quality",       1, 0, 0},
+    {"embed8",        0, 2, 5},
     {"rmsnorm",       0, 3, 4},
     {"rmsnorm_e",     0, 3, 5},
-    {"nicem8",        0, 3, 3},
-    {"dogrusal8",     0, 4, 7},
+    {"quant8",        0, 3, 3},
+    {"lin8",          0, 4, 7},
     {"rope",          0, 3, 4},
-    {"kv_yaz",        0, 4, 4},
+    {"kv_write",      0, 4, 4},
     {"gqa",           0, 5, 6},
-    {"silu_carp",     0, 2, 1},
+    {"silu_mul",      0, 2, 1},
     {"softmax",       0, 2, 1},
-    {"topla_f",       0, 2, 1},
-    {"topkf_tek",     0, 3, 2},
-    {"u8_yaz",        0, 1, 2},
-    {"u32_yaz",       0, 1, 2},
-    {"u64_yaz",       0, 1, 2},
+    {"add_f",         0, 2, 1},
+    {"topk_f",        0, 3, 2},
+    {"u8_write",      0, 1, 2},
+    {"u32_write",     0, 1, 2},
+    {"u64_write",     0, 1, 2},
+    {"buf_copy",      0, 2, 3},
+    {"buf_fill",      0, 1, 3},
+    {"chmod_exec",    0, 1, 1},
     {NULL, 0, 0, 0}
 };
 
@@ -230,11 +232,43 @@ static const TrSpec *find_tr_stmt(const char *name) {
 }
 
 static const TrSpec TR_EXPRS[] = {
-    {"argmax_f", 0, 1, 1},
-    {"saat_ns",  0, 0, 0},
-    {"u8_oku",   0, 1, 1},
-    {"u32_oku",  0, 1, 1},
-    {"u64_oku",  0, 1, 1},
+    {"argmax_f",   0, 1, 1},
+    {"clock_ns",   0, 0, 0},
+    {"u8_read",    0, 1, 1},
+    {"u32_read",   0, 1, 1},
+    {"u64_read",   0, 1, 1},
+    {"argc",       0, 0, 0},
+    {"argv",       0, 1, 1},
+    {"read_file",  0, 2, 2},
+    {"write_file", 0, 2, 2},
+    {"buf_eq",       0, 2, 3},
+    {"f64_bits",     0, 0, 1},
+    {"bits_f64",     0, 0, 1},
+    {"file_open",    0, 1, 1},
+    {"file_read_at", 0, 1, 3},
+    {"file_size",    0, 0, 1},
+    {"file_close",   0, 0, 1},
+    {"dot_i8",       0, 2, 3},
+    {"dot_i8_mt",    0, 2, 4},
+    {"dot_i8_mt_rep", 0, 2, 5},
+    {"nproc",        0, 0, 0},
+    {"arena_alloc",    0, 0, 1},
+    {"arena_mark",     0, 0, 0},
+    {"arena_reset",    0, 0, 1},
+    {"arena_cap",      0, 0, 0},
+    {"arena_u8_read",  0, 0, 1},
+    {"arena_u8_write", 0, 0, 2},
+    {"arena_i64_read", 0, 0, 1},
+    {"arena_i64_write",0, 0, 2},
+    {"file_mmap_open",   0, 2, 1},
+    {"file_mmap_close",  0, 1, 0},
+    {"mmap_u8_read",     0, 1, 1},
+    {"mmap_copy",        0, 2, 3},
+    {"q8_0_matvec_mmap", 0, 4, 4},
+    {"q4_k_matvec_mmap", 0, 3, 4},
+    {"f16_matvec_mmap",  0, 3, 4},
+    {"q5_0_matvec_mmap", 0, 3, 4},
+    {"q6_k_matvec_mmap", 0, 3, 4},
     {NULL, 0, 0, 0}
 };
 
@@ -279,7 +313,7 @@ static void toklist_push(TokList *tl, Token t) {
 static void lex_line(const char *line, TokList *out) {
     size_t raw_len = strlen(line);
     char *buf = xmalloc(raw_len + 1);
-    bool in_str = false, esc = false;
+    bool in_str = false, in_chr = false, esc = false;
     size_t cut = raw_len;
     for (size_t i = 0; i < raw_len; i++) {
         char ch = line[i];
@@ -287,8 +321,13 @@ static void lex_line(const char *line, TokList *out) {
             if (esc) esc = false;
             else if (ch == '\\') esc = true;
             else if (ch == '"') in_str = false;
+        } else if (in_chr) {
+            if (esc) esc = false;
+            else if (ch == '\\') esc = true;
+            else if (ch == '\'') in_chr = false;
         } else {
             if (ch == '"') in_str = true;
+            else if (ch == '\'') in_chr = true;
             else if (ch == '#') { cut = i; break; }
         }
     }
@@ -302,7 +341,21 @@ static void lex_line(const char *line, TokList *out) {
     while (*p) {
         while (*p && isspace((unsigned char)*p)) p++;
         if (!*p) break;
-        if (isdigit((unsigned char)*p)) {
+        if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+            p += 2;
+            char *start = p;
+            while (isxdigit((unsigned char)*p)) p++;
+            size_t n = (size_t)(p - start);
+            char *num = xmalloc(n + 1);
+            memcpy(num, start, n);
+            num[n] = '\0';
+            Token t = {0};
+            t.kind = TOK_NUM;
+            t.is_flt = false;
+            t.ival = (int64_t)strtoull(num, NULL, 16);
+            free(num);
+            toklist_push(out, t);
+        } else if (isdigit((unsigned char)*p)) {
             char *start = p;
             bool is_flt = false;
             while (isdigit((unsigned char)*p)) p++;
@@ -322,6 +375,26 @@ static void lex_line(const char *line, TokList *out) {
             else t.ival = strtoll(num, NULL, 10);
             free(num);
             toklist_push(out, t);
+        } else if (*p == '\'') {
+            p++;
+            unsigned char ch = 0;
+            if (*p == '\\' && p[1]) {
+                p++;
+                if (*p == 'n') ch = '\n';
+                else if (*p == 't') ch = '\t';
+                else if (*p == 'r') ch = '\r';
+                else if (*p == '0') ch = '\0';
+                else ch = (unsigned char)*p;
+                p++;
+            } else if (*p) {
+                ch = (unsigned char)*p++;
+            }
+            if (*p == '\'') p++;
+            Token t = {0};
+            t.kind = TOK_NUM;
+            t.is_flt = false;
+            t.ival = (int64_t)ch;
+            toklist_push(out, t);
         } else if (isalpha((unsigned char)*p) || *p == '_') {
             char *start = p;
             while (isalnum((unsigned char)*p) || *p == '_') p++;
@@ -337,12 +410,22 @@ static void lex_line(const char *line, TokList *out) {
             toklist_push(out, t);
         } else if (*p == '"') {
             p++;
-            char *start = p;
-            while (*p && *p != '"') p++;
-            size_t n = (size_t)(p - start);
-            char *st = xmalloc(n + 1);
-            memcpy(st, start, n);
-            st[n] = '\0';
+            size_t cap_s = 32, len_s = 0;
+            char *st = xmalloc(cap_s);
+            while (*p && *p != '"') {
+                char ch = *p++;
+                if (ch == '\\' && *p) {
+                    char e = *p++;
+                    if (e == 'n') ch = '\n';
+                    else if (e == 't') ch = '\t';
+                    else if (e == 'r') ch = '\r';
+                    else if (e == '0') ch = '\0';
+                    else ch = e;
+                }
+                if (len_s + 2 >= cap_s) { cap_s *= 2; st = xrealloc(st, cap_s); }
+                st[len_s++] = ch;
+            }
+            st[len_s] = '\0';
             if (*p == '"') p++;
             Token t = {0};
             t.kind = TOK_STR;
@@ -350,7 +433,8 @@ static void lex_line(const char *line, TokList *out) {
             toklist_push(out, t);
         } else {
             char sym[3] = {0};
-            if ((p[0] == '=' || p[0] == '!' || p[0] == '<' || p[0] == '>') && p[1] == '=') {
+            if (((p[0] == '=' || p[0] == '!' || p[0] == '<' || p[0] == '>') && p[1] == '=') ||
+                (p[0] == '<' && p[1] == '<') || (p[0] == '>' && p[1] == '>')) {
                 sym[0] = p[0]; sym[1] = p[1];
                 p += 2;
             } else {
@@ -384,17 +468,40 @@ typedef struct {
 typedef struct {
     char *name;
     size_t entry;
+    size_t end;
     char **params;
     size_t n_params;
 } FuncDef;
 
-typedef enum { BLK_EGER = 0, BLK_DEGILSE, BLK_TEKRAR, BLK_FN } BlockKind;
+typedef enum { BLK_IF = 0, BLK_ELSE, BLK_WHILE, BLK_FN } BlockKind;
 
 typedef struct {
     BlockKind kind;
     size_t start;
     size_t jmp_idx;
+    size_t *end_jmps;
+    size_t end_len, end_cap;
+    size_t *breaks;
+    size_t brk_len, brk_cap;
+    size_t *conts;
+    size_t cnt_len, cnt_cap;
 } Block;
+
+static void blk_push(size_t **arr, size_t *len, size_t *cap, size_t v) {
+    if (*len == *cap) {
+        *cap = *cap ? (*cap * 2) : 8;
+        *arr = xrealloc(*arr, (*cap) * sizeof(size_t));
+    }
+    (*arr)[(*len)++] = v;
+}
+
+static void block_free(Block *b) {
+    free(b->end_jmps);
+    free(b->breaks);
+    free(b->conts);
+    b->end_jmps = b->breaks = b->conts = NULL;
+    b->end_len = b->end_cap = b->brk_len = b->brk_cap = b->cnt_len = b->cnt_cap = 0;
+}
 
 typedef struct {
     Instr *code;
@@ -445,6 +552,7 @@ static void prog_free(Prog *pr) {
         free(pr->funcs[i].params);
     }
     free(pr->funcs);
+    for (size_t i = 0; i < pr->block_len; i++) block_free(&pr->blocks[i]);
     free(pr->blocks);
     memset(pr, 0, sizeof(*pr));
 }
@@ -490,7 +598,7 @@ static bool p_is_id(Token t, const char *s) {
 static bool p_expect_sym(Parser *ps, const char *s) {
     Token t = p_next(ps);
     if (!p_is_sym(t, s)) {
-        p_err(ps, "'%s' bekleniyordu, '%s' bulundu", s, t.text ? t.text : "END");
+        p_err(ps, "expected '%s', got '%s'", s, t.text ? t.text : "END");
         return false;
     }
     return true;
@@ -499,7 +607,7 @@ static bool p_expect_sym(Parser *ps, const char *s) {
 static char *p_expect_id(Parser *ps, const char *ctx) {
     Token t = p_next(ps);
     if (t.kind != TOK_ID) {
-        p_err(ps, "%s: tanimlayici bekleniyordu", ctx);
+        p_err(ps, "%s: expected identifier", ctx);
         return NULL;
     }
     return xstrdup(t.text);
@@ -511,12 +619,12 @@ static void p_expr(Parser *ps);
 static int p_args(Parser *ps, const char *closer) {
     int n = 0;
     if (!p_is_sym(p_peek(ps, 0), closer)) {
-        p_expr(ps);
+        p_cond(ps);
         if (ps->failed) return 0;
         n = 1;
         while (p_is_sym(p_peek(ps, 0), ",")) {
             p_next(ps);
-            p_expr(ps);
+            p_cond(ps);
             if (ps->failed) return 0;
             n++;
         }
@@ -538,10 +646,34 @@ static void p_atom(Parser *ps) {
     } else if (t.kind == TOK_ID) {
         if (p_is_sym(p_peek(ps, 0), "(")) {
             p_next(ps);
-            if (strcmp(t.text, "nokta4") == 0) {
-                char *w = p_expect_id(ps, "nokta4");
+            if (strcmp(t.text, "str_eq") == 0) {
+                char *buf_nm = p_expect_id(ps, "str_eq");
                 p_expect_sym(ps, ",");
-                char *x = p_expect_id(ps, "nokta4");
+                p_cond(ps);
+                p_expect_sym(ps, ",");
+                p_cond(ps);
+                p_expect_sym(ps, ",");
+                Token st = p_next(ps);
+                if (st.kind != TOK_STR) { p_err(ps, "str_eq: expected string literal"); free(buf_nm); return; }
+                p_expect_sym(ps, ")");
+                if (ps->failed) { free(buf_nm); return; }
+                Instr ins = {0}; ins.op = OP_STR_EQ; ins.s0 = buf_nm; ins.s1 = xstrdup(st.text);
+                prog_emit(ps->pr, ins);
+            } else if (strcmp(t.text, "str_put") == 0) {
+                char *buf_nm = p_expect_id(ps, "str_put");
+                p_expect_sym(ps, ",");
+                p_cond(ps);
+                p_expect_sym(ps, ",");
+                Token st = p_next(ps);
+                if (st.kind != TOK_STR) { p_err(ps, "str_put: expected string literal"); free(buf_nm); return; }
+                p_expect_sym(ps, ")");
+                if (ps->failed) { free(buf_nm); return; }
+                Instr ins = {0}; ins.op = OP_STR_PUT; ins.s0 = buf_nm; ins.s1 = xstrdup(st.text);
+                prog_emit(ps->pr, ins);
+            } else if (strcmp(t.text, "dot4") == 0) {
+                char *w = p_expect_id(ps, "dot4");
+                p_expect_sym(ps, ",");
+                char *x = p_expect_id(ps, "dot4");
                 p_expect_sym(ps, ",");
                 p_cond(ps);
                 if (p_is_sym(p_peek(ps, 0), ",")) {
@@ -559,7 +691,7 @@ static void p_atom(Parser *ps) {
                 p_expect_sym(ps, ")");
                 if (ps->failed) { free(w); free(x); return; }
                 Instr ins = {0};
-                ins.op = OP_NOKTA4;
+                ins.op = OP_DOT4;
                 ins.s0 = w; ins.s1 = x;
                 prog_emit(ps->pr, ins);
             } else {
@@ -628,17 +760,17 @@ static void p_atom(Parser *ps) {
         ins.op = OP_NEG;
         prog_emit(ps->pr, ins);
     } else {
-        p_err(ps, "beklenmeyen '%s'", t.text ? t.text : "END");
+        p_err(ps, "unexpected '%s'", t.text ? t.text : "END");
     }
 }
 
 static void p_term(Parser *ps) {
     p_atom(ps);
-    while (!ps->failed && (p_is_sym(p_peek(ps, 0), "*") || p_is_sym(p_peek(ps, 0), "/"))) {
+    while (!ps->failed && (p_is_sym(p_peek(ps, 0), "*") || p_is_sym(p_peek(ps, 0), "/") || p_is_sym(p_peek(ps, 0), "%"))) {
         Token op = p_next(ps);
         p_atom(ps);
         Instr ins = {0};
-        ins.op = (op.text[0] == '*') ? OP_MUL : OP_DIV;
+        ins.op = (op.text[0] == '*') ? OP_MUL : (op.text[0] == '/' ? OP_DIV : OP_MOD);
         prog_emit(ps->pr, ins);
     }
 }
@@ -654,8 +786,49 @@ static void p_expr(Parser *ps) {
     }
 }
 
-static void p_cond(Parser *ps) {
+static void p_shift(Parser *ps) {
     p_expr(ps);
+    while (!ps->failed && (p_is_sym(p_peek(ps, 0), "<<") || p_is_sym(p_peek(ps, 0), ">>"))) {
+        Token op = p_next(ps);
+        p_expr(ps);
+        Instr ins = {0};
+        ins.op = (op.text[0] == '<') ? OP_SHL : OP_SHR;
+        prog_emit(ps->pr, ins);
+    }
+}
+
+static void p_band(Parser *ps) {
+    p_shift(ps);
+    while (!ps->failed && p_is_sym(p_peek(ps, 0), "&")) {
+        p_next(ps);
+        p_shift(ps);
+        Instr ins = {0}; ins.op = OP_BAND;
+        prog_emit(ps->pr, ins);
+    }
+}
+
+static void p_bxor(Parser *ps) {
+    p_band(ps);
+    while (!ps->failed && p_is_sym(p_peek(ps, 0), "^")) {
+        p_next(ps);
+        p_band(ps);
+        Instr ins = {0}; ins.op = OP_BXOR;
+        prog_emit(ps->pr, ins);
+    }
+}
+
+static void p_bor(Parser *ps) {
+    p_bxor(ps);
+    while (!ps->failed && p_is_sym(p_peek(ps, 0), "|")) {
+        p_next(ps);
+        p_bxor(ps);
+        Instr ins = {0}; ins.op = OP_BOR;
+        prog_emit(ps->pr, ins);
+    }
+}
+
+static void p_cond(Parser *ps) {
+    p_bor(ps);
     if (ps->failed) return;
     Token t = p_peek(ps, 0);
     if (t.kind == TOK_SYM && t.text) {
@@ -668,7 +841,7 @@ static void p_cond(Parser *ps) {
         else if (strcmp(t.text, "!=") == 0) cmp = OP_NE;
         if (cmp != OP_PUSH) {
             p_next(ps);
-            p_expr(ps);
+            p_bor(ps);
             Instr ins = {0};
             ins.op = cmp;
             prog_emit(ps->pr, ins);
@@ -716,7 +889,7 @@ static void parse_dim(Parser *ps, enum Op op, int64_t max_n, int64_t mult, const
     Token nt = p_next(ps);
     if (nt.kind != TOK_NUM || nt.is_flt || nt.ival <= 0 || nt.ival > max_n || (mult > 1 && (nt.ival % mult) != 0)) {
         free(name);
-        p_err(ps, "%s ad[N]: gecersiz boyut", label);
+        p_err(ps, "%s name[N]: invalid size", label);
         return;
     }
     p_expect_sym(ps, "]");
@@ -733,51 +906,101 @@ static bool parse_statement(Parser *ps) {
     Token nxt = p_peek(ps, 1);
     Prog *pr = ps->pr;
 
-    if (p_is_id(t, "eger")) {
+    if (p_is_id(t, "if")) {
         p_next(ps);
         p_cond(ps);
         Instr jz = {0}; jz.op = OP_JZ;
         size_t j = prog_emit(pr, jz);
-        push_block(pr, (Block){BLK_EGER, 0, j});
-    } else if (p_is_id(t, "tekrar")) {
+        Block b = {0}; b.kind = BLK_IF; b.jmp_idx = j;
+        push_block(pr, b);
+    } else if (p_is_id(t, "elif")) {
+        p_next(ps);
+        if (pr->block_len == 0 || pr->blocks[pr->block_len - 1].kind != BLK_IF) {
+            p_err(ps, "elif without matching if");
+            return false;
+        }
+        Block *bp = &pr->blocks[pr->block_len - 1];
+        Instr jmp = {0}; jmp.op = OP_JMP;
+        size_t je = prog_emit(pr, jmp);
+        blk_push(&bp->end_jmps, &bp->end_len, &bp->end_cap, je);
+        prog_patch(pr, bp->jmp_idx);
+        p_cond(ps);
+        Instr jz = {0}; jz.op = OP_JZ;
+        bp->jmp_idx = prog_emit(pr, jz);
+    } else if (p_is_id(t, "while")) {
         p_next(ps);
         size_t start = pr->code_len;
         p_cond(ps);
         Instr jz = {0}; jz.op = OP_JZ;
         size_t j = prog_emit(pr, jz);
-        push_block(pr, (Block){BLK_TEKRAR, start, j});
-    } else if (p_is_id(t, "degilse")) {
+        Block b = {0}; b.kind = BLK_WHILE; b.start = start; b.jmp_idx = j;
+        push_block(pr, b);
+    } else if (p_is_id(t, "break")) {
         p_next(ps);
-        if (pr->block_len == 0 || pr->blocks[pr->block_len - 1].kind != BLK_EGER) {
-            p_err(ps, "degilse icin eger yok");
+        int wi = (int)pr->block_len - 1;
+        while (wi >= 0 && pr->blocks[wi].kind != BLK_WHILE) {
+            if (pr->blocks[wi].kind == BLK_FN) { wi = -1; break; }
+            wi--;
+        }
+        if (wi < 0) {
+            p_err(ps, "break outside of while loop");
+            return false;
+        }
+        Instr jmp = {0}; jmp.op = OP_JMP;
+        size_t jb = prog_emit(pr, jmp);
+        blk_push(&pr->blocks[wi].breaks, &pr->blocks[wi].brk_len, &pr->blocks[wi].brk_cap, jb);
+    } else if (p_is_id(t, "continue")) {
+        p_next(ps);
+        int wi = (int)pr->block_len - 1;
+        while (wi >= 0 && pr->blocks[wi].kind != BLK_WHILE) {
+            if (pr->blocks[wi].kind == BLK_FN) { wi = -1; break; }
+            wi--;
+        }
+        if (wi < 0) {
+            p_err(ps, "continue outside of while loop");
+            return false;
+        }
+        Instr jmp = {0}; jmp.op = OP_JMP; jmp.ival = (int64_t)pr->blocks[wi].start;
+        prog_emit(pr, jmp);
+    } else if (p_is_id(t, "else")) {
+        p_next(ps);
+        if (pr->block_len == 0 || pr->blocks[pr->block_len - 1].kind != BLK_IF) {
+            p_err(ps, "else without matching if");
             return false;
         }
         Block b = pr->blocks[--pr->block_len];
         Instr jmp = {0}; jmp.op = OP_JMP;
         size_t j2 = prog_emit(pr, jmp);
         prog_patch(pr, b.jmp_idx);
-        push_block(pr, (Block){BLK_DEGILSE, 0, j2});
-    } else if (p_is_id(t, "son")) {
+        Block eb = {0}; eb.kind = BLK_ELSE; eb.jmp_idx = j2;
+        eb.end_jmps = b.end_jmps; eb.end_len = b.end_len; eb.end_cap = b.end_cap;
+        free(b.breaks); free(b.conts);
+        push_block(pr, eb);
+    } else if (p_is_id(t, "end")) {
         p_next(ps);
         if (pr->block_len == 0) {
-            p_err(ps, "son icin acik blok yok");
+            p_err(ps, "end without open block");
             return false;
         }
         Block b = pr->blocks[--pr->block_len];
         if (b.kind == BLK_FN) {
             Instr z = {0}; z.op = OP_PUSH; prog_emit(pr, z);
             Instr r = {0}; r.op = OP_RET; prog_emit(pr, r);
+            if (pr->func_len > 0) pr->funcs[pr->func_len - 1].end = pr->code_len;
             prog_patch(pr, b.jmp_idx);
-        } else if (b.kind == BLK_TEKRAR) {
+        } else if (b.kind == BLK_WHILE) {
             Instr jmp = {0}; jmp.op = OP_JMP; jmp.ival = (int64_t)b.start;
             prog_emit(pr, jmp);
             prog_patch(pr, b.jmp_idx);
+            for (size_t bi = 0; bi < b.brk_len; bi++) prog_patch(pr, b.breaks[bi]);
         } else {
             prog_patch(pr, b.jmp_idx);
+            for (size_t ei = 0; ei < b.end_len; ei++) prog_patch(pr, b.end_jmps[ei]);
         }
+        block_free(&b);
     } else if (p_is_id(t, "fn")) {
         if (pr->block_len != 0) {
-            p_err(ps, "fn tanimlari en ust duzeyde olmali");
+            p_err(ps, "fn definitions must be at top level");
             return false;
         }
         p_next(ps);
@@ -831,9 +1054,10 @@ static bool parse_statement(Parser *ps) {
             pr->func_cap = pr->func_cap ? pr->func_cap * 2 : 16;
             pr->funcs = xrealloc(pr->funcs, pr->func_cap * sizeof(FuncDef));
         }
-        pr->funcs[pr->func_len++] = (FuncDef){fname, pr->code_len, params, np};
-        push_block(pr, (Block){BLK_FN, 0, j});
-    } else if (p_is_id(t, "don")) {
+        pr->funcs[pr->func_len++] = (FuncDef){fname, pr->code_len, pr->code_len, params, np};
+        Block fb = {0}; fb.kind = BLK_FN; fb.jmp_idx = j;
+        push_block(pr, fb);
+    } else if (p_is_id(t, "return")) {
         p_next(ps);
         bool in_fn = false;
         for (size_t i = 0; i < pr->block_len; i++) {
@@ -844,12 +1068,12 @@ static bool parse_statement(Parser *ps) {
             return false;
         }
         if (p_peek(ps, 0).kind == TOK_END) {
-            p_err(ps, "don: ifade bekleniyordu");
+            p_err(ps, "return: expected expression");
             return false;
         }
         p_cond(ps);
         Instr r = {0}; r.op = OP_RET; prog_emit(pr, r);
-    } else if (p_is_id(t, "yaz") && p_is_sym(nxt, "(") && p_peek(ps, 2).kind == TOK_STR) {
+    } else if (p_is_id(t, "print") && p_is_sym(nxt, "(") && p_peek(ps, 2).kind == TOK_STR) {
         p_next(ps); p_next(ps);
         Token st = p_next(ps);
         p_expect_sym(ps, ")");
@@ -861,7 +1085,7 @@ static bool parse_statement(Parser *ps) {
             Instr ins = {0}; ins.op = OP_PRINTS; ins.s0 = s;
             prog_emit(pr, ins);
         }
-    } else if (p_is_id(t, "yaz") && p_is_sym(nxt, "(")) {
+    } else if (p_is_id(t, "print") && p_is_sym(nxt, "(")) {
         p_next(ps); p_next(ps);
         p_cond(ps);
         p_expect_sym(ps, ")");
@@ -871,34 +1095,34 @@ static bool parse_statement(Parser *ps) {
         p_cond(ps);
         p_expect_sym(ps, ")");
         Instr ins = {0}; ins.op = OP_PUTB; prog_emit(pr, ins);
-    } else if (p_is_id(t, "nicemle4f") && p_is_sym(nxt, "(")) {
-        emit_names_instr(ps, OP_KAT2, 3, 0, 1);
-    } else if (p_is_id(t, "cikti4f") && p_is_sym(nxt, "(")) {
-        emit_names_instr(ps, OP_KAT2, 4, 16, 1);
-    } else if (p_is_id(t, "katman4f") && p_is_sym(nxt, "(")) {
-        emit_names_instr(ps, OP_KATMAN4F, 4, 0, 1);
-    } else if (p_is_id(t, "yukle") && p_is_sym(nxt, "(")) {
+    } else if (p_is_id(t, "quant4f") && p_is_sym(nxt, "(")) {
+        emit_names_instr(ps, OP_LAYER2, 3, 0, 1);
+    } else if (p_is_id(t, "out4f") && p_is_sym(nxt, "(")) {
+        emit_names_instr(ps, OP_LAYER2, 4, 16, 1);
+    } else if (p_is_id(t, "layer4f") && p_is_sym(nxt, "(")) {
+        emit_names_instr(ps, OP_LAYER4F, 4, 0, 1);
+    } else if (p_is_id(t, "load") && p_is_sym(nxt, "(")) {
         p_next(ps); p_next(ps);
         Token ft = p_next(ps);
         p_expect_sym(ps, ",");
         Token ht = p_next(ps);
         if (ft.kind != TOK_STR || ht.kind != TOK_STR) {
-            p_err(ps, "yukle: dosya adi ve hash dizgi olmali");
+            p_err(ps, "load: file path and hash must be strings");
             return false;
         }
         Instr ins = {0};
-        ins.op = OP_YUKLE;
+        ins.op = OP_LOAD_BIN;
         ins.s0 = xstrdup(ft.text);
         ins.s1 = xstrdup(ht.text);
         while (p_is_sym(p_peek(ps, 0), ",")) {
             p_next(ps);
-            char *nm = p_expect_id(ps, "yukle");
+            char *nm = p_expect_id(ps, "load");
             if (ps->failed) break;
             ins.names = xrealloc(ins.names, (ins.n_names + 1) * sizeof(char *));
             ins.names[ins.n_names++] = nm;
         }
         p_expect_sym(ps, ")");
-        if (ins.n_names == 0) p_err(ps, "yukle: en az bir hedef gerekli");
+        if (ins.n_names == 0) p_err(ps, "load: at least one target buffer is required");
         if (ps->failed) {
             free(ins.s0); free(ins.s1);
             for (size_t i = 0; i < ins.n_names; i++) free(ins.names[i]);
@@ -973,18 +1197,18 @@ static bool parse_statement(Parser *ps) {
         else { Instr one = {0}; one.op = OP_PUSH; one.ival = 1; prog_emit(pr, one); }
         p_expect_sym(ps, ")");
         prog_emit(pr, ins);
-    } else if (p_is_id(t, "paket8")) {
-        parse_dim(ps, OP_P8DIM, 200000000LL, 16, "paket8");
-    } else if (p_is_id(t, "tek")) {
-        parse_dim(ps, OP_FDIM, 200000000LL, 1, "tek");
-    } else if (p_is_id(t, "paket")) {
-        parse_dim(ps, OP_PDIM, 100000000LL, 1, "paket");
+    } else if (p_is_id(t, "pack8")) {
+        parse_dim(ps, OP_P8DIM, 200000000LL, 16, "pack8");
+    } else if (p_is_id(t, "f32")) {
+        parse_dim(ps, OP_FDIM, 200000000LL, 1, "f32");
+    } else if (p_is_id(t, "pack")) {
+        parse_dim(ps, OP_PDIM, 100000000LL, 1, "pack");
     } else if (p_is_id(t, "int8")) {
         parse_dim(ps, OP_I8DIM, 100000000LL, 16, "int8");
-    } else if (p_is_id(t, "yarim")) {
-        parse_dim(ps, OP_HDIM, 100000000LL, 1, "yarim");
-    } else if (p_is_id(t, "dizi")) {
-        parse_dim(ps, OP_DIM, 1000000LL, 1, "dizi");
+    } else if (p_is_id(t, "half")) {
+        parse_dim(ps, OP_HDIM, 100000000LL, 1, "half");
+    } else if (p_is_id(t, "array")) {
+        parse_dim(ps, OP_DIM, 1000000LL, 1, "array");
     } else if (t.kind == TOK_ID && p_is_sym(nxt, "(") && find_tr_stmt(t.text)) {
         const TrSpec *sp = find_tr_stmt(t.text);
         p_next(ps); p_next(ps);
@@ -996,7 +1220,7 @@ static bool parse_statement(Parser *ps) {
         for (int j = 0; j < sp->n_str; j++) {
             if (j) p_expect_sym(ps, ",");
             Token st = p_next(ps);
-            if (st.kind != TOK_STR) { p_err(ps, "%s: dizgi argumani bekleniyordu", t.text); return false; }
+            if (st.kind != TOK_STR) { p_err(ps, "%s: expected string argument", t.text); return false; }
             strs[j] = xstrdup(st.text);
         }
         if (sp->n_str > 0) ins.s1 = strs[0];
@@ -1040,6 +1264,12 @@ static bool parse_statement(Parser *ps) {
         if (ps->failed) { free(name); return false; }
         Instr ins = {0}; ins.op = OP_STORE; ins.s0 = name;
         prog_emit(pr, ins);
+    } else if (t.kind == TOK_ID && p_is_sym(nxt, "(")) {
+        /* Bare function or expression-intrinsic call statement (discards return value). */
+        p_atom(ps);
+        if (ps->failed) return false;
+        Instr pop_ins = {0}; pop_ins.op = OP_POP;
+        prog_emit(pr, pop_ins);
     } else if (pr->repl_mode && pr->block_len == 0) {
         /* Convenience in interactive REPL: allow evaluating bare expressions */
         p_cond(ps);
@@ -1047,14 +1277,14 @@ static bool parse_statement(Parser *ps) {
             Instr prn = {0}; prn.op = OP_PRINT; prog_emit(pr, prn);
             return true;
         }
-        p_err(ps, "anlasilmayan ifade");
+        p_err(ps, "unrecognized statement or expression");
         return false;
     } else {
-        p_err(ps, "anlasilmayan ifade");
+        p_err(ps, "unrecognized statement or expression");
         return false;
     }
     if (!ps->failed && p_peek(ps, 0).kind != TOK_END) {
-        p_err(ps, "beklenmeyen '%s'", p_peek(ps, 0).text ? p_peek(ps, 0).text : "TOK");
+        p_err(ps, "unexpected '%s'", p_peek(ps, 0).text ? p_peek(ps, 0).text : "TOK");
         return false;
     }
     return !ps->failed;
@@ -1108,13 +1338,13 @@ static void val_release(Val x) {
 static double val_as_dbl(Val x) {
     if (x.kind == VAL_INT) return (double)x.i;
     if (x.kind == VAL_FLT) return x.f;
-    die(2, "sayisal deger bekleniyordu");
+    die(2, "expected numeric value");
     return 0.0;
 }
 
 static int64_t val_as_i64(Val x) {
     if (x.kind == VAL_INT) return x.i;
-    die(2, "tam sayi bekleniyordu");
+    die(2, "expected integer value");
     return 0;
 }
 
@@ -1199,12 +1429,15 @@ typedef struct {
     size_t fr_len, fr_cap;
     ArrayBuf *arrs;
     size_t arr_len, arr_cap;
-    int kalite; /* 1 = kayipsiz (default), 0 = hizli */
+    int quality; /* 1 = lossless (default), 0 = fast */
     /* Metrics */
     uint64_t m_w_read, m_w_skip, m_s_read, m_s_skip, m_a_read, m_a_write;
     uint64_t m_mac, m_mac_skip, m_nz, m_tot;
     KernelCall *kcalls;
     size_t kc_len, kc_cap;
+    uint8_t *dyn_arena;
+    size_t dyn_arena_cap;
+    size_t dyn_arena_cur;
 } VM;
 
 static void vm_bump(VM *vm, const char *name) {
@@ -1230,7 +1463,7 @@ static void vm_push(VM *vm, Val v) {
 }
 
 static Val vm_pop(VM *vm) {
-    if (vm->st_len == 0) die(2, "yigin bos");
+    if (vm->st_len == 0) die(2, "stack underflow");
     return vm->st[--vm->st_len];
 }
 
@@ -1269,50 +1502,62 @@ static void vm_alloc_arr(VM *vm, const char *name, ArrKind kind, int64_t len) {
 
 static ArrayBuf *vm_req_arr(VM *vm, const char *name, ArrKind kind, const char *ctx) {
     ArrayBuf *a = vm_find_arr(vm, name);
-    if (!a || a->kind != kind) die(2, "%s: gecersiz tampon '%s'", ctx, name);
+    if (!a || a->kind != kind) die(2, "%s: invalid buffer '%s'", ctx, name);
     return a;
 }
 
 /* ---------------- Binary / File Helpers ---------------- */
 static void read_exact_at(const char *path, uint8_t *dst, size_t n_bytes, int64_t off, int rc_open, int rc_short) {
-    if (off < 0) die(rc_open, "negatif dosya ofseti");
+    if (off < 0) die(rc_open, "negative file offset");
     FILE *f = fopen(path, "rb");
-    if (!f) die(rc_open, "dosya acilamadi: %s", path);
+    if (!f) die(rc_open, "cannot open file: %s", path);
     if (off > 0 && fseeko(f, (off_t)off, SEEK_SET) != 0) {
         fclose(f);
-        die(rc_open, "seek hatasi: %s", path);
+        die(rc_open, "seek error: %s", path);
     }
     size_t got = 0;
     while (got < n_bytes) {
         size_t r = fread(dst + got, 1, n_bytes - got, f);
         if (r == 0) {
-            if (ferror(f)) { fclose(f); die(rc_open, "okuma hatasi: %s", path); }
+            if (ferror(f)) { fclose(f); die(rc_open, "read error: %s", path); }
             break;
         }
         got += r;
     }
     fclose(f);
-    if (got < n_bytes) die(rc_short, "dosya kisa: %s (%zu < %zu)", path, got, n_bytes);
+    if (got < n_bytes) die(rc_short, "short read: %s (%zu < %zu)", path, got, n_bytes);
 }
 
 static void write_all_file(const char *path, const uint8_t *src, size_t n_bytes) {
     FILE *f = fopen(path, "wb");
-    if (!f) die(2, "dosya yazilamadi: %s", path);
+    if (!f) die(2, "cannot write file: %s", path);
     if (n_bytes > 0 && fwrite(src, 1, n_bytes, f) != n_bytes) {
         fclose(f);
-        die(2, "yazma hatasi: %s", path);
+        die(2, "write error: %s", path);
     }
-    if (fclose(f) != 0) die(2, "kapatma hatasi: %s", path);
+    if (fclose(f) != 0) die(2, "close error: %s", path);
 }
 
 /* ---------------- Numeric / AI Kernels ---------------- */
 static int64_t idiv_i64(int64_t a, int64_t b) {
-    if (b == 0) die(2, "sifira bolme");
+    if (b == 0) die(2, "division by zero");
     if (a == INT64_MIN && b == -1) return INT64_MIN;
     return a / b;
 }
 
+static int64_t imod_i64(int64_t a, int64_t b) {
+    if (b == 0) die(2, "division by zero");
+    if (a == INT64_MIN && b == -1) return 0;
+    return a % b;
+}
+
 static Val scalar_op(enum Op op, Val a, Val b) {
+    if (op == OP_MOD) return val_int(imod_i64(val_as_i64(a), val_as_i64(b)));
+    if (op == OP_SHL) return val_int((int64_t)((uint64_t)val_as_i64(a) << (val_as_i64(b) & 63)));
+    if (op == OP_SHR) return val_int((int64_t)((uint64_t)val_as_i64(a) >> (val_as_i64(b) & 63)));
+    if (op == OP_BAND) return val_int(val_as_i64(a) & val_as_i64(b));
+    if (op == OP_BXOR) return val_int(val_as_i64(a) ^ val_as_i64(b));
+    if (op == OP_BOR) return val_int(val_as_i64(a) | val_as_i64(b));
     if (a.kind == VAL_INT && b.kind == VAL_INT) {
         if (op == OP_ADD) return val_int((int64_t)((uint64_t)a.i + (uint64_t)b.i));
         if (op == OP_SUB) return val_int((int64_t)((uint64_t)a.i - (uint64_t)b.i));
@@ -1324,16 +1569,16 @@ static Val scalar_op(enum Op op, Val a, Val b) {
     if (op == OP_SUB) return val_flt(da - db);
     if (op == OP_MUL) return val_flt(da * db);
     if (op == OP_DIV) {
-        if (db == 0.0) die(2, "sifira bolme");
+        if (db == 0.0) die(2, "division by zero");
         return val_flt(da / db);
     }
-    die(2, "bilinmeyen op");
+    die(2, "unknown op");
     return val_int(0);
 }
 
 static Val bc_op(enum Op op, Val a, Val b) {
     if (a.kind == VAL_VEC && b.kind == VAL_VEC) {
-        if (a.v->len != b.v->len) die(2, "vektor boyutlari uyusmuyor");
+        if (a.v->len != b.v->len) die(2, "vector length mismatch");
         Vec *o = vec_new(a.v->len);
         for (size_t i = 0; i < a.v->len; i++) o->data[i] = bc_op(op, a.v->data[i], b.v->data[i]);
         return val_vec(o);
@@ -1612,7 +1857,7 @@ static void vm_prezero_globals(VM *vm, size_t start_pc) {
 }
 
 static void vm_exec_builtin(VM *vm, const char *name, Val *args, int nargs) {
-    if (strcmp(name, "topla") == 0 && nargs == 1 && args[0].kind == VAL_VEC) {
+    if (strcmp(name, "sum") == 0 && nargs == 1 && args[0].kind == VAL_VEC) {
         bool any_flt = false;
         int64_t si = 0; double sd = 0.0;
         for (size_t i = 0; i < args[0].v->len; i++) {
@@ -1623,11 +1868,11 @@ static void vm_exec_builtin(VM *vm, const char *name, Val *args, int nargs) {
             } else if (e.kind == VAL_INT) {
                 if (any_flt) sd += (double)e.i;
                 else si += e.i;
-            } else die(2, "topla: sayisal vektor bekleniyordu");
+            } else die(2, "sum: expected numeric vector");
         }
         vm_push(vm, any_flt ? val_flt(sd) : val_int(si));
-    } else if (strcmp(name, "nokta") == 0 && nargs == 2 && args[0].kind == VAL_VEC && args[1].kind == VAL_VEC) {
-        if (args[0].v->len != args[1].v->len) die(2, "vektor boyutlari uyusmuyor");
+    } else if (strcmp(name, "dot") == 0 && nargs == 2 && args[0].kind == VAL_VEC && args[1].kind == VAL_VEC) {
+        if (args[0].v->len != args[1].v->len) die(2, "vector length mismatch");
         bool any_flt = false;
         int64_t si = 0; double sd = 0.0;
         for (size_t i = 0; i < args[0].v->len; i++) {
@@ -1641,22 +1886,22 @@ static void vm_exec_builtin(VM *vm, const char *name, Val *args, int nargs) {
             }
         }
         vm_push(vm, any_flt ? val_flt(sd) : val_int(si));
-    } else if (strcmp(name, "uzunluk") == 0 && nargs == 1 && args[0].kind == VAL_VEC) {
+    } else if (strcmp(name, "len") == 0 && nargs == 1 && args[0].kind == VAL_VEC) {
         vm_push(vm, val_int((int64_t)args[0].v->len));
     } else if (strcmp(name, "int") == 0 && nargs == 1) {
         vm_push(vm, val_int(args[0].kind == VAL_INT ? args[0].i : (int64_t)val_as_dbl(args[0])));
     } else if (strcmp(name, "float") == 0 && nargs == 1) {
         vm_push(vm, val_flt(val_as_dbl(args[0])));
     } else {
-        die(2, "'%s' yerlesik islevi desteklenmiyor veya yanlis arguman sayisi (%d)", name, nargs);
+        die(2, "built-in '%s' is unsupported or called with wrong argument count (%d)", name, nargs);
     }
 }
 
-static void vm_exec_yukle(VM *vm, const Instr *ins) {
-    if (!jy_is_hex64(ins->s1)) die(2, "yukle: hash 64 haneli kucuk harf sha256 olmali");
+static void vm_exec_load(VM *vm, const Instr *ins) {
+    if (!jy_is_hex64(ins->s1)) die(2, "load: hash must be 64 lowercase hex sha256 digits");
     for (size_t i = 0; i < ins->n_names; i++) {
         for (size_t j = i + 1; j < ins->n_names; j++) {
-            if (strcmp(ins->names[i], ins->names[j]) == 0) die(2, "yukle: ayni hedef iki kez yazilmis");
+            if (strcmp(ins->names[i], ins->names[j]) == 0) die(2, "load: duplicate target buffer");
         }
     }
     size_t *sizes = xcalloc(ins->n_names, sizeof(size_t));
@@ -1664,7 +1909,7 @@ static void vm_exec_yukle(VM *vm, const Instr *ins) {
     size_t total = 0;
     for (size_t i = 0; i < ins->n_names; i++) {
         ArrayBuf *a = vm_find_arr(vm, ins->names[i]);
-        if (!a || a->kind == ARR_I8 || a->kind == ARR_F32) die(2, "yukle: gecersiz hedef '%s'", ins->names[i]);
+        if (!a || a->kind == ARR_I8 || a->kind == ARR_F32) die(2, "load: invalid target '%s'", ins->names[i]);
         dsts[i] = a;
         if (a->kind == ARR_PAK || a->kind == ARR_PAK8) sizes[i] = a->nbytes;
         else if (a->kind == ARR_HALF) sizes[i] = (size_t)a->len * 2;
@@ -1672,7 +1917,7 @@ static void vm_exec_yukle(VM *vm, const Instr *ins) {
         total += sizes[i];
     }
     FILE *f = fopen(ins->s0, "rb");
-    if (!f) die(4, "yukle: dosya acilamadi: %s", ins->s0);
+    if (!f) die(4, "load: cannot open file: %s", ins->s0);
     uint8_t *buf = xmalloc(total + 1);
     size_t got = 0;
     while (got < total + 1) {
@@ -1681,10 +1926,10 @@ static void vm_exec_yukle(VM *vm, const Instr *ins) {
         got += r;
     }
     fclose(f);
-    if (got != total) die(5, "yukle: boyut uyusmuyor (%zu != %zu)", got, total);
+    if (got != total) die(5, "load: size mismatch (%zu != %zu)", got, total);
     char hex[65];
     jy_sha256_hex(buf, total, hex);
-    if (strcmp(hex, ins->s1) != 0) die(6, "yukle: hash tutmuyor");
+    if (strcmp(hex, ins->s1) != 0) die(6, "load: sha256 mismatch");
 
     size_t off = 0;
     for (size_t i = 0; i < ins->n_names; i++) {
@@ -1718,30 +1963,86 @@ static void vm_exec_yukle(VM *vm, const Instr *ins) {
     free(dsts);
 }
 
+typedef struct {
+    const int8_t *a;
+    const int8_t *b;
+    size_t len;
+    int64_t sum;
+} JyDotWorker;
+
+static void *jy_dot_i8_worker(void *arg) {
+    JyDotWorker *w = (JyDotWorker *)arg;
+    int64_t acc = 0;
+    for (size_t i = 0; i < w->len; i++) {
+        acc += (int64_t)w->a[i] * (int64_t)w->b[i];
+    }
+    w->sum = acc;
+    return NULL;
+}
+
+static int64_t jy_dot_i8_mt_run(const int8_t *a, const int8_t *b, size_t n, int threads) {
+    if (threads < 1) threads = 1;
+    if (threads > 16) threads = 16;
+    if (threads == 1 || n < 4096) {
+        int64_t acc = 0;
+        for (size_t i = 0; i < n; i++) acc += (int64_t)a[i] * (int64_t)b[i];
+        return acc;
+    }
+    pthread_t th[16];
+    JyDotWorker ws[16];
+    size_t chunk = (n + (size_t)threads - 1) / (size_t)threads;
+    int used = 0;
+    for (int t = 0; t < threads; t++) {
+        size_t s = (size_t)t * chunk;
+        if (s >= n) break;
+        size_t len = (s + chunk <= n) ? chunk : (n - s);
+        ws[used].a = a + s;
+        ws[used].b = b + s;
+        ws[used].len = len;
+        ws[used].sum = 0;
+        if (pthread_create(&th[used], NULL, jy_dot_i8_worker, &ws[used]) != 0) {
+            int64_t total = 0;
+            for (int k = 0; k < used; k++) {
+                pthread_join(th[k], NULL);
+                total += ws[k].sum;
+            }
+            for (size_t r = s; r < n; r++) total += (int64_t)a[r] * (int64_t)b[r];
+            return total;
+        }
+        used++;
+    }
+    int64_t total = 0;
+    for (int t = 0; t < used; t++) {
+        pthread_join(th[t], NULL);
+        total += ws[t].sum;
+    }
+    return total;
+}
+
 static void vm_exec_tr_op(VM *vm, const Instr *ins) {
     const char *op = ins->s0;
     int64_t vals[8] = {0};
     for (int i = (int)ins->n_arg - 1; i >= 0; i--) {
         vals[i] = val_as_i64(vm_pop(vm));
     }
-    if (strcmp(op, "kalite") == 0) {
+    if (strcmp(op, "quality") == 0) {
         const char *m = ins->s1;
-        if (strcmp(m, "kayipsiz") == 0 || strcmp(m, "kayıpsız") == 0) vm->kalite = 1;
-        else if (strcmp(m, "hizli") == 0 || strcmp(m, "hızlı") == 0) vm->kalite = 0;
-        else die(1, "kalite: gecersiz mod '%s' (beklenen: 'kayıpsız' veya 'hızlı')", m);
-    } else if (strcmp(op, "dosya_oku") == 0 || strcmp(op, "dosya_oku_sha") == 0) {
-        bool is_sha = (strcmp(op, "dosya_oku_sha") == 0);
+        if (strcmp(m, "lossless") == 0) vm->quality = 1;
+        else if (strcmp(m, "fast") == 0) vm->quality = 0;
+        else die(1, "quality: invalid mode '%s' (expected 'lossless' or 'fast')", m);
+    } else if (strcmp(op, "read_bin") == 0 || strcmp(op, "read_bin_sha") == 0) {
+        bool is_sha = (strcmp(op, "read_bin_sha") == 0);
         int rc_open = is_sha ? 4 : 2;
         int rc_short = is_sha ? 5 : 2;
         int64_t n_b = vals[0], off_b = vals[1];
-        if (n_b < 0 || off_b < 0) die(rc_open, "%s: negatif boyut/ofset", op);
+        if (n_b < 0 || off_b < 0) die(rc_open, "%s: negative size or offset", op);
         const char *sha_exp = NULL;
         if (is_sha) {
             sha_exp = ins->names[1];
-            if (!jy_is_hex64(sha_exp)) die(4, "dosya_oku_sha: hash 64 haneli kucuk harf sha256 olmali");
+            if (!jy_is_hex64(sha_exp)) die(4, "read_bin_sha: hash must be 64 lowercase hex sha256 digits");
         }
         ArrayBuf *a = vm_find_arr(vm, ins->names[0]);
-        if (!a) die(rc_open, "%s: bilinmeyen tampon '%s'", op, ins->names[0]);
+        if (!a) die(rc_open, "%s: unknown buffer '%s'", op, ins->names[0]);
         uint8_t *tmp = xmalloc((size_t)n_b);
         read_exact_at(ins->s1, tmp, (size_t)n_b, off_b, rc_open, rc_short);
         if (is_sha) {
@@ -1749,46 +2050,46 @@ static void vm_exec_tr_op(VM *vm, const Instr *ins) {
             jy_sha256_hex(tmp, (size_t)n_b, hex);
             if (strcmp(hex, sha_exp) != 0) {
                 free(tmp);
-                die(6, "dosya_oku_sha: hash tutmuyor");
+                die(6, "read_bin_sha: sha256 mismatch");
             }
         }
         if (a->kind == ARR_PAK8) {
-            if ((size_t)n_b > a->nbytes) { free(tmp); die(2, "%s: sinir disi", op); }
+            if ((size_t)n_b > a->nbytes) { free(tmp); die(2, "%s: out of bounds", op); }
             memcpy(a->data, tmp, (size_t)n_b);
         } else if (a->kind == ARR_F32) {
-            if ((n_b % 4) != 0 || (n_b / 4) > a->len) { free(tmp); die(2, "%s: tek sinir disi", op); }
+            if ((n_b % 4) != 0 || (n_b / 4) > a->len) { free(tmp); die(2, "%s: f32 out of bounds", op); }
             memcpy(a->data, tmp, (size_t)n_b);
         } else if (a->kind == ARR_I8) {
-            if (n_b > a->len) { free(tmp); die(2, "%s: int8 sinir disi", op); }
+            if (n_b > a->len) { free(tmp); die(2, "%s: int8 out of bounds", op); }
             int8_t *d = a->data;
             for (int64_t i = 0; i < n_b; i++) d[i] = (int8_t)tmp[i];
         } else if (a->kind == ARR_HALF) {
-            if ((n_b % 2) != 0 || (n_b / 2) > a->len) { free(tmp); die(2, "%s: yarim sinir disi", op); }
+            if ((n_b % 2) != 0 || (n_b / 2) > a->len) { free(tmp); die(2, "%s: half out of bounds", op); }
             memcpy(a->data, tmp, (size_t)n_b);
         } else if (a->kind == ARR_I64) {
             if (is_sha) {
-                if ((n_b % 4) != 0 || (n_b / 4) > a->len) { free(tmp); die(2, "%s: dizi sinir disi", op); }
+                if ((n_b % 4) != 0 || (n_b / 4) > a->len) { free(tmp); die(2, "%s: array out of bounds", op); }
                 int64_t *d = a->data;
                 for (int64_t i = 0; i < n_b / 4; i++) d[i] = (int64_t)(int32_t)read_u32_le(tmp + i * 4);
             } else {
-                if ((n_b % 8) != 0 || (n_b / 8) > a->len) { free(tmp); die(2, "%s: dizi sinir disi", op); }
+                if ((n_b % 8) != 0 || (n_b / 8) > a->len) { free(tmp); die(2, "%s: array out of bounds", op); }
                 memcpy(a->data, tmp, (size_t)n_b);
             }
         } else {
             free(tmp);
-            die(2, "%s: desteklenmeyen tampon", op);
+            die(2, "%s: unsupported buffer kind", op);
         }
         free(tmp);
-    } else if (strcmp(op, "dosya_yaz") == 0) {
+    } else if (strcmp(op, "write_bin") == 0) {
         int64_t n_b = vals[0];
-        if (n_b < 0) die(2, "dosya_yaz: negatif boyut");
+        if (n_b < 0) die(2, "write_bin: negative size");
         ArrayBuf *a = vm_find_arr(vm, ins->names[0]);
-        if (!a) die(2, "dosya_yaz: bilinmeyen tampon '%s'", ins->names[0]);
-        if ((size_t)n_b > a->nbytes) die(2, "dosya_yaz: sinir disi");
+        if (!a) die(2, "write_bin: unknown buffer '%s'", ins->names[0]);
+        if ((size_t)n_b > a->nbytes) die(2, "write_bin: out of bounds");
         write_all_file(ins->s1, (const uint8_t *)a->data, (size_t)n_b);
-    } else if (strcmp(op, "gom8") == 0) {
-        ArrayBuf *w = vm_req_arr(vm, ins->names[0], ARR_PAK8, "gom8");
-        ArrayBuf *x = vm_req_arr(vm, ins->names[1], ARR_F32, "gom8");
+    } else if (strcmp(op, "embed8") == 0) {
+        ArrayBuf *w = vm_req_arr(vm, ins->names[0], ARR_PAK8, "embed8");
+        ArrayBuf *x = vm_req_arr(vm, ins->names[1], ARR_F32, "embed8");
         int64_t tok = vals[0], w_off = vals[1], s_off = vals[2], d = vals[3], mod = vals[4];
         const uint8_t *p8 = w->data;
         float *xf = x->data;
@@ -1824,27 +2125,27 @@ static void vm_exec_tr_op(VM *vm, const Instr *ins) {
             memcpy(&wf, p8 + w_off + i * 4, 4);
             o[o_off + i] = jy_f32_round((double)x[x_off + i] * inv * (double)wf);
         }
-    } else if (strcmp(op, "nicem8") == 0) {
-        ArrayBuf *xa = vm_req_arr(vm, ins->names[0], ARR_F32, "nicem8");
-        ArrayBuf *xqa = vm_req_arr(vm, ins->names[1], ARR_I8, "nicem8");
-        ArrayBuf *xsa = vm_req_arr(vm, ins->names[2], ARR_F32, "nicem8");
+    } else if (strcmp(op, "quant8") == 0) {
+        ArrayBuf *xa = vm_req_arr(vm, ins->names[0], ARR_F32, "quant8");
+        ArrayBuf *xqa = vm_req_arr(vm, ins->names[1], ARR_I8, "quant8");
+        ArrayBuf *xsa = vm_req_arr(vm, ins->names[2], ARR_F32, "quant8");
         int64_t x_off = vals[0], n = vals[1], B = vals[2];
         for (int64_t t = 0; t < B; t++) {
             int8_t *dst = (int8_t *)xqa->data + t * n;
-            if (vm->kalite == 1 && n >= 64 && (n % 64) == 0) {
+            if (vm->quality == 1 && n >= 64 && (n % 64) == 0) {
                 op_quant_i8_g64((const float *)xa->data, x_off + t * n, dst, (float *)xsa->data, t, n);
             } else {
                 op_quant_i8((const float *)xa->data, x_off + t * n, dst, (float *)xsa->data, t, n);
             }
         }
-    } else if (strcmp(op, "dogrusal8") == 0) {
-        ArrayBuf *wa = vm_req_arr(vm, ins->names[0], ARR_PAK8, "dogrusal8");
-        ArrayBuf *xqa = vm_req_arr(vm, ins->names[1], ARR_I8, "dogrusal8");
-        ArrayBuf *xsa = vm_req_arr(vm, ins->names[2], ARR_F32, "dogrusal8");
-        ArrayBuf *ya = vm_req_arr(vm, ins->names[3], ARR_F32, "dogrusal8");
+    } else if (strcmp(op, "lin8") == 0) {
+        ArrayBuf *wa = vm_req_arr(vm, ins->names[0], ARR_PAK8, "lin8");
+        ArrayBuf *xqa = vm_req_arr(vm, ins->names[1], ARR_I8, "lin8");
+        ArrayBuf *xsa = vm_req_arr(vm, ins->names[2], ARR_F32, "lin8");
+        ArrayBuf *ya = vm_req_arr(vm, ins->names[3], ARR_F32, "lin8");
         int64_t w_off = vals[0], s_off = vals[1], y_off = vals[2];
         int64_t R = vals[3], K = vals[4], B = vals[5], mod = vals[6];
-        if (vm->kalite == 1 && K >= 64 && (K % 64) == 0) {
+        if (vm->quality == 1 && K >= 64 && (K % 64) == 0) {
             op_lin_p8_g64(wa->data, w_off, s_off, xqa->data, xsa->data, ya->data, y_off, R, K, B, mod == 1);
         } else {
             op_lin_p8_fast(wa->data, w_off, s_off, xqa->data, xsa->data, ya->data, y_off, R, K, B, mod == 1);
@@ -1865,11 +2166,11 @@ static void vm_exec_tr_op(VM *vm, const Instr *ins) {
                 qk[hb + 2 * k + 1] = (float)(x0 * s + x1 * c);
             }
         }
-    } else if (strcmp(op, "kv_yaz") == 0) {
-        ArrayBuf *ka = vm_req_arr(vm, ins->names[0], ARR_F32, "kv_yaz");
-        ArrayBuf *va = vm_req_arr(vm, ins->names[1], ARR_F32, "kv_yaz");
-        ArrayBuf *kca = vm_req_arr(vm, ins->names[2], ARR_F32, "kv_yaz");
-        ArrayBuf *vca = vm_req_arr(vm, ins->names[3], ARR_F32, "kv_yaz");
+    } else if (strcmp(op, "kv_write") == 0) {
+        ArrayBuf *ka = vm_req_arr(vm, ins->names[0], ARR_F32, "kv_write");
+        ArrayBuf *va = vm_req_arr(vm, ins->names[1], ARR_F32, "kv_write");
+        ArrayBuf *kca = vm_req_arr(vm, ins->names[2], ARR_F32, "kv_write");
+        ArrayBuf *vca = vm_req_arr(vm, ins->names[3], ARR_F32, "kv_write");
         int64_t layer = vals[0], pos = vals[1], max_ctx = vals[2], kv_dim = vals[3];
         int64_t off = (layer * max_ctx + pos) * kv_dim;
         memcpy((float *)kca->data + off, ka->data, (size_t)kv_dim * 4);
@@ -1915,9 +2216,9 @@ static void vm_exec_tr_op(VM *vm, const Instr *ins) {
                 for (int64_t i = 0; i < hd; i++) o[ob + i] = (float)((double)o[ob + i] + w * (double)vc[vb + i]);
             }
         }
-    } else if (strcmp(op, "silu_carp") == 0) {
-        ArrayBuf *ga = vm_req_arr(vm, ins->names[0], ARR_F32, "silu_carp");
-        ArrayBuf *ua = vm_req_arr(vm, ins->names[1], ARR_F32, "silu_carp");
+    } else if (strcmp(op, "silu_mul") == 0) {
+        ArrayBuf *ga = vm_req_arr(vm, ins->names[0], ARR_F32, "silu_mul");
+        ArrayBuf *ua = vm_req_arr(vm, ins->names[1], ARR_F32, "silu_mul");
         int64_t n = vals[0];
         float *g = ga->data; const float *u = ua->data;
         for (int64_t i = 0; i < n; i++) {
@@ -1943,27 +2244,27 @@ static void vm_exec_tr_op(VM *vm, const Instr *ins) {
         }
         for (int64_t i = 0; i < n; i++) o[i] = (float)(ex[i] / sm);
         free(ex);
-    } else if (strcmp(op, "topla_f") == 0) {
-        ArrayBuf *aa = vm_req_arr(vm, ins->names[0], ARR_F32, "topla_f");
-        ArrayBuf *ba = vm_req_arr(vm, ins->names[1], ARR_F32, "topla_f");
+    } else if (strcmp(op, "add_f") == 0) {
+        ArrayBuf *aa = vm_req_arr(vm, ins->names[0], ARR_F32, "add_f");
+        ArrayBuf *ba = vm_req_arr(vm, ins->names[1], ARR_F32, "add_f");
         int64_t n = vals[0];
         float *a = aa->data; const float *b = ba->data;
         for (int64_t i = 0; i < n; i++) a[i] = a[i] + b[i];
-    } else if (strcmp(op, "topkf_tek") == 0) {
-        ArrayBuf *sa = vm_req_arr(vm, ins->names[0], ARR_F32, "topkf_tek");
-        ArrayBuf *ia = vm_req_arr(vm, ins->names[1], ARR_I64, "topkf_tek");
-        ArrayBuf *va = vm_req_arr(vm, ins->names[2], ARR_F32, "topkf_tek");
+    } else if (strcmp(op, "topk_f") == 0) {
+        ArrayBuf *sa = vm_req_arr(vm, ins->names[0], ARR_F32, "topk_f");
+        ArrayBuf *ia = vm_req_arr(vm, ins->names[1], ARR_I64, "topk_f");
+        ArrayBuf *va = vm_req_arr(vm, ins->names[2], ARR_F32, "topk_f");
         int64_t n = vals[0], k = vals[1];
-        if (sa == va) die(2, "topkf_tek: skor/deger dizileri farkli olmali");
+        if (sa == va) die(2, "topk_f: score and value buffers must be distinct");
         if (n <= 0 || n > sa->len || k <= 0 || k > 32 || k > n || k > ia->len || k > va->len) {
-            die(2, "topkf_tek: sinir disi");
+            die(2, "topk_f: out of bounds");
         }
         const float *sc = sa->data;
         int64_t *ix = ia->data;
         float *vo = va->data;
         TopkItem *it = xmalloc((size_t)n * sizeof(TopkItem));
         for (int64_t i = 0; i < n; i++) {
-            if (!isfinite(sc[i])) { free(it); die(2, "topkf_tek: sonlu degil"); }
+            if (!isfinite(sc[i])) { free(it); die(2, "topk_f: non-finite value"); }
             it[i] = (TopkItem){true, (double)sc[i], 0, i, 0};
         }
         qsort(it, (size_t)n, sizeof(TopkItem), cmp_topk_f);
@@ -1972,23 +2273,44 @@ static void vm_exec_tr_op(VM *vm, const Instr *ins) {
             vo[j] = (float)it[j].key_f;
         }
         free(it);
-    } else if (strcmp(op, "u8_yaz") == 0) {
-        ArrayBuf *p = vm_req_arr(vm, ins->names[0], ARR_PAK8, "u8_yaz");
+    } else if (strcmp(op, "u8_write") == 0) {
+        ArrayBuf *p = vm_req_arr(vm, ins->names[0], ARR_PAK8, "u8_write");
         int64_t bo = vals[0];
-        if (bo < 0 || (size_t)bo >= p->nbytes) die(2, "u8_yaz: sinir disi");
+        if (bo < 0 || (size_t)bo >= p->nbytes) die(2, "u8_write: out of bounds");
         ((uint8_t *)p->data)[bo] = (uint8_t)(vals[1] & 0xFF);
-    } else if (strcmp(op, "u32_yaz") == 0) {
-        ArrayBuf *p = vm_req_arr(vm, ins->names[0], ARR_PAK8, "u32_yaz");
+    } else if (strcmp(op, "u32_write") == 0) {
+        ArrayBuf *p = vm_req_arr(vm, ins->names[0], ARR_PAK8, "u32_write");
         int64_t bo = vals[0];
-        if (bo < 0 || (size_t)bo + 4 > p->nbytes) die(2, "u32_yaz: sinir disi");
+        if (bo < 0 || (size_t)bo + 4 > p->nbytes) die(2, "u32_write: out of bounds");
         write_u32_le((uint8_t *)p->data + bo, (uint32_t)(vals[1] & 0xFFFFFFFFULL));
-    } else if (strcmp(op, "u64_yaz") == 0) {
-        ArrayBuf *p = vm_req_arr(vm, ins->names[0], ARR_PAK8, "u64_yaz");
+    } else if (strcmp(op, "u64_write") == 0) {
+        ArrayBuf *p = vm_req_arr(vm, ins->names[0], ARR_PAK8, "u64_write");
         int64_t bo = vals[0];
-        if (bo < 0 || (size_t)bo + 8 > p->nbytes) die(2, "u64_yaz: sinir disi");
+        if (bo < 0 || (size_t)bo + 8 > p->nbytes) die(2, "u64_write: out of bounds");
         write_u64_le((uint8_t *)p->data + bo, (uint64_t)vals[1]);
+    } else if (strcmp(op, "buf_copy") == 0) {
+        ArrayBuf *dst = vm_req_arr(vm, ins->names[0], ARR_PAK8, "buf_copy");
+        ArrayBuf *src = vm_req_arr(vm, ins->names[1], ARR_PAK8, "buf_copy");
+        int64_t doff = vals[0], soff = vals[1], n = vals[2];
+        if (doff < 0 || soff < 0 || n < 0 || (size_t)(doff + n) > dst->nbytes || (size_t)(soff + n) > src->nbytes) {
+            die(2, "buf_copy: out of bounds");
+        }
+        if (n > 0) memmove((uint8_t *)dst->data + doff, (const uint8_t *)src->data + soff, (size_t)n);
+    } else if (strcmp(op, "buf_fill") == 0) {
+        ArrayBuf *dst = vm_req_arr(vm, ins->names[0], ARR_PAK8, "buf_fill");
+        int64_t off = vals[0], n = vals[1], val = vals[2];
+        if (off < 0 || n < 0 || (size_t)(off + n) > dst->nbytes) die(2, "buf_fill: out of bounds");
+        if (n > 0) memset((uint8_t *)dst->data + off, (int)(val & 0xFF), (size_t)n);
+    } else if (strcmp(op, "chmod_exec") == 0) {
+        ArrayBuf *pbuf = vm_req_arr(vm, ins->names[0], ARR_PAK8, "chmod_exec");
+        int64_t plen = vals[0];
+        if (plen < 0 || plen > 4095 || (size_t)plen > pbuf->nbytes) die(2, "chmod_exec: out of bounds");
+        char path[4096];
+        memcpy(path, pbuf->data, (size_t)plen);
+        path[plen] = '\0';
+        chmod(path, 0755);
     } else {
-        die(2, "bilinmeyen TR_OP: %s", op);
+        die(2, "unknown TR_OP: %s", op);
     }
     vm_bump(vm, op);
 }
@@ -2006,7 +2328,7 @@ static void vm_run_from(VM *vm, size_t start_pc) {
             case OP_LOAD: {
                 VarEntry *ve = env_find(vm->cur_env, ins->s0);
                 if (!ve && vm->cur_env != &vm->glob) ve = env_find(&vm->glob, ins->s0);
-                if (!ve) die(2, "'%s' tanimli degil", ins->s0);
+                if (!ve) die(2, "undefined variable '%s'", ins->s0);
                 vm_push(vm, val_retain(ve->val));
                 break;
             }
@@ -2016,11 +2338,36 @@ static void vm_run_from(VM *vm, size_t start_pc) {
                 val_release(v);
                 break;
             }
-            case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV: {
+            case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV:
+            case OP_MOD: case OP_SHL: case OP_SHR: case OP_BAND: case OP_BXOR: case OP_BOR: {
                 Val b = vm_pop(vm), a = vm_pop(vm);
                 Val r = bc_op(ins->op, a, b);
                 val_release(a); val_release(b);
                 vm_push(vm, r);
+                break;
+            }
+            case OP_POP: {
+                Val v = vm_pop(vm);
+                val_release(v);
+                break;
+            }
+            case OP_STR_EQ: {
+                int64_t ln = val_as_i64(vm_pop(vm));
+                int64_t off = val_as_i64(vm_pop(vm));
+                ArrayBuf *p = vm_req_arr(vm, ins->s0, ARR_PAK8, "str_eq");
+                size_t slen = strlen(ins->s1);
+                if (off < 0 || ln < 0 || (size_t)(off + ln) > p->nbytes) die(2, "str_eq: out of bounds");
+                int64_t eq = ((size_t)ln == slen && memcmp((const uint8_t *)p->data + off, ins->s1, slen) == 0) ? 1 : 0;
+                vm_push(vm, val_int(eq));
+                break;
+            }
+            case OP_STR_PUT: {
+                int64_t off = val_as_i64(vm_pop(vm));
+                ArrayBuf *p = vm_req_arr(vm, ins->s0, ARR_PAK8, "str_put");
+                size_t slen = strlen(ins->s1);
+                if (off < 0 || (size_t)off + slen > p->nbytes) die(2, "str_put: out of bounds");
+                if (slen > 0) memcpy((uint8_t *)p->data + off, ins->s1, slen);
+                vm_push(vm, val_int((int64_t)slen));
                 break;
             }
             case OP_NEG: {
@@ -2065,8 +2412,8 @@ static void vm_run_from(VM *vm, size_t start_pc) {
                     break;
                 }
                 FuncDef *fd = prog_find_func(pr, ins->s0);
-                if (!fd) die(2, "'%s' fonksiyonu yok", ins->s0);
-                if ((int)fd->n_params != n) die(2, "'%s' %zu arguman bekliyor, %d verildi", ins->s0, fd->n_params, n);
+                if (!fd) die(2, "undefined function '%s'", ins->s0);
+                if ((int)fd->n_params != n) die(2, "function '%s' expects %zu arguments, got %d", ins->s0, fd->n_params, n);
                 if (vm->fr_len > 500) die(2, "cok derin ozyineleme");
                 if (vm->fr_len == vm->fr_cap) {
                     vm->fr_cap = vm->fr_cap ? vm->fr_cap * 2 : 32;
@@ -2085,7 +2432,7 @@ static void vm_run_from(VM *vm, size_t start_pc) {
                 break;
             }
             case OP_RET: {
-                if (vm->fr_len == 0) die(2, "cagri yigini bos");
+                if (vm->fr_len == 0) die(2, "call stack underflow");
                 Frame *fr = &vm->frames[--vm->fr_len];
                 vm->pc = fr->pc;
                 env_free(&fr->env);
@@ -2103,10 +2450,10 @@ static void vm_run_from(VM *vm, size_t start_pc) {
                 break;
             case OP_PUTB: {
                 int64_t v = val_as_i64(vm_pop(vm));
-                if (v < 0 || v > 255) die(2, "putb: 0..255 olmali");
+                if (v < 0 || v > 255) die(2, "putb: value must be in 0..255");
                 fflush(stdout);
                 unsigned char b = (unsigned char)v;
-                if (fwrite(&b, 1, 1, stdout) != 1) die(2, "putb: yazma hatasi");
+                if (fwrite(&b, 1, 1, stdout) != 1) die(2, "putb: write error");
                 fflush(stdout);
                 break;
             }
@@ -2119,8 +2466,8 @@ static void vm_run_from(VM *vm, size_t start_pc) {
             case OP_ALOAD: {
                 int64_t idx = val_as_i64(vm_pop(vm));
                 ArrayBuf *a = vm_find_arr(vm, ins->s0);
-                if (!a) die(2, "dizi degil: %s", ins->s0);
-                if (idx < 0 || idx >= a->len) die(2, "indeks sinir disi: %s[%" PRId64 "]", ins->s0, idx);
+                if (!a) die(2, "not an array: %s", ins->s0);
+                if (idx < 0 || idx >= a->len) die(2, "index out of bounds: %s[%" PRId64 "]", ins->s0, idx);
                 if (a->kind == ARR_PAK) {
                     const uint8_t *p = a->data;
                     size_t byte_i = (size_t)((idx >> 5) * 16 + (idx & 15));
@@ -2145,28 +2492,28 @@ static void vm_run_from(VM *vm, size_t start_pc) {
                 Val v = vm_pop(vm);
                 int64_t idx = val_as_i64(vm_pop(vm));
                 ArrayBuf *a = vm_find_arr(vm, ins->s0);
-                if (!a) die(2, "dizi degil: %s", ins->s0);
-                if (idx < 0 || idx >= a->len) die(2, "indeks sinir disi: %s[%" PRId64 "]", ins->s0, idx);
+                if (!a) die(2, "not an array: %s", ins->s0);
+                if (idx < 0 || idx >= a->len) die(2, "index out of bounds: %s[%" PRId64 "]", ins->s0, idx);
                 if (a->kind == ARR_PAK) {
                     int64_t iv = val_as_i64(v);
-                    if (iv < -7 || iv > 7) die(2, "paket degeri -7..+7 olmali");
+                    if (iv < -7 || iv > 7) die(2, "pack value must be in -7..+7");
                     uint8_t *p = a->data;
                     size_t byte_i = (size_t)((idx >> 5) * 16 + (idx & 15));
                     int sh = (int)(4 * ((idx >> 4) & 1));
                     p[byte_i] = (uint8_t)((p[byte_i] & (0xF0U >> sh)) | ((uint8_t)(iv + 7) << sh));
                 } else if (a->kind == ARR_PAK8) {
                     int64_t iv = val_as_i64(v);
-                    if (iv < -128 || iv > 127) die(2, "paket8 degeri -128..127 olmali");
+                    if (iv < -128 || iv > 127) die(2, "pack8 value must be in -128..127");
                     ((uint8_t *)a->data)[idx] = (uint8_t)(iv & 255);
                 } else if (a->kind == ARR_F32) {
                     ((float *)a->data)[idx] = (float)val_as_dbl(v);
                 } else if (a->kind == ARR_I8) {
                     int64_t iv = val_as_i64(v);
-                    if (iv < -128 || iv > 127) die(2, "int8 degeri -128..127 olmali");
+                    if (iv < -128 || iv > 127) die(2, "int8 value must be in -128..127");
                     ((int8_t *)a->data)[idx] = (int8_t)iv;
                 } else if (a->kind == ARR_HALF) {
                     int64_t iv = val_as_i64(v);
-                    if (iv < 0 || iv > 65535) die(2, "half degeri 0..65535 olmali");
+                    if (iv < 0 || iv > 65535) die(2, "half value must be in 0..65535");
                     ((uint16_t *)a->data)[idx] = (uint16_t)iv;
                 } else {
                     ((int64_t *)a->data)[idx] = val_as_i64(v);
@@ -2174,17 +2521,17 @@ static void vm_run_from(VM *vm, size_t start_pc) {
                 val_release(v);
                 break;
             }
-            case OP_YUKLE:
-                vm_exec_yukle(vm, ins);
+            case OP_LOAD_BIN:
+                vm_exec_load(vm, ins);
                 break;
-            case OP_NOKTA4: {
+            case OP_DOT4: {
                 int64_t xo = val_as_i64(vm_pop(vm));
                 int64_t o = val_as_i64(vm_pop(vm));
                 int64_t n = val_as_i64(vm_pop(vm));
-                ArrayBuf *w = vm_req_arr(vm, ins->s0, ARR_PAK, "nokta4");
-                ArrayBuf *x = vm_req_arr(vm, ins->s1, ARR_I8, "nokta4");
+                ArrayBuf *w = vm_req_arr(vm, ins->s0, ARR_PAK, "dot4");
+                ArrayBuf *x = vm_req_arr(vm, ins->s1, ARR_I8, "dot4");
                 if (n <= 0 || (n % 32) || n > x->len || n > 1048576 || o < 0 || (o % 32) || o + n > w->len || xo < 0 || xo + n > x->len) {
-                    die(2, "nokta4: n sinir disi");
+                    die(2, "dot4: n out of bounds");
                 }
                 const uint8_t *pw = w->data;
                 const int8_t *xs = x->data;
@@ -2194,7 +2541,7 @@ static void vm_run_from(VM *vm, size_t start_pc) {
                     int q = (pw[(j >> 5) * 16 + (j & 15)] >> (4 * ((j >> 4) & 1))) & 15;
                     t += (int64_t)JY_TABLO[q] * xs[xo + i];
                 }
-                vm_bump(vm, "nokta4");
+                vm_bump(vm, "dot4");
                 vm->m_w_read += (uint64_t)(n / 2);
                 vm->m_a_read += (uint64_t)n;
                 vm->m_mac += (uint64_t)n;
@@ -2214,7 +2561,7 @@ static void vm_run_from(VM *vm, size_t start_pc) {
                 if (rr <= 0 || rr > 1048576 || kk <= 0 || (kk % blk) || kk > 1048576 || kk > x->len ||
                     kk > blk * sc->len || rr > y->len || rr * kk > w->len || rr * kk > 0x7FFFFFFFLL || tt < 0 || tt > 8 ||
                     (prs && rr * kk > blk * sc->len)) {
-                    die(2, "matvec4: sinir disi");
+                    die(2, "matvec4: out of bounds");
                 }
                 vm_bump(vm, prs ? (s64 ? "matvec4s64" : "matvec4s") : (flt ? (s64 ? "matvec4f64" : "matvec4f") : "matvec4"));
                 int64_t nb = kk / blk;
@@ -2259,7 +2606,7 @@ static void vm_run_from(VM *vm, size_t start_pc) {
                 if (rr <= 0 || rr > 1048576 || kk <= 0 || (kk % blk) || kk > 1048576 || bb <= 0 || bb > 1024 ||
                     tt < 0 || tt > 8 || rr * kk > w->len || rr * kk > 0x7FFFFFFFLL || bb * kk > x->len ||
                     bb * rr > y->len || (prs && rr * (kk / blk) > sc->len) || (!prs && (kk / blk) > sc->len)) {
-                    die(2, "matmul4: sinir disi");
+                    die(2, "matmul4: out of bounds");
                 }
                 vm_bump(vm, prs ? (s64 ? "matmul4s64" : "matmul4s") : (s64 ? "matmul4f64" : "matmul4f"));
                 mv4_float_core(w->data, x->data, sc->data, y->data, rr, kk, bb, prs, blk, 0, 0, 0, 0);
@@ -2275,7 +2622,7 @@ static void vm_run_from(VM *vm, size_t start_pc) {
                 ArrayBuf *y = vm_req_arr(vm, ins->names[3], ARR_I64, "smatvec4s");
                 if (rr <= 0 || (rr % blk) || rr > 1048576 || kk <= 0 || kk > 1048576 || rr * kk > w->len ||
                     kk > x->len || rr > y->len || kk * (rr / blk) > sc->len) {
-                    die(2, "smatvec4s: sinir disi");
+                    die(2, "smatvec4s: out of bounds");
                 }
                 int64_t nb_col = rr / 32, nb_s = rr / blk, rep = blk / 32, col_bytes = rr / 2;
                 float *acc = xcalloc((size_t)rr, sizeof(float));
@@ -2314,7 +2661,7 @@ static void vm_run_from(VM *vm, size_t start_pc) {
                 if (rr <= 0 || rr > 1048576 || kk <= 0 || (kk % blk) || kk > 1048576 || ne <= 0 ||
                     eid < 0 || eid >= ne || kk > x->len || rr > y->len || ne * rr * kk > w->len ||
                     ne * rr * (kk / blk) > sc->len) {
-                    die(2, "matvec4e: sinir disi");
+                    die(2, "matvec4e: out of bounds");
                 }
                 size_t exp_wb = (size_t)(rr * kk / 2);
                 size_t exp_sc = (size_t)(rr * (kk / blk));
@@ -2323,18 +2670,18 @@ static void vm_run_from(VM *vm, size_t start_pc) {
                 vm_bump(vm, (ins->flags & 4) ? "matvec4e64" : "matvec4e");
                 break;
             }
-            case OP_KATMAN4F: {
+            case OP_LAYER4F: {
                 int64_t rr = val_as_i64(vm_pop(vm));
-                ArrayBuf *ya = vm_req_arr(vm, ins->names[0], ARR_I64, "katman4f");
-                ArrayBuf *ba = vm_req_arr(vm, ins->names[1], ARR_I64, "katman4f");
-                ArrayBuf *sa = vm_req_arr(vm, ins->names[2], ARR_I64, "katman4f");
-                ArrayBuf *xa = vm_req_arr(vm, ins->names[3], ARR_I8, "katman4f");
+                ArrayBuf *ya = vm_req_arr(vm, ins->names[0], ARR_I64, "layer4f");
+                ArrayBuf *ba = vm_req_arr(vm, ins->names[1], ARR_I64, "layer4f");
+                ArrayBuf *sa = vm_req_arr(vm, ins->names[2], ARR_I64, "layer4f");
+                ArrayBuf *xa = vm_req_arr(vm, ins->names[3], ARR_I8, "layer4f");
                 if (rr <= 0 || (rr % 16) || rr > ya->len || rr > ba->len || rr > xa->len || sa->len < 1) {
-                    die(2, "katman4f: sinir disi");
+                    die(2, "layer4f: out of bounds");
                 }
                 uint32_t sib = (uint32_t)(((int64_t *)sa->data)[0] & 0xFFFFFFFFULL);
                 float si; memcpy(&si, &sib, 4);
-                if (!isfinite(si)) die(2, "katman4f: sonlu degil");
+                if (!isfinite(si)) die(2, "layer4f: non-finite value");
                 float *rv = xmalloc((size_t)rr * sizeof(float));
                 float mx = 0.0f;
                 for (int64_t i = 0; i < rr; i++) {
@@ -2342,7 +2689,7 @@ static void vm_run_from(VM *vm, size_t start_pc) {
                     float bi; memcpy(&bi, &bb, 4);
                     float yv = (float)(int32_t)(((int64_t *)ya->data)[i]);
                     float v = yv * (si / 127.0f) + bi;
-                    if (!isfinite(v)) { free(rv); die(2, "katman4f: sonlu degil"); }
+                    if (!isfinite(v)) { free(rv); die(2, "layer4f: non-finite value"); }
                     rv[i] = v > 0.0f ? v : 0.0f;
                     if (rv[i] > mx) mx = rv[i];
                 }
@@ -2358,23 +2705,23 @@ static void vm_run_from(VM *vm, size_t start_pc) {
                 int32_t sob; memcpy(&sob, &so, 4);
                 ((int64_t *)sa->data)[0] = (int64_t)sob;
                 free(rv);
-                vm_bump(vm, "katman4f");
+                vm_bump(vm, "layer4f");
                 break;
             }
-            case OP_KAT2: {
+            case OP_LAYER2: {
                 int64_t rr = val_as_i64(vm_pop(vm));
                 if ((ins->flags & 16) == 0) {
-                    /* nicemle4f */
-                    ArrayBuf *xa = vm_req_arr(vm, ins->names[0], ARR_I64, "nicemle4f");
-                    ArrayBuf *sa = vm_req_arr(vm, ins->names[1], ARR_I64, "nicemle4f");
-                    ArrayBuf *oa = vm_req_arr(vm, ins->names[2], ARR_I8, "nicemle4f");
-                    if (rr <= 0 || (rr % 16) || rr > xa->len || rr > oa->len || sa->len < 1) die(2, "nicemle4f: sinir disi");
+                    /* quant4f */
+                    ArrayBuf *xa = vm_req_arr(vm, ins->names[0], ARR_I64, "quant4f");
+                    ArrayBuf *sa = vm_req_arr(vm, ins->names[1], ARR_I64, "quant4f");
+                    ArrayBuf *oa = vm_req_arr(vm, ins->names[2], ARR_I8, "quant4f");
+                    if (rr <= 0 || (rr % 16) || rr > xa->len || rr > oa->len || sa->len < 1) die(2, "quant4f: out of bounds");
                     float *xv = xmalloc((size_t)rr * sizeof(float));
                     float mx = 0.0f;
                     for (int64_t i = 0; i < rr; i++) {
                         uint32_t xb = (uint32_t)(((int64_t *)xa->data)[i] & 0xFFFFFFFFULL);
                         memcpy(&xv[i], &xb, 4);
-                        if (!isfinite(xv[i])) { free(xv); die(2, "nicemle4f: sonlu degil"); }
+                        if (!isfinite(xv[i])) { free(xv); die(2, "quant4f: non-finite value"); }
                         float a = fabsf(xv[i]);
                         if (a > mx) mx = a;
                     }
@@ -2389,27 +2736,27 @@ static void vm_run_from(VM *vm, size_t start_pc) {
                     int32_t sob; memcpy(&sob, &so, 4);
                     ((int64_t *)sa->data)[0] = (int64_t)sob;
                     free(xv);
-                    vm_bump(vm, "nicemle4f");
+                    vm_bump(vm, "quant4f");
                 } else {
-                    /* cikti4f */
-                    ArrayBuf *ya = vm_req_arr(vm, ins->names[0], ARR_I64, "cikti4f");
-                    ArrayBuf *ba = vm_req_arr(vm, ins->names[1], ARR_I64, "cikti4f");
-                    ArrayBuf *sa = vm_req_arr(vm, ins->names[2], ARR_I64, "cikti4f");
-                    ArrayBuf *la = vm_req_arr(vm, ins->names[3], ARR_I64, "cikti4f");
-                    if (rr <= 0 || (rr % 16) || rr > ya->len || rr > ba->len || rr > la->len || sa->len < 1) die(2, "cikti4f: sinir disi");
+                    /* out4f */
+                    ArrayBuf *ya = vm_req_arr(vm, ins->names[0], ARR_I64, "out4f");
+                    ArrayBuf *ba = vm_req_arr(vm, ins->names[1], ARR_I64, "out4f");
+                    ArrayBuf *sa = vm_req_arr(vm, ins->names[2], ARR_I64, "out4f");
+                    ArrayBuf *la = vm_req_arr(vm, ins->names[3], ARR_I64, "out4f");
+                    if (rr <= 0 || (rr % 16) || rr > ya->len || rr > ba->len || rr > la->len || sa->len < 1) die(2, "out4f: out of bounds");
                     uint32_t sib = (uint32_t)(((int64_t *)sa->data)[0] & 0xFFFFFFFFULL);
                     float si; memcpy(&si, &sib, 4);
-                    if (!isfinite(si)) die(2, "cikti4f: sonlu degil");
+                    if (!isfinite(si)) die(2, "out4f: non-finite value");
                     for (int64_t i = 0; i < rr; i++) {
                         uint32_t bb = (uint32_t)(((int64_t *)ba->data)[i] & 0xFFFFFFFFULL);
                         float bi; memcpy(&bi, &bb, 4);
                         float yv = (float)(int32_t)(((int64_t *)ya->data)[i]);
                         float v = yv * (si / 127.0f) + bi;
-                        if (!isfinite(v)) die(2, "cikti4f: sonlu degil");
+                        if (!isfinite(v)) die(2, "out4f: non-finite value");
                         int32_t vb; memcpy(&vb, &v, 4);
                         ((int64_t *)la->data)[i] = (int64_t)vb;
                     }
-                    vm_bump(vm, "cikti4f");
+                    vm_bump(vm, "out4f");
                 }
                 break;
             }
@@ -2420,7 +2767,7 @@ static void vm_run_from(VM *vm, size_t start_pc) {
                 ArrayBuf *ix = vm_req_arr(vm, ins->names[1], ARR_I64, "topk");
                 ArrayBuf *vl = vm_req_arr(vm, ins->names[2], ARR_I64, "topk");
                 if (nn <= 0 || nn > 1048576 || nn > sc->len || kk <= 0 || kk > 32 || kk > nn || kk > ix->len || kk > vl->len) {
-                    die(2, "topk: sinir disi");
+                    die(2, "topk: out of bounds");
                 }
                 bool is_f = (ins->flags & 1) != 0;
                 TopkItem *it = xmalloc((size_t)nn * sizeof(TopkItem));
@@ -2429,7 +2776,7 @@ static void vm_run_from(VM *vm, size_t start_pc) {
                     if (is_f) {
                         uint32_t u = (uint32_t)(raw & 0xFFFFFFFFULL);
                         float f; memcpy(&f, &u, 4);
-                        if (isnan(f)) { free(it); die(2, "topkf: sonlu degil"); }
+                        if (isnan(f)) { free(it); die(2, "topkf: non-finite value"); }
                         it[i] = (TopkItem){true, (double)f, 0, i, raw};
                     } else {
                         it[i] = (TopkItem){false, 0.0, raw, i, raw};
@@ -2454,11 +2801,11 @@ static void vm_run_from(VM *vm, size_t start_pc) {
                 ArrayBuf *x = vm_req_arr(vm, ins->names[1], ARR_I8, "matvec8");
                 ArrayBuf *sc = vm_find_arr(vm, ins->names[2]);
                 ArrayBuf *y = vm_req_arr(vm, ins->names[3], ARR_I64, "matvec8");
-                if (!sc || (sc->kind != ARR_I64 && sc->kind != ARR_HALF)) die(2, "matvec8: olcek dizisi gecersiz");
+                if (!sc || (sc->kind != ARR_I64 && sc->kind != ARR_HALF)) die(2, "matvec8: invalid scale array");
                 int64_t need_s = row_sc ? rr : rr * (kk / 64);
                 if (bb <= 0 || bb > 1024 || rr <= 0 || rr > 1048576 || kk <= 0 || (kk % 64) || kk > 1048576 ||
                     bb * kk > x->len || bb * rr > y->len || rr * kk > w->len || need_s > sc->len || tt < 0 || tt > 8) {
-                    die(2, "matvec8: sinir disi");
+                    die(2, "matvec8: out of bounds");
                 }
                 const int8_t *pw = w->data, *px = x->data; int64_t *ys = y->data;
                 int64_t ng = kk / 64;
@@ -2501,35 +2848,536 @@ static void vm_run_from(VM *vm, size_t start_pc) {
                 break;
             case OP_TR_EXPR: {
                 const char *op = ins->s0;
-                int64_t vals[4] = {0};
+                if (strcmp(op, "f64_bits") == 0) {
+                    Val v = vm_pop(vm);
+                    double d = val_as_dbl(v);
+                    val_release(v);
+                    int64_t bits;
+                    memcpy(&bits, &d, 8);
+                    vm_push(vm, val_int(bits));
+                    break;
+                }
+                int64_t vals[8] = {0};
                 for (int i = (int)ins->n_arg - 1; i >= 0; i--) vals[i] = val_as_i64(vm_pop(vm));
                 if (strcmp(op, "argmax_f") == 0) {
                     ArrayBuf *xa = vm_req_arr(vm, ins->names[0], ARR_F32, "argmax_f");
                     int64_t n = vals[0];
-                    if (n <= 0 || n > xa->len) die(2, "argmax_f: sinir disi");
+                    if (n <= 0 || n > xa->len) die(2, "argmax_f: out of bounds");
                     const float *x = xa->data;
                     int64_t bi = 0; float bv = x[0];
                     for (int64_t i = 1; i < n; i++) if (x[i] > bv) { bv = x[i]; bi = i; }
                     vm_push(vm, val_int(bi));
-                } else if (strcmp(op, "saat_ns") == 0) {
+                } else if (strcmp(op, "clock_ns") == 0) {
                     vm_push(vm, val_int(jy_monotonic_ns()));
-                } else if (strcmp(op, "u8_oku") == 0) {
-                    ArrayBuf *p = vm_req_arr(vm, ins->names[0], ARR_PAK8, "u8_oku");
+                } else if (strcmp(op, "u8_read") == 0) {
+                    ArrayBuf *p = vm_req_arr(vm, ins->names[0], ARR_PAK8, "u8_read");
                     int64_t bo = vals[0];
-                    if (bo < 0 || (size_t)bo >= p->nbytes) die(2, "u8_oku: sinir disi");
+                    if (bo < 0 || (size_t)bo >= p->nbytes) die(2, "u8_read: out of bounds");
                     vm_push(vm, val_int((int64_t)((const uint8_t *)p->data)[bo]));
-                } else if (strcmp(op, "u32_oku") == 0) {
-                    ArrayBuf *p = vm_req_arr(vm, ins->names[0], ARR_PAK8, "u32_oku");
+                } else if (strcmp(op, "u32_read") == 0) {
+                    ArrayBuf *p = vm_req_arr(vm, ins->names[0], ARR_PAK8, "u32_read");
                     int64_t bo = vals[0];
-                    if (bo < 0 || (size_t)bo + 4 > p->nbytes) die(2, "u32_oku: sinir disi");
+                    if (bo < 0 || (size_t)bo + 4 > p->nbytes) die(2, "u32_read: out of bounds");
                     vm_push(vm, val_int((int64_t)read_u32_le((const uint8_t *)p->data + bo)));
-                } else if (strcmp(op, "u64_oku") == 0) {
-                    ArrayBuf *p = vm_req_arr(vm, ins->names[0], ARR_PAK8, "u64_oku");
+                } else if (strcmp(op, "u64_read") == 0) {
+                    ArrayBuf *p = vm_req_arr(vm, ins->names[0], ARR_PAK8, "u64_read");
                     int64_t bo = vals[0];
-                    if (bo < 0 || (size_t)bo + 8 > p->nbytes) die(2, "u64_oku: sinir disi");
+                    if (bo < 0 || (size_t)bo + 8 > p->nbytes) die(2, "u64_read: out of bounds");
                     vm_push(vm, val_int((int64_t)read_u64_le((const uint8_t *)p->data + bo)));
+                } else if (strcmp(op, "argc") == 0) {
+                    vm_push(vm, val_int((int64_t)g_prog_argc));
+                } else if (strcmp(op, "argv") == 0) {
+                    ArrayBuf *dst = vm_req_arr(vm, ins->names[0], ARR_PAK8, "argv");
+                    int64_t idx = vals[0];
+                    if (idx < 0 || idx >= g_prog_argc || !g_prog_argv) {
+                        vm_push(vm, val_int(-1));
+                    } else {
+                        size_t slen = strlen(g_prog_argv[idx]);
+                        if (slen > dst->nbytes) die(2, "argv: buffer too small");
+                        memcpy(dst->data, g_prog_argv[idx], slen);
+                        vm_push(vm, val_int((int64_t)slen));
+                    }
+                } else if (strcmp(op, "read_file") == 0) {
+                    ArrayBuf *pbuf = vm_req_arr(vm, ins->names[0], ARR_PAK8, "read_file");
+                    ArrayBuf *dst = vm_req_arr(vm, ins->names[1], ARR_PAK8, "read_file");
+                    int64_t plen = vals[0], max_n = vals[1];
+                    if (plen < 0 || plen > 4095 || (size_t)plen > pbuf->nbytes || max_n < 0 || (size_t)max_n > dst->nbytes) {
+                        die(2, "read_file: out of bounds");
+                    }
+                    char fpath[4096];
+                    memcpy(fpath, pbuf->data, (size_t)plen);
+                    fpath[plen] = '\0';
+                    int fd = open(fpath, O_RDONLY);
+                    if (fd < 0) { vm_push(vm, val_int(-1)); break; }
+                    int64_t total = 0;
+                    while (total < max_n) {
+                        ssize_t r = read(fd, (uint8_t *)dst->data + total, (size_t)(max_n - total));
+                        if (r <= 0) break;
+                        total += (int64_t)r;
+                    }
+                    close(fd);
+                    vm_push(vm, val_int(total));
+                } else if (strcmp(op, "write_file") == 0) {
+                    ArrayBuf *pbuf = vm_req_arr(vm, ins->names[0], ARR_PAK8, "write_file");
+                    ArrayBuf *src = vm_req_arr(vm, ins->names[1], ARR_PAK8, "write_file");
+                    int64_t plen = vals[0], n = vals[1];
+                    if (plen < 0 || plen > 4095 || (size_t)plen > pbuf->nbytes || n < 0 || (size_t)n > src->nbytes) {
+                        die(2, "write_file: out of bounds");
+                    }
+                    char fpath[4096];
+                    memcpy(fpath, pbuf->data, (size_t)plen);
+                    fpath[plen] = '\0';
+                    int fd = open(fpath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                    if (fd < 0) { vm_push(vm, val_int(-1)); break; }
+                    int64_t total = 0;
+                    while (total < n) {
+                        ssize_t w = write(fd, (const uint8_t *)src->data + total, (size_t)(n - total));
+                        if (w <= 0) { close(fd); vm_push(vm, val_int(-1)); goto wf_done; }
+                        total += (int64_t)w;
+                    }
+                    close(fd);
+                    vm_push(vm, val_int(total));
+                wf_done:;
+                } else if (strcmp(op, "buf_eq") == 0) {
+                    ArrayBuf *a = vm_req_arr(vm, ins->names[0], ARR_PAK8, "buf_eq");
+                    ArrayBuf *b = vm_req_arr(vm, ins->names[1], ARR_PAK8, "buf_eq");
+                    int64_t aoff = vals[0], boff = vals[1], n = vals[2];
+                    if (aoff < 0 || boff < 0 || n < 0 || (size_t)n > a->nbytes || (size_t)aoff > a->nbytes - (size_t)n ||
+                        (size_t)n > b->nbytes || (size_t)boff > b->nbytes - (size_t)n) {
+                        die(2, "buf_eq: out of bounds");
+                    }
+                    int64_t eq = (n == 0 || memcmp((const uint8_t *)a->data + aoff, (const uint8_t *)b->data + boff, (size_t)n) == 0) ? 1 : 0;
+                    vm_push(vm, val_int(eq));
+                } else if (strcmp(op, "bits_f64") == 0) {
+                    double d;
+                    uint64_t bits = (uint64_t)vals[0];
+                    memcpy(&d, &bits, 8);
+                    vm_push(vm, val_flt(d));
+                } else if (strcmp(op, "file_open") == 0) {
+                    ArrayBuf *pbuf = vm_req_arr(vm, ins->names[0], ARR_PAK8, "file_open");
+                    int64_t plen = vals[0];
+                    if (plen < 0 || plen > 4095 || (size_t)plen > pbuf->nbytes) die(2, "file_open: out of bounds");
+                    char fpath[4096];
+                    memcpy(fpath, pbuf->data, (size_t)plen);
+                    fpath[plen] = '\0';
+                    int fd = open(fpath, O_RDONLY);
+                    vm_push(vm, val_int((int64_t)fd));
+                } else if (strcmp(op, "file_read_at") == 0) {
+                    ArrayBuf *dst = vm_req_arr(vm, ins->names[0], ARR_PAK8, "file_read_at");
+                    int64_t fd = vals[0], off = vals[1], max_n = vals[2];
+                    if (off < 0 || max_n < 0 || (size_t)max_n > dst->nbytes) die(2, "file_read_at: out of bounds");
+                    if (fd < 0) { vm_push(vm, val_int(-1)); break; }
+                    int64_t total = 0;
+                    while (total < max_n) {
+                        ssize_t r = pread((int)fd, (uint8_t *)dst->data + total, (size_t)(max_n - total), (off_t)(off + total));
+                        if (r < 0) { if (errno == EINTR) continue; total = -1; break; }
+                        if (r == 0) break;
+                        total += (int64_t)r;
+                    }
+                    vm_push(vm, val_int(total));
+                } else if (strcmp(op, "file_size") == 0) {
+                    int64_t fd = vals[0];
+                    if (fd < 0) { vm_push(vm, val_int(-1)); break; }
+                    off_t sz = lseek((int)fd, 0, SEEK_END);
+                    if (sz >= 0) (void)lseek((int)fd, 0, SEEK_SET);
+                    vm_push(vm, val_int((int64_t)sz));
+                } else if (strcmp(op, "file_close") == 0) {
+                    int64_t fd = vals[0];
+                    if (fd < 0) { vm_push(vm, val_int(-1)); break; }
+                    vm_push(vm, val_int(close((int)fd) == 0 ? 0 : -1));
+                } else if (strcmp(op, "dot_i8") == 0) {
+                    ArrayBuf *a = vm_req_arr(vm, ins->names[0], ARR_PAK8, "dot_i8");
+                    ArrayBuf *b = vm_req_arr(vm, ins->names[1], ARR_PAK8, "dot_i8");
+                    int64_t aoff = vals[0], boff = vals[1], n = vals[2];
+                    if (aoff < 0 || boff < 0 || n < 0 || (size_t)n > a->nbytes || (size_t)aoff > a->nbytes - (size_t)n ||
+                        (size_t)n > b->nbytes || (size_t)boff > b->nbytes - (size_t)n) {
+                        die(2, "dot_i8: out of bounds");
+                    }
+                    const int8_t *pa = (const int8_t *)a->data + aoff;
+                    const int8_t *pb = (const int8_t *)b->data + boff;
+                    int64_t acc = 0;
+                    for (int64_t i = 0; i < n; i++) acc += (int64_t)pa[i] * (int64_t)pb[i];
+                    vm_push(vm, val_int(acc));
+                } else if (strcmp(op, "dot_i8_mt") == 0) {
+                    ArrayBuf *a = vm_req_arr(vm, ins->names[0], ARR_PAK8, "dot_i8_mt");
+                    ArrayBuf *b = vm_req_arr(vm, ins->names[1], ARR_PAK8, "dot_i8_mt");
+                    int64_t aoff = vals[0], boff = vals[1], n = vals[2], nt = vals[3];
+                    if (aoff < 0 || boff < 0 || n < 0 || (size_t)n > a->nbytes || (size_t)aoff > a->nbytes - (size_t)n ||
+                        (size_t)n > b->nbytes || (size_t)boff > b->nbytes - (size_t)n) {
+                        die(2, "dot_i8_mt: out of bounds");
+                    }
+                    const int8_t *pa = (const int8_t *)a->data + aoff;
+                    const int8_t *pb = (const int8_t *)b->data + boff;
+                    vm_push(vm, val_int(jy_dot_i8_mt_run(pa, pb, (size_t)n, (int)nt)));
+                } else if (strcmp(op, "dot_i8_mt_rep") == 0) {
+                    ArrayBuf *a = vm_req_arr(vm, ins->names[0], ARR_PAK8, "dot_i8_mt_rep");
+                    ArrayBuf *b = vm_req_arr(vm, ins->names[1], ARR_PAK8, "dot_i8_mt_rep");
+                    int64_t aoff = vals[0], boff = vals[1], n = vals[2], nt = vals[3], reps = vals[4];
+                    if (aoff < 0 || boff < 0 || n < 0 || (size_t)n > a->nbytes || (size_t)aoff > a->nbytes - (size_t)n ||
+                        (size_t)n > b->nbytes || (size_t)boff > b->nbytes - (size_t)n) {
+                        die(2, "dot_i8_mt_rep: out of bounds");
+                    }
+                    int64_t total = 0;
+                    if (reps > 0 && n > 0) {
+                        const int8_t *pa = (const int8_t *)a->data + aoff;
+                        const int8_t *pb = (const int8_t *)b->data + boff;
+                        int64_t one = jy_dot_i8_mt_run(pa, pb, (size_t)n, (int)nt);
+                        total = one * reps;
+                    }
+                    vm_push(vm, val_int(total));
+                } else if (strcmp(op, "nproc") == 0) {
+                    long np = sysconf(_SC_NPROCESSORS_ONLN);
+                    vm_push(vm, val_int(np > 0 ? (int64_t)np : 1));
+                } else if (strcmp(op, "arena_alloc") == 0) {
+                    int64_t req = vals[0];
+                    if (req < 0) die(2, "arena_alloc: negative size");
+                    size_t aligned = ((size_t)req + 15u) & ~(size_t)15u;
+                    if (aligned > SIZE_MAX - vm->dyn_arena_cur) die(2, "arena_alloc: overflow");
+                    size_t need = vm->dyn_arena_cur + aligned;
+                    if (need > vm->dyn_arena_cap) {
+                        size_t ncap = vm->dyn_arena_cap ? vm->dyn_arena_cap : (1024u * 1024u);
+                        while (ncap < need) {
+                            if (ncap > SIZE_MAX / 2u) die(2, "arena_alloc: out of memory");
+                            ncap *= 2u;
+                        }
+                        uint8_t *nb = (uint8_t *)calloc(ncap, 1);
+                        if (!nb) die(2, "arena_alloc: out of memory");
+                        if (vm->dyn_arena && vm->dyn_arena_cur > 0) {
+                            memcpy(nb, vm->dyn_arena, vm->dyn_arena_cur);
+                        }
+                        free(vm->dyn_arena);
+                        vm->dyn_arena = nb;
+                        vm->dyn_arena_cap = ncap;
+                    }
+                    size_t off = vm->dyn_arena_cur;
+                    vm->dyn_arena_cur = need;
+                    vm_push(vm, val_int((int64_t)off));
+                } else if (strcmp(op, "arena_mark") == 0) {
+                    vm_push(vm, val_int((int64_t)vm->dyn_arena_cur));
+                } else if (strcmp(op, "arena_reset") == 0) {
+                    int64_t m = vals[0];
+                    if (m < 0 || (size_t)m > vm->dyn_arena_cur) die(2, "arena_reset: out of bounds");
+                    vm->dyn_arena_cur = (size_t)m;
+                    vm_push(vm, val_int(m));
+                } else if (strcmp(op, "arena_cap") == 0) {
+                    vm_push(vm, val_int((int64_t)vm->dyn_arena_cap));
+                } else if (strcmp(op, "arena_u8_read") == 0) {
+                    int64_t off = vals[0];
+                    if (off < 0 || (size_t)off >= vm->dyn_arena_cur || !vm->dyn_arena) {
+                        die(2, "arena_u8_read: out of bounds");
+                    }
+                    vm_push(vm, val_int((int64_t)vm->dyn_arena[off]));
+                } else if (strcmp(op, "arena_u8_write") == 0) {
+                    int64_t off = vals[0], v = vals[1];
+                    if (off < 0 || (size_t)off >= vm->dyn_arena_cur || !vm->dyn_arena) {
+                        die(2, "arena_u8_write: out of bounds");
+                    }
+                    vm->dyn_arena[off] = (uint8_t)(v & 0xFF);
+                    vm_push(vm, val_int(v & 0xFF));
+                } else if (strcmp(op, "arena_i64_read") == 0) {
+                    int64_t off = vals[0];
+                    if (off < 0 || (size_t)off + 8u > vm->dyn_arena_cur || (size_t)off > vm->dyn_arena_cur || !vm->dyn_arena) {
+                        die(2, "arena_i64_read: out of bounds");
+                    }
+                    int64_t out = 0;
+                    memcpy(&out, vm->dyn_arena + off, 8);
+                    vm_push(vm, val_int(out));
+                } else if (strcmp(op, "arena_i64_write") == 0) {
+                    int64_t off = vals[0], v = vals[1];
+                    if (off < 0 || (size_t)off + 8u > vm->dyn_arena_cur || (size_t)off > vm->dyn_arena_cur || !vm->dyn_arena) {
+                        die(2, "arena_i64_write: out of bounds");
+                    }
+                    memcpy(vm->dyn_arena + off, &v, 8);
+                    vm_push(vm, val_int(v));
+                } else if (strcmp(op, "file_mmap_open") == 0) {
+                    ArrayBuf *pb = vm_req_arr(vm, ins->names[0], ARR_PAK8, "file_mmap_open");
+                    ArrayBuf *ma = vm_req_arr(vm, ins->names[1], ARR_I64, "file_mmap_open");
+                    int64_t plen = vals[0];
+                    if (ma->len < 3) die(2, "file_mmap_open: meta array needs >= 3 elements");
+                    if (plen <= 0 || (size_t)plen > pb->nbytes || plen >= 4096) {
+                        ((int64_t *)ma->data)[0] = -1;
+                        ((int64_t *)ma->data)[1] = 0;
+                        ((int64_t *)ma->data)[2] = 0;
+                        vm_push(vm, val_int(-1));
+                    } else {
+                        char pbuf[4096];
+                        memcpy(pbuf, pb->data, (size_t)plen);
+                        pbuf[plen] = '\0';
+                        int fd = open(pbuf, O_RDONLY);
+                        if (fd < 0) {
+                            vm_push(vm, val_int(-2));
+                        } else {
+                            struct stat st;
+                            if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+                                close(fd);
+                                vm_push(vm, val_int(-3));
+                            } else {
+                                void *mm = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+                                if (mm == MAP_FAILED) {
+                                    close(fd);
+                                    vm_push(vm, val_int(-4));
+                                } else {
+                                    ((int64_t *)ma->data)[0] = (int64_t)fd;
+                                    ((int64_t *)ma->data)[1] = (int64_t)st.st_size;
+                                    ((int64_t *)ma->data)[2] = (int64_t)(uintptr_t)mm;
+                                    vm_push(vm, val_int(0));
+                                }
+                            }
+                        }
+                    }
+                } else if (strcmp(op, "file_mmap_close") == 0) {
+                    ArrayBuf *ma = vm_req_arr(vm, ins->names[0], ARR_I64, "file_mmap_close");
+                    if (ma->len < 3) die(2, "file_mmap_close: meta array needs >= 3 elements");
+                    int64_t fd = ((int64_t *)ma->data)[0];
+                    int64_t sz = ((int64_t *)ma->data)[1];
+                    int64_t addr = ((int64_t *)ma->data)[2];
+                    if (addr != 0 && sz > 0) munmap((void *)(uintptr_t)addr, (size_t)sz);
+                    if (fd >= 0) close((int)fd);
+                    ((int64_t *)ma->data)[0] = -1;
+                    ((int64_t *)ma->data)[1] = 0;
+                    ((int64_t *)ma->data)[2] = 0;
+                    vm_push(vm, val_int(0));
+                } else if (strcmp(op, "mmap_u8_read") == 0) {
+                    ArrayBuf *ma = vm_req_arr(vm, ins->names[0], ARR_I64, "mmap_u8_read");
+                    int64_t off = vals[0];
+                    if (ma->len < 3) die(2, "mmap_u8_read: meta array needs >= 3 elements");
+                    int64_t sz = ((int64_t *)ma->data)[1];
+                    int64_t addr = ((int64_t *)ma->data)[2];
+                    if (addr == 0 || off < 0 || off >= sz) die(2, "mmap_u8_read: out of bounds");
+                    vm_push(vm, val_int((int64_t)((const uint8_t *)(uintptr_t)addr)[off]));
+                } else if (strcmp(op, "mmap_copy") == 0) {
+                    ArrayBuf *dst = vm_req_arr(vm, ins->names[0], ARR_PAK8, "mmap_copy");
+                    ArrayBuf *ma = vm_req_arr(vm, ins->names[1], ARR_I64, "mmap_copy");
+                    int64_t doff = vals[0], off = vals[1], n = vals[2];
+                    if (ma->len < 3) die(2, "mmap_copy: meta array needs >= 3 elements");
+                    int64_t sz = ((int64_t *)ma->data)[1];
+                    int64_t addr = ((int64_t *)ma->data)[2];
+                    if (addr == 0 || doff < 0 || off < 0 || n < 0 ||
+                        (size_t)n > dst->nbytes || (size_t)doff > dst->nbytes - (size_t)n ||
+                        off > sz || n > sz - off) {
+                        die(2, "mmap_copy: out of bounds");
+                    }
+                    if (n > 0) memcpy(dst->data + doff, (const uint8_t *)(uintptr_t)addr + off, (size_t)n);
+                    vm_push(vm, val_int(n));
+                } else if (strcmp(op, "q8_0_matvec_mmap") == 0) {
+                    ArrayBuf *outa = vm_req_arr(vm, ins->names[0], ARR_F32, "q8_0_matvec_mmap");
+                    ArrayBuf *ma = vm_req_arr(vm, ins->names[1], ARR_I64, "q8_0_matvec_mmap");
+                    ArrayBuf *acta = vm_req_arr(vm, ins->names[2], ARR_PAK8, "q8_0_matvec_mmap");
+                    ArrayBuf *sca = vm_req_arr(vm, ins->names[3], ARR_F32, "q8_0_matvec_mmap");
+                    int64_t aoff = vals[0], rows = vals[1], cols = vals[2];
+                    (void)vals[3];
+                    if (ma->len < 3) die(2, "q8_0_matvec_mmap: bad meta");
+                    int64_t sz = ((int64_t *)ma->data)[1];
+                    int64_t addr = ((int64_t *)ma->data)[2];
+                    if (rows < 0 || cols <= 0 || (cols % 32) != 0 || aoff < 0 ||
+                        rows > outa->len || (size_t)cols > acta->nbytes || (cols / 32) > sca->len) {
+                        die(2, "q8_0_matvec_mmap: out of bounds");
+                    }
+                    int64_t nb = cols / 32;
+                    int64_t rb = nb * 34;
+                    if (addr == 0 || aoff > sz || (rows > 0 && rb > (sz - aoff) / rows)) {
+                        die(2, "q8_0_matvec_mmap: mmap range out of bounds");
+                    }
+                    const uint8_t *base = (const uint8_t *)(uintptr_t)addr + aoff;
+                    const int8_t *ax = (const int8_t *)acta->data;
+                    const float *asc = (const float *)sca->data;
+                    float *outp = (float *)outa->data;
+                    for (int64_t r = 0; r < rows; r++) {
+                        const uint8_t *rp = base + r * rb;
+                        float acc = 0.0f;
+                        for (int64_t b = 0; b < nb; b++) {
+                            const uint8_t *bp = rp + b * 34;
+                            uint16_t h = (uint16_t)bp[0] | ((uint16_t)bp[1] << 8);
+                            float wsc = jy_f16_to_f32(h);
+                            int32_t dp = 0;
+                            const int8_t *wq = (const int8_t *)(bp + 2);
+                            const int8_t *xq = ax + b * 32;
+                            for (int j = 0; j < 32; j++) dp += (int32_t)wq[j] * (int32_t)xq[j];
+                            acc += (wsc * asc[b]) * (float)dp;
+                        }
+                        outp[r] = acc;
+                    }
+                    vm_push(vm, val_int(rows));
+                } else if (strcmp(op, "q4_k_matvec_mmap") == 0) {
+                    ArrayBuf *outa = vm_req_arr(vm, ins->names[0], ARR_F32, "q4_k_matvec_mmap");
+                    ArrayBuf *ma = vm_req_arr(vm, ins->names[1], ARR_I64, "q4_k_matvec_mmap");
+                    ArrayBuf *xa = vm_req_arr(vm, ins->names[2], ARR_F32, "q4_k_matvec_mmap");
+                    int64_t aoff = vals[0], rows = vals[1], cols = vals[2];
+                    (void)vals[3];
+                    if (ma->len < 3) die(2, "q4_k_matvec_mmap: bad meta");
+                    int64_t sz = ((int64_t *)ma->data)[1];
+                    int64_t addr = ((int64_t *)ma->data)[2];
+                    if (rows < 0 || cols <= 0 || (cols % 256) != 0 || aoff < 0 ||
+                        rows > outa->len || cols > xa->len) {
+                        die(2, "q4_k_matvec_mmap: out of bounds");
+                    }
+                    int64_t nb = cols / 256;
+                    int64_t rb = nb * 144;
+                    if (addr == 0 || aoff > sz || (rows > 0 && rb > (sz - aoff) / rows)) {
+                        die(2, "q4_k_matvec_mmap: mmap range out of bounds");
+                    }
+                    const uint8_t *base = (const uint8_t *)(uintptr_t)addr + aoff;
+                    const float *xp = (const float *)xa->data;
+                    float *outp = (float *)outa->data;
+                    for (int64_t r = 0; r < rows; r++) {
+                        const uint8_t *rp = base + r * rb;
+                        float acc = 0.0f;
+                        for (int64_t b = 0; b < nb; b++) {
+                            const uint8_t *bp = rp + b * 144;
+                            float d = jy_f16_to_f32((uint16_t)bp[0] | ((uint16_t)bp[1] << 8));
+                            float dmin = jy_f16_to_f32((uint16_t)bp[2] | ((uint16_t)bp[3] << 8));
+                            const uint8_t *sc = bp + 4;
+                            const uint8_t *qs = bp + 16;
+                            int isb = 0;
+                            for (int ch = 0; ch < 4; ch++) {
+                                uint8_t s1, m1, s2, m2;
+                                if (isb < 4) {
+                                    s1 = sc[isb] & 63; m1 = sc[isb + 4] & 63;
+                                } else {
+                                    s1 = (uint8_t)((sc[isb + 4] & 0xF) | ((sc[isb - 4] >> 6) << 4));
+                                    m1 = (uint8_t)((sc[isb + 4] >> 4) | ((sc[isb] >> 6) << 4));
+                                }
+                                if (isb + 1 < 4) {
+                                    s2 = sc[isb + 1] & 63; m2 = sc[isb + 5] & 63;
+                                } else {
+                                    s2 = (uint8_t)((sc[isb + 5] & 0xF) | ((sc[isb - 3] >> 6) << 4));
+                                    m2 = (uint8_t)((sc[isb + 5] >> 4) | ((sc[isb + 1] >> 6) << 4));
+                                }
+                                float ds1 = d * (float)s1, dm1 = dmin * (float)m1;
+                                float ds2 = d * (float)s2, dm2 = dmin * (float)m2;
+                                const float *xb = xp + b * 256 + ch * 64;
+                                const uint8_t *qp = qs + ch * 32;
+                                for (int l = 0; l < 32; l++) {
+                                    uint8_t bv = qp[l];
+                                    acc += (ds1 * (float)(bv & 15) - dm1) * xb[l];
+                                    acc += (ds2 * (float)(bv >> 4) - dm2) * xb[32 + l];
+                                }
+                                isb += 2;
+                            }
+                        }
+                        outp[r] = acc;
+                    }
+                    vm_push(vm, val_int(rows));
+                } else if (strcmp(op, "f16_matvec_mmap") == 0) {
+                    ArrayBuf *outa = vm_req_arr(vm, ins->names[0], ARR_F32, "f16_matvec_mmap");
+                    ArrayBuf *ma = vm_req_arr(vm, ins->names[1], ARR_I64, "f16_matvec_mmap");
+                    ArrayBuf *xa = vm_req_arr(vm, ins->names[2], ARR_F32, "f16_matvec_mmap");
+                    int64_t aoff = vals[0], rows = vals[1], cols = vals[2];
+                    (void)vals[3];
+                    if (ma->len < 3) die(2, "f16_matvec_mmap: bad meta");
+                    int64_t sz = ((int64_t *)ma->data)[1];
+                    int64_t addr = ((int64_t *)ma->data)[2];
+                    if (rows < 0 || cols <= 0 || aoff < 0 || rows > outa->len || cols > xa->len) {
+                        die(2, "f16_matvec_mmap: out of bounds");
+                    }
+                    int64_t rb = cols * 2;
+                    if (addr == 0 || aoff > sz || (rows > 0 && rb > (sz - aoff) / rows)) {
+                        die(2, "f16_matvec_mmap: mmap range out of bounds");
+                    }
+                    const uint8_t *base = (const uint8_t *)(uintptr_t)addr + aoff;
+                    const float *xp = (const float *)xa->data;
+                    float *outp = (float *)outa->data;
+                    for (int64_t r = 0; r < rows; r++) {
+                        const uint8_t *rp = base + r * rb;
+                        float acc = 0.0f;
+                        for (int64_t c = 0; c < cols; c++) {
+                            uint16_t h = (uint16_t)rp[c * 2] | ((uint16_t)rp[c * 2 + 1] << 8);
+                            acc += jy_f16_to_f32(h) * xp[c];
+                        }
+                        outp[r] = acc;
+                    }
+                    vm_push(vm, val_int(rows));
+                } else if (strcmp(op, "q5_0_matvec_mmap") == 0) {
+                    ArrayBuf *outa = vm_req_arr(vm, ins->names[0], ARR_F32, "q5_0_matvec_mmap");
+                    ArrayBuf *ma = vm_req_arr(vm, ins->names[1], ARR_I64, "q5_0_matvec_mmap");
+                    ArrayBuf *xa = vm_req_arr(vm, ins->names[2], ARR_F32, "q5_0_matvec_mmap");
+                    int64_t aoff = vals[0], rows = vals[1], cols = vals[2];
+                    (void)vals[3];
+                    if (ma->len < 3) die(2, "q5_0_matvec_mmap: bad meta");
+                    int64_t sz = ((int64_t *)ma->data)[1];
+                    int64_t addr = ((int64_t *)ma->data)[2];
+                    if (rows < 0 || cols <= 0 || (cols & 31) != 0 || aoff < 0 || rows > outa->len || cols > xa->len) {
+                        die(2, "q5_0_matvec_mmap: out of bounds");
+                    }
+                    int64_t nb = cols / 32;
+                    int64_t rb = nb * 22;
+                    if (addr == 0 || aoff > sz || (rows > 0 && rb > (sz - aoff) / rows)) {
+                        die(2, "q5_0_matvec_mmap: mmap range out of bounds");
+                    }
+                    const uint8_t *base = (const uint8_t *)(uintptr_t)addr + aoff;
+                    const float *xp = (const float *)xa->data;
+                    float *outp = (float *)outa->data;
+                    for (int64_t r = 0; r < rows; r++) {
+                        const uint8_t *rp = base + r * rb;
+                        float acc = 0.0f;
+                        for (int64_t b = 0; b < nb; b++) {
+                            const uint8_t *bp = rp + b * 22;
+                            float d = jy_f16_to_f32((uint16_t)bp[0] | ((uint16_t)bp[1] << 8));
+                            uint32_t qh = (uint32_t)bp[2] | ((uint32_t)bp[3] << 8) | ((uint32_t)bp[4] << 16) | ((uint32_t)bp[5] << 24);
+                            float bsum = 0.0f;
+                            const float *xb = xp + b * 32;
+                            for (int j = 0; j < 16; j++) {
+                                uint8_t bv = bp[6 + j];
+                                int x0 = (int)(bv & 15U) | (int)(((qh >> j) & 1U) << 4);
+                                int x1 = (int)(bv >> 4) | (int)(((qh >> (j + 16)) & 1U) << 4);
+                                bsum += (float)(x0 - 16) * xb[j];
+                                bsum += (float)(x1 - 16) * xb[j + 16];
+                            }
+                            acc += d * bsum;
+                        }
+                        outp[r] = acc;
+                    }
+                    vm_push(vm, val_int(rows));
+                } else if (strcmp(op, "q6_k_matvec_mmap") == 0) {
+                    ArrayBuf *outa = vm_req_arr(vm, ins->names[0], ARR_F32, "q6_k_matvec_mmap");
+                    ArrayBuf *ma = vm_req_arr(vm, ins->names[1], ARR_I64, "q6_k_matvec_mmap");
+                    ArrayBuf *xa = vm_req_arr(vm, ins->names[2], ARR_F32, "q6_k_matvec_mmap");
+                    int64_t aoff = vals[0], rows = vals[1], cols = vals[2];
+                    (void)vals[3];
+                    if (ma->len < 3) die(2, "q6_k_matvec_mmap: bad meta");
+                    int64_t sz = ((int64_t *)ma->data)[1];
+                    int64_t addr = ((int64_t *)ma->data)[2];
+                    if (rows < 0 || cols <= 0 || (cols & 255) != 0 || aoff < 0 || rows > outa->len || cols > xa->len) {
+                        die(2, "q6_k_matvec_mmap: out of bounds");
+                    }
+                    int64_t nb = cols / 256;
+                    int64_t rb = nb * 210;
+                    if (addr == 0 || aoff > sz || (rows > 0 && rb > (sz - aoff) / rows)) {
+                        die(2, "q6_k_matvec_mmap: mmap range out of bounds");
+                    }
+                    const uint8_t *base = (const uint8_t *)(uintptr_t)addr + aoff;
+                    const float *xp = (const float *)xa->data;
+                    float *outp = (float *)outa->data;
+                    for (int64_t r = 0; r < rows; r++) {
+                        const uint8_t *rp = base + r * rb;
+                        float acc = 0.0f;
+                        for (int64_t b = 0; b < nb; b++) {
+                            const uint8_t *bp = rp + b * 210;
+                            float d = jy_f16_to_f32((uint16_t)bp[208] | ((uint16_t)bp[209] << 8));
+                            for (int half_i = 0; half_i < 2; half_i++) {
+                                const uint8_t *ql = bp + half_i * 64;
+                                const uint8_t *qh = bp + 128 + half_i * 32;
+                                const int8_t *sc = (const int8_t *)(bp + 192 + half_i * 8);
+                                const float *xh = xp + b * 256 + half_i * 128;
+                                for (int l = 0; l < 32; l++) {
+                                    int is_b = l >> 4;
+                                    uint8_t ql0 = ql[l], ql1 = ql[l + 32], qhv = qh[l];
+                                    int q1 = (int)((ql0 & 15U) | (((qhv >> 0) & 3U) << 4)) - 32;
+                                    int q2 = (int)((ql1 & 15U) | (((qhv >> 2) & 3U) << 4)) - 32;
+                                    int q3 = (int)((ql0 >> 4)  | (((qhv >> 4) & 3U) << 4)) - 32;
+                                    int q4 = (int)((ql1 >> 4)  | (((qhv >> 6) & 3U) << 4)) - 32;
+                                    acc += d * ((float)(sc[is_b + 0] * q1) * xh[l]);
+                                    acc += d * ((float)(sc[is_b + 2] * q2) * xh[l + 32]);
+                                    acc += d * ((float)(sc[is_b + 4] * q3) * xh[l + 64]);
+                                    acc += d * ((float)(sc[is_b + 6] * q4) * xh[l + 96]);
+                                }
+                            }
+                        }
+                        outp[r] = acc;
+                    }
+                    vm_push(vm, val_int(rows));
                 } else {
-                    die(2, "bilinmeyen TR_EXPR: %s", op);
+                    die(2, "unknown TR_EXPR: %s", op);
                 }
                 break;
             }
@@ -2541,7 +3389,7 @@ static void vm_init(VM *vm, Prog *pr) {
     memset(vm, 0, sizeof(*vm));
     vm->pr = pr;
     vm->cur_env = &vm->glob;
-    vm->kalite = 1; /* default "kayıpsız" (act_g64=1) */
+    vm->quality = 1; /* default "lossless" (act_g64=1) */
 }
 
 static void vm_free(VM *vm) {
@@ -2556,6 +3404,7 @@ static void vm_free(VM *vm) {
     }
     free(vm->arrs);
     free(vm->kcalls);
+    free(vm->dyn_arena);
     memset(vm, 0, sizeof(*vm));
 }
 
@@ -2604,18 +3453,20 @@ static bool parse_line(Prog *pr, const char *line, int lineno) {
     bool ok = parse_statement(&ps);
     toklist_free(&tl);
     if (!ok) {
-        if (lineno > 0) fprintf(stderr, "Satir %d: sozdizimi hatasi: %s\n", lineno, pr->err);
-        else fprintf(stderr, "Sozdizimi hatasi: %s\n", pr->err);
+        if (lineno > 0) fprintf(stderr, "Line %d: syntax error: %s\n", lineno, pr->err);
+        else fprintf(stderr, "Syntax error: %s\n", pr->err);
     }
     return ok;
 }
+
+#include "jytronc.h"
 
 static int run_repl(void) {
     Prog pr; prog_init(&pr);
     pr.repl_mode = true;
     VM vm; vm_init(&vm, &pr);
     bool tty = isatty(STDIN_FILENO);
-    if (tty) puts("Jytron " JYTRON_VERSION " (bagimsiz yerel calisma zamani; cikmak icin 'cik' veya Ctrl-D)");
+    if (tty) puts("Jytron " JYTRON_VERSION " (standalone native runtime; type 'exit' or Ctrl-D to quit)");
     char *line = NULL;
     size_t cap = 0;
     size_t exec_pc = 0;
@@ -2631,7 +3482,7 @@ static int run_repl(void) {
         if (pr.block_len == 0) {
             const char *s = line;
             while (*s && isspace((unsigned char)*s)) s++;
-            if (strcmp(s, "exit") == 0 || strcmp(s, "quit") == 0 || strcmp(s, "cik") == 0) break;
+            if (strcmp(s, "exit") == 0 || strcmp(s, "quit") == 0) break;
         }
         size_t saved_code = pr.code_len;
         size_t saved_blocks = pr.block_len;
@@ -2653,19 +3504,412 @@ static int run_repl(void) {
 }
 
 static void print_usage(void) {
-    puts("kullanim: jytron [--bytecode] [--metrics] [--version] [-c \"kod\"] [dosya.jy]");
-    puts("  (argumansiz calistirildiginda etkilesimli REPL acilir)");
+    puts("usage: jytron [options] [-c \"code\" | file.jy | build file.jy [-o out]]");
+    puts("  (run with no arguments to start the interactive REPL)");
+    puts("commands:");
+    puts("  build <file.jy> [-o <out>]   compile to a zero-libc ARM64 Linux ELF64 binary");
+    puts("  check <file.jy>              parse/validate syntax and includes without running");
+    puts("  fmt [--check | -w] <file.jy> canonical 2-space Jytron formatter");
+    puts("  test [path]                  run test_*.jy files (checks exit code 0)");
+    puts("options:");
+    puts("  -c \"code\"                   execute inline Jytron code");
+    puts("  --bytecode                   print compiled bytecode and exit");
+    puts("  --metrics                    print runtime kernel metrics as JSON to stderr");
+    puts("  --profile                    print wall time and peak RSS as JSON to stderr");
+    puts("  -V, --version                show version and exit");
+    puts("  -h, --help                   show this help message and exit");
+}
+
+static void print_compiler_usage(void) {
+    puts("usage: jytronc <file.jy> [-o <output>]");
+    puts("  compiles Jytron source directly to a zero-libc ARM64 Linux ELF64 binary.");
+    puts("  (100% standalone C11 compiler - zero Python required)");
+}
+
+typedef struct {
+    char *stack[32];
+    int depth;
+    char **seen;
+    size_t seen_len, seen_cap;
+} IncCtx;
+
+static void jy_norm_path(const char *raw, char *out, size_t out_sz) {
+    int is_abs = (raw[0] == '/');
+    char tmp[4096];
+    size_t rlen = strlen(raw);
+    if (rlen >= sizeof(tmp)) rlen = sizeof(tmp) - 1;
+    memcpy(tmp, raw, rlen);
+    tmp[rlen] = '\0';
+
+    char *parts[256];
+    int n = 0;
+    char *save = NULL;
+    for (char *tok = strtok_r(tmp, "/", &save); tok; tok = strtok_r(NULL, "/", &save)) {
+        if (strcmp(tok, ".") == 0 || tok[0] == '\0') continue;
+        if (strcmp(tok, "..") == 0) {
+            if (n > 0 && strcmp(parts[n - 1], "..") != 0) {
+                n--;
+            } else if (!is_abs && n < 256) {
+                parts[n++] = tok;
+            }
+        } else if (n < 256) {
+            parts[n++] = tok;
+        }
+    }
+    size_t pos = 0;
+    if (is_abs && pos + 1 < out_sz) out[pos++] = '/';
+    for (int i = 0; i < n; i++) {
+        if (i > 0 && pos + 1 < out_sz) out[pos++] = '/';
+        size_t l = strlen(parts[i]);
+        if (pos + l >= out_sz) l = out_sz - 1 - pos;
+        memcpy(out + pos, parts[i], l);
+        pos += l;
+    }
+    if (pos == 0 && out_sz > 1) out[pos++] = '.';
+    out[pos] = '\0';
+}
+
+static bool jy_parse_include_line(const char *line, char *rel_out, size_t rel_sz) {
+    const char *p = line;
+    while (*p == ' ' || *p == '\t') p++;
+    if (strncmp(p, "include", 7) != 0) return false;
+    if (p[7] != ' ' && p[7] != '\t') return false;
+    p += 7;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p != '"') return false;
+    p++;
+    size_t n = 0;
+    while (*p && *p != '"' && *p != '\n' && *p != '\r') {
+        if (n + 1 >= rel_sz) return false;
+        rel_out[n++] = *p++;
+    }
+    if (*p != '"' || n == 0) return false;
+    rel_out[n] = '\0';
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    return (*p == '\0' || *p == '#');
+}
+
+static bool parse_source_file_rec(Prog *pr, const char *path, IncCtx *inc) {
+    char norm[4096];
+    jy_norm_path(path, norm, sizeof(norm));
+    if (inc->depth >= 16) die(1, "Error: include depth limit (16) exceeded at %s", norm);
+    for (int i = 0; i < inc->depth; i++) {
+        if (strcmp(inc->stack[i], norm) == 0) {
+            die(1, "Error: circular include detected: %s", norm);
+        }
+    }
+    for (size_t i = 0; i < inc->seen_len; i++) {
+        if (strcmp(inc->seen[i], norm) == 0) return true; /* include-once */
+    }
+    FILE *f = fopen(path, "r");
+    if (!f) die(1, "Error: cannot open file: %s (%s)", path, strerror(errno));
+    inc->stack[inc->depth++] = xstrdup(norm);
+
+    const char *slash = strrchr(norm, '/');
+    size_t dlen = slash ? (size_t)(slash - norm) : 0;
+
+    char *line = NULL;
+    size_t cap = 0;
+    int ln = 1;
+    bool ok = true;
+    while (getline(&line, &cap, f) >= 0) {
+        char rel[4096];
+        if (jy_parse_include_line(line, rel, sizeof(rel))) {
+            char next_path[4096];
+            if (rel[0] == '/') {
+                snprintf(next_path, sizeof(next_path), "%s", rel);
+            } else if (slash) {
+                size_t rlen = strlen(rel);
+                if (dlen + 1 + rlen >= sizeof(next_path)) {
+                    die(1, "Error: include path too long: %s", rel);
+                }
+                if (dlen == 0) {
+                    next_path[0] = '/';
+                    memcpy(next_path + 1, rel, rlen + 1);
+                } else {
+                    memcpy(next_path, norm, dlen);
+                    next_path[dlen] = '/';
+                    memcpy(next_path + dlen + 1, rel, rlen + 1);
+                }
+            } else {
+                snprintf(next_path, sizeof(next_path), "%s", rel);
+            }
+            if (!parse_source_file_rec(pr, next_path, inc)) { ok = false; break; }
+            ln++;
+            continue;
+        }
+        if (!parse_line(pr, line, ln++)) { ok = false; break; }
+    }
+    free(line);
+    fclose(f);
+    free(inc->stack[--inc->depth]);
+    if (ok) {
+        if (inc->seen_len == inc->seen_cap) {
+            inc->seen_cap = inc->seen_cap ? inc->seen_cap * 2 : 16;
+            inc->seen = (char **)xrealloc(inc->seen, inc->seen_cap * sizeof(char *));
+        }
+        inc->seen[inc->seen_len++] = xstrdup(norm);
+    }
+    return ok;
+}
+
+static bool parse_source_file(Prog *pr, const char *path) {
+    IncCtx inc;
+    memset(&inc, 0, sizeof(inc));
+    bool ok = parse_source_file_rec(pr, path, &inc);
+    for (int i = 0; i < inc.depth; i++) free(inc.stack[i]);
+    for (size_t i = 0; i < inc.seen_len; i++) free(inc.seen[i]);
+    free(inc.seen);
+    return ok;
+}
+
+static int run_compiler_cli(int argc, char **argv) {
+    if (argc == 0) {
+        print_compiler_usage();
+        return 0;
+    }
+    const char *src_path = NULL;
+    const char *out_path = NULL;
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "--version") == 0 || strcmp(argv[i], "-V") == 0) {
+            puts("jytronc " JYTRON_VERSION " (standalone C11 ARM64 AOT ELF64 compiler)");
+            return 0;
+        } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+            print_compiler_usage();
+            return 0;
+        } else if (strcmp(argv[i], "-o") == 0) {
+            if (i + 1 >= argc) die(1, "Error: -o expects an output file path");
+            out_path = argv[++i];
+        } else if (argv[i][0] == '-' && argv[i][1] != '\0') {
+            die(1, "Error: unknown option: %s", argv[i]);
+        } else if (!src_path) {
+            src_path = argv[i];
+        } else {
+            die(1, "Error: unexpected argument: %s", argv[i]);
+        }
+    }
+    if (!src_path) die(1, "Error: no source file specified");
+
+    Prog pr;
+    prog_init(&pr);
+    if (!parse_source_file(&pr, src_path)) {
+        prog_free(&pr);
+        return 1;
+    }
+    if (pr.block_len != 0) {
+        fprintf(stderr, "Error: unclosed block (missing 'end')\n");
+        prog_free(&pr);
+        return 1;
+    }
+
+    char *default_out = NULL;
+    if (!out_path) {
+        size_t n = strlen(src_path);
+        if (n > 3 && strcmp(src_path + n - 3, ".jy") == 0) {
+            default_out = xmalloc(n - 2);
+            memcpy(default_out, src_path, n - 3);
+            default_out[n - 3] = '\0';
+        } else {
+            default_out = xmalloc(n + 5);
+            memcpy(default_out, src_path, n);
+            memcpy(default_out + n, ".elf", 5);
+        }
+        out_path = default_out;
+    }
+
+    char err[256] = {0};
+    if (jytronc_compile_prog(&pr, out_path, err, sizeof(err)) != 0) {
+        fprintf(stderr, "Compile error: %s\n", err);
+        free(default_out);
+        prog_free(&pr);
+        return 1;
+    }
+    FILE *chk = fopen(out_path, "rb");
+    long sz = 0;
+    if (chk) { fseek(chk, 0, SEEK_END); sz = ftell(chk); fclose(chk); }
+    printf("%s written: %ld bytes (standalone ARM64 Linux ELF64)\n", out_path, sz);
+    free(default_out);
+    prog_free(&pr);
+    return 0;
+}
+
+static bool invoked_as_jytronc(const char *argv0) {
+    if (!argv0) return false;
+    const char *base = strrchr(argv0, '/');
+    base = base ? base + 1 : argv0;
+    return strcmp(base, "jytronc") == 0 || strcmp(base, "jytronc.exe") == 0;
+}
+
+static bool jy_starts_kw(const char *s, const char *kw) {
+    size_t n = strlen(kw);
+    return strncmp(s, kw, n) == 0 && (s[n] == '\0' || s[n] == ' ' || s[n] == '\t' || s[n] == '(' || s[n] == '#');
+}
+
+static int run_fmt_cli(int argc, char **argv) {
+    bool check = false, write_in = false;
+    const char *path = NULL;
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "--check") == 0) check = true;
+        else if (strcmp(argv[i], "-w") == 0) write_in = true;
+        else path = argv[i];
+    }
+    if (!path) {
+        fprintf(stderr, "usage: jytron fmt [--check | -w] <file.jy>\n");
+        return 1;
+    }
+    FILE *fp = fopen(path, "rb");
+    if (!fp) { fprintf(stderr, "jytron fmt: cannot open '%s'\n", path); return 1; }
+    fseek(fp, 0, SEEK_END);
+    long sz = ftell(fp);
+    if (sz < 0 || sz > 4 * 1024 * 1024) { fclose(fp); fprintf(stderr, "jytron fmt: invalid size\n"); return 1; }
+    fseek(fp, 0, SEEK_SET);
+    char *src = xmalloc((size_t)sz + 1);
+    size_t rd = fread(src, 1, (size_t)sz, fp);
+    fclose(fp);
+    src[rd] = '\0';
+
+    size_t cap = rd * 2 + 64, olen = 0;
+    char *out = xmalloc(cap);
+    int indent = 0, blank = 0;
+    size_t pos = 0;
+    while (pos <= rd) {
+        size_t eol = pos;
+        while (eol < rd && src[eol] != '\n' && src[eol] != '\r') eol++;
+        size_t s = pos, e = eol;
+        while (s < e && (src[s] == ' ' || src[s] == '\t')) s++;
+        while (e > s && (src[e - 1] == ' ' || src[e - 1] == '\t')) e--;
+        if (s == e) {
+            if (olen > 0 && blank == 0) {
+                if (olen + 2 > cap) { cap *= 2; out = xrealloc(out, cap); }
+                out[olen++] = '\n';
+                blank = 1;
+            }
+        } else {
+            blank = 0;
+            size_t tlen = e - s;
+            char *tmp = xmalloc(tlen + 1);
+            memcpy(tmp, src + s, tlen);
+            tmp[tlen] = '\0';
+            if (jy_starts_kw(tmp, "end") || jy_starts_kw(tmp, "else") || jy_starts_kw(tmp, "elif")) {
+                if (indent > 0) indent--;
+            }
+            size_t pad = (size_t)indent * 2;
+            while (olen + pad + tlen + 2 > cap) { cap *= 2; out = xrealloc(out, cap); }
+            memset(out + olen, ' ', pad); olen += pad;
+            memcpy(out + olen, tmp, tlen); olen += tlen;
+            out[olen++] = '\n';
+            if (jy_starts_kw(tmp, "fn") || jy_starts_kw(tmp, "if") || jy_starts_kw(tmp, "while") ||
+                jy_starts_kw(tmp, "else") || jy_starts_kw(tmp, "elif")) {
+                indent++;
+            }
+            free(tmp);
+        }
+        if (eol >= rd) break;
+        pos = eol + 1;
+        if (pos < rd && src[eol] == '\r' && src[pos] == '\n') pos++;
+    }
+    while (olen > 1 && out[olen - 1] == '\n' && out[olen - 2] == '\n') olen--;
+    out[olen] = '\0';
+
+    bool same = (olen == rd && memcmp(out, src, rd) == 0);
+    if (check) {
+        free(src); free(out);
+        if (!same) fprintf(stderr, "jytron fmt: '%s' is not formatted\n", path);
+        return same ? 0 : 1;
+    }
+    if (write_in) {
+        FILE *wf = fopen(path, "wb");
+        if (!wf) { free(src); free(out); fprintf(stderr, "jytron fmt: cannot write '%s'\n", path); return 1; }
+        fwrite(out, 1, olen, wf);
+        fclose(wf);
+    } else {
+        fwrite(out, 1, olen, stdout);
+    }
+    free(src); free(out);
+    return 0;
+}
+
+static int run_one_test_file(const char *path) {
+    Prog pr; prog_init(&pr);
+    if (!parse_source_file(&pr, path) || pr.block_len != 0) {
+        if (pr.block_len != 0) fprintf(stderr, "FAIL %s: unclosed block\n", path);
+        else fprintf(stderr, "FAIL %s: parse error\n", path);
+        prog_free(&pr);
+        return 1;
+    }
+    VM vm; vm_init(&vm, &pr);
+    vm_run_from(&vm, 0);
+    vm_free(&vm);
+    prog_free(&pr);
+    printf("PASS %s\n", path);
+    return 0;
+}
+
+static int run_test_cli(int argc, char **argv) {
+    const char *target = (argc >= 1) ? argv[0] : ".";
+    struct stat st;
+    if (stat(target, &st) != 0) {
+        fprintf(stderr, "jytron test: cannot access '%s'\n", target);
+        return 1;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        int f = run_one_test_file(target);
+        printf("jytron test: %d passed, %d failed\n", f ? 0 : 1, f);
+        return f ? 1 : 0;
+    }
+    DIR *dp = opendir(target);
+    if (!dp) { fprintf(stderr, "jytron test: cannot open dir '%s'\n", target); return 1; }
+    int passed = 0, failed = 0;
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        size_t nl = strlen(de->d_name);
+        if (nl > 8 && strncmp(de->d_name, "test_", 5) == 0 && strcmp(de->d_name + nl - 3, ".jy") == 0) {
+            char full[4096];
+            snprintf(full, sizeof(full), "%s/%s", target, de->d_name);
+            if (run_one_test_file(full) == 0) passed++;
+            else failed++;
+        }
+    }
+    closedir(dp);
+    printf("jytron test: %d passed, %d failed\n", passed, failed);
+    return failed ? 1 : 0;
 }
 
 int main(int argc, char **argv) {
     fesetround(FE_TONEAREST);
-    bool show_bc = false, show_metrics = false;
+    if (invoked_as_jytronc(argv[0])) {
+        return run_compiler_cli(argc - 1, argv + 1);
+    }
+    if (argc >= 2 && strcmp(argv[1], "build") == 0) {
+        return run_compiler_cli(argc - 2, argv + 2);
+    }
+    if (argc >= 2 && strcmp(argv[1], "fmt") == 0) {
+        return run_fmt_cli(argc - 2, argv + 2);
+    }
+    if (argc >= 2 && strcmp(argv[1], "test") == 0) {
+        return run_test_cli(argc - 2, argv + 2);
+    }
+    if (argc >= 2 && strcmp(argv[1], "check") == 0) {
+        if (argc < 3) { fprintf(stderr, "usage: jytron check <file.jy>\n"); return 1; }
+        Prog cp; prog_init(&cp);
+        bool ok = parse_source_file(&cp, argv[2]);
+        if (ok && cp.block_len != 0) {
+            fprintf(stderr, "Error: %s: unclosed block (missing 'end')\n", argv[2]);
+            ok = false;
+        }
+        prog_free(&cp);
+        if (ok) printf("check ok: %s\n", argv[2]);
+        return ok ? 0 : 1;
+    }
+
+    bool show_bc = false, show_metrics = false, show_profile = false;
     const char *inline_code = NULL;
     const char *path = NULL;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--version") == 0 || strcmp(argv[i], "-V") == 0) {
-            puts("jytron " JYTRON_VERSION " (standalone C11 VM)");
+            puts("jytron " JYTRON_VERSION " (standalone C11 runtime + ARM64 AOT compiler)");
             return 0;
         } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             print_usage();
@@ -2674,14 +3918,18 @@ int main(int argc, char **argv) {
             show_bc = true;
         } else if (strcmp(argv[i], "--metrics") == 0) {
             show_metrics = true;
+        } else if (strcmp(argv[i], "--profile") == 0) {
+            show_profile = true;
         } else if (strcmp(argv[i], "-c") == 0) {
-            if (i + 1 >= argc) die(1, "Hata: -c bir kod dizgesi bekliyor");
+            if (i + 1 >= argc) die(1, "Error: -c expects a code string");
             inline_code = argv[++i];
-        } else if (argv[i][0] == '-' && argv[i][1] != '\0') {
-            die(1, "Bilinmeyen secenek: %s", argv[i]);
+        } else if (!path && argv[i][0] == '-' && argv[i][1] != '\0') {
+            die(1, "Error: unknown option: %s", argv[i]);
         } else {
-            if (path) die(1, "Birden fazla dosya belirtildi");
             path = argv[i];
+            g_prog_argc = argc - i;
+            g_prog_argv = &argv[i];
+            break;
         }
     }
 
@@ -2699,23 +3947,14 @@ int main(int argc, char **argv) {
         }
         free(dup);
     } else {
-        FILE *f = fopen(path, "r");
-        if (!f) die(1, "Hata: dosya acilamadi: %s (%s)", path, strerror(errno));
-        char *line = NULL;
-        size_t cap = 0;
-        int ln = 1;
-        while (getline(&line, &cap, f) >= 0) {
-            if (!parse_line(&pr, line, ln++)) {
-                free(line); fclose(f); prog_free(&pr);
-                return 1;
-            }
+        if (!parse_source_file(&pr, path)) {
+            prog_free(&pr);
+            return 1;
         }
-        free(line);
-        fclose(f);
     }
 
     if (pr.block_len != 0) {
-        fprintf(stderr, "Hata: son ile kapatilmamis blok var\n");
+        fprintf(stderr, "Error: unclosed block (missing 'end')\n");
         prog_free(&pr);
         return 1;
     }
@@ -2725,9 +3964,19 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
     VM vm; vm_init(&vm, &pr);
     vm_run_from(&vm, 0);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
     if (show_metrics) vm_print_metrics(&vm);
+    if (show_profile) {
+        double ms = (double)(t1.tv_sec - t0.tv_sec) * 1000.0 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
+        struct rusage ru;
+        getrusage(RUSAGE_SELF, &ru);
+        fprintf(stderr, "{\"wall_ms\":%.3f,\"max_rss_kb\":%ld,\"bytecode_ops\":%zu,\"funcs\":%zu}\n",
+                ms, ru.ru_maxrss, pr.code_len, pr.func_len);
+    }
     vm_free(&vm);
     prog_free(&pr);
     return 0;

@@ -1,0 +1,2166 @@
+# lib/transformer_stream.jy - Wave 5B: Full Multi-Layer Pure-Jytron SYS_pread64 GGUF Runner
+# Zero Python, zero C11, zero libc, zero libm. Fixed < 2.5 MB static scratch (no 64 KB cap).
+# Supports: F32 (0), F16 (1), Q5_0 (6), Q8_0 (8), Q4_K (12), Q6_K (14) + Q8_0 per-block
+#   NEON SDOT.4s fast-path (set ts_st[23] = 1 after ts_open_gguf()).
+# Full forward pass: RMSNorm, QKV (+ optional bias), NeoX RoPE, GQA + KV cache,
+#   SwiGLU FFN, tied/untied streaming lm_head with O(1) RAM top-5 + online NLL.
+
+pack8 ts_path[512]
+pack8 ts_chunk[131072]
+pack8 ts_name[256]
+pack8 ts_key[256]
+pack8 ts_pat[64]
+pack8 ts_act_i8[16384]
+pack8 ts_w_i8[2048]
+f32 ts_act_sc[512]
+array ts_mmap_meta[4]
+f32 ts_mv_out[4096]
+f32 ts_mv_x[4096]
+
+# State: [0]=fd, [1]=fsize, [2]=win_off, [3]=win_len, [4]=data_start,
+#        [5]=version, [6]=n_tensors, [7]=n_kv, [8]=align,
+#        [9]=d_model, [10]=ffn_dim, [11]=n_heads, [12]=n_kv_heads,
+#        [13]=block_count, [14]=ctx_len, [15]=vocab_size, [16]=rope_dim,
+#        [17]=bos, [18]=eos, [19]=last_err, [20]=max_seq, [21]=argmax_id,
+#        [22]=lm_head_slot, [23]=use_sdot_q8, [24]=n_threads, [25]=mmap_ok
+array ts_st[28]
+
+# Per-layer tensor table (max 36 layers x 12 slots = 432; -1 = absent)
+# Slot layout: +0 attn_norm, +1 ffn_norm, +2 ffn_gate, +3 ffn_up, +4 ffn_down,
+#              +5 attn_q, +6 attn_k, +7 attn_v, +8 attn_output,
+#              +9 attn_q.bias, +10 attn_k.bias, +11 attn_v.bias
+array ts_l_off[432]
+array ts_l_typ[432]
+array ts_l_n0[432]
+array ts_l_n1[432]
+
+# Global tensors: 0=token_embd.weight, 1=output_norm.weight, 2=output.weight
+array ts_g_off[8]
+array ts_g_typ[8]
+array ts_g_n0[8]
+array ts_g_n1[8]
+
+# Backward-compat view for Wave 4 callers: ts_t_off[0..2] mirrors globals, [16+L*10+k] mirrors layer L
+array ts_t_off[96]
+array ts_t_typ[96]
+array ts_t_n0[96]
+array ts_t_n1[96]
+
+# Top-5 streaming lm_head results + float config
+array ts_top_id[8]
+f32 ts_top_val[8]
+# ts_fcfg: [0]=rms_eps, [1]=rope_base, [2]=lm_nll, [3]=lm_max_l, [4]=lm_sum_exp, [5]=act_scale
+f32 ts_fcfg[8]
+f32 ts_eps[4]
+
+# Fixed scratch activations (fits d<=1024, ffn<=3072, kv_dim<=512)
+f32 ts_x[1024]
+f32 ts_xb[1024]
+f32 ts_q[1024]
+f32 ts_k[512]
+f32 ts_v[512]
+f32 ts_att[1024]
+f32 ts_gate[3072]
+f32 ts_up[3072]
+f32 ts_out[1024]
+f32 ts_scores[64]
+
+# KV cache: 32L x 16seq x 320 kv_dim = 163,840 floats (~1.3 MB total K+V)
+# Also fits 30L x 32seq x 192 kv_dim = 184,320 floats (exact for SmolLM2-135M!)
+f32 ts_kcache[184320]
+f32 ts_vcache[184320]
+
+# Iterative skip stack for nested GGUF ARRAY metadata
+array ts_sk_cnt[16]
+array ts_sk_vt[16]
+
+# Scratch for Q4_K block unpacking
+array ts_q4_sc[8]
+array ts_q4_mn[8]
+
+fn ts_init()
+  i = 0
+  while i < 28
+    ts_st[i] = 0
+    i = i + 1
+  end
+  ts_st[0] = 0 - 1
+  ts_st[8] = 32
+  ts_st[17] = 0 - 1
+  ts_st[18] = 0 - 1
+  ts_st[20] = 16
+  ts_st[22] = 0
+  ts_st[24] = 4
+  ts_st[25] = 0
+  ts_mmap_meta[0] = 0 - 1
+  ts_mmap_meta[1] = 0
+  ts_mmap_meta[2] = 0
+  ts_mmap_meta[3] = 0
+  i = 0
+  while i < 432
+    ts_l_off[i] = 0 - 1
+    ts_l_typ[i] = 0 - 1
+    ts_l_n0[i] = 0
+    ts_l_n1[i] = 0
+    i = i + 1
+  end
+  i = 0
+  while i < 8
+    ts_g_off[i] = 0 - 1
+    ts_g_typ[i] = 0 - 1
+    ts_g_n0[i] = 0
+    ts_g_n1[i] = 0
+    ts_top_id[i] = 0 - 1
+    ts_top_val[i] = 0.0 - 1000000000.0
+    i = i + 1
+  end
+  i = 0
+  while i < 96
+    ts_t_off[i] = 0 - 1
+    ts_t_typ[i] = 0 - 1
+    ts_t_n0[i] = 0
+    ts_t_n1[i] = 0
+    i = i + 1
+  end
+  ts_eps[0] = 0.00001
+  ts_fcfg[0] = 0.00001
+  ts_fcfg[1] = 10000.0
+  ts_fcfg[2] = 0.0
+  ts_fcfg[3] = 0.0 - 1000000000.0
+  ts_fcfg[4] = 0.0
+  ts_fcfg[5] = 1.0
+  return 0
+end
+
+fn ts_pow2(exp)
+  if exp >= 0
+    v = 1.0
+    i = 0
+    while i < exp
+      v = v * 2.0
+      i = i + 1
+    end
+    return v
+  end
+  v = 1.0
+  i = 0
+  n = 0 - exp
+  while i < n
+    v = v * 0.5
+    i = i + 1
+  end
+  return v
+end
+
+fn ts_f16_to_f64(h)
+  u = h & 0xFFFF
+  sign = (u >> 15) & 1
+  exp = (u >> 10) & 31
+  frac = u & 1023
+  if exp == 0
+    if frac == 0
+      if sign == 1
+        return bits_f64(0x8000000000000000)
+      end
+      return 0.0
+    end
+    v = float(frac) * ts_pow2(0 - 24)
+    if sign == 1
+      return 0.0 - v
+    end
+    return v
+  end
+  if exp == 31
+    if frac != 0
+      return bits_f64(0x7FF8000000000000)
+    end
+    if sign == 1
+      return bits_f64(0xFFF0000000000000)
+    end
+    return bits_f64(0x7FF0000000000000)
+  end
+  e64 = (exp - 15) + 1023
+  bits = (sign << 63) | (e64 << 52) | (frac << 42)
+  return bits_f64(bits)
+end
+
+fn ts_f32_to_f64(u32)
+  u = u32 & 0xFFFFFFFF
+  sign = (u >> 31) & 1
+  exp = (u >> 23) & 255
+  frac = u & 0x7FFFFF
+  if exp == 0
+    if frac == 0
+      if sign == 1
+        return bits_f64(0x8000000000000000)
+      end
+      return 0.0
+    end
+    v = float(frac) * ts_pow2(0 - 149)
+    if sign == 1
+      return 0.0 - v
+    end
+    return v
+  end
+  if exp == 255
+    if frac != 0
+      return bits_f64(0x7FF8000000000000)
+    end
+    if sign == 1
+      return bits_f64(0xFFF0000000000000)
+    end
+    return bits_f64(0x7FF0000000000000)
+  end
+  e64 = (exp - 127) + 1023
+  bits = (sign << 63) | (e64 << 52) | (frac << 29)
+  return bits_f64(bits)
+end
+
+fn ts_sqrt(x)
+  if x <= 0.0
+    return 0.0
+  end
+  s = 1.0
+  v = x
+  while v > 4.0
+    v = v * 0.25
+    s = s * 2.0
+  end
+  while v < 0.25
+    v = v * 4.0
+    s = s * 0.5
+  end
+  y = 0.5 * (v + 1.0)
+  i = 0
+  while i < 16
+    y = 0.5 * (y + v / y)
+    i = i + 1
+  end
+  return y * s
+end
+
+fn ts_exp(x)
+  if x > 80.0
+    return ts_exp(80.0)
+  end
+  if x < 0.0 - 80.0
+    return 0.0
+  end
+  ln2 = 0.6931471805599453
+  neg = 0
+  ax = x
+  if ax < 0.0
+    neg = 1
+    ax = 0.0 - ax
+  end
+  k = int(ax / ln2 + 0.5)
+  r = ax - float(k) * ln2
+  t = 1.0
+  s = 1.0
+  i = 1
+  while i <= 16
+    t = t * r / float(i)
+    s = s + t
+    i = i + 1
+  end
+  p = s * ts_pow2(k)
+  if neg == 1
+    return 1.0 / p
+  end
+  return p
+end
+
+fn ts_ln(x)
+  if x <= 0.0
+    return 0.0 - 1000000000.0
+  end
+  ln2 = 0.6931471805599453
+  k = 0
+  v = x
+  while v >= 2.0
+    v = v * 0.5
+    k = k + 1
+  end
+  while v < 1.0
+    v = v * 2.0
+    k = k - 1
+  end
+  # atanh series for ln(v) with v in [1, 2)
+  y = (v - 1.0) / (v + 1.0)
+  y2 = y * y
+  num = y
+  s = 0.0
+  i = 0
+  while i < 14
+    s = s + num / float(2 * i + 1)
+    num = num * y2
+    i = i + 1
+  end
+  return float(k) * ln2 + 2.0 * s
+end
+
+fn ts_pow_f(base, exp_frac)
+  if base <= 0.0
+    return 0.0
+  end
+  return ts_exp(exp_frac * ts_ln(base))
+end
+
+fn ts_wrap_pi(x)
+  pi = 3.141592653589793
+  two_pi = 6.283185307179586
+  k = int(x / two_pi)
+  r = x - float(k) * two_pi
+  while r > pi
+    r = r - two_pi
+  end
+  while r < 0.0 - pi
+    r = r + two_pi
+  end
+  return r
+end
+
+fn ts_sin(x)
+  r = ts_wrap_pi(x)
+  r2 = r * r
+  t = r
+  s = r
+  i = 1
+  while i <= 10
+    d1 = float(2 * i)
+    d2 = float(2 * i + 1)
+    t = 0.0 - t * r2 / (d1 * d2)
+    s = s + t
+    i = i + 1
+  end
+  return s
+end
+
+fn ts_cos(x)
+  r = ts_wrap_pi(x)
+  r2 = r * r
+  t = 1.0
+  s = 1.0
+  i = 1
+  while i <= 10
+    d1 = float(2 * i - 1)
+    d2 = float(2 * i)
+    t = 0.0 - t * r2 / (d1 * d2)
+    s = s + t
+    i = i + 1
+  end
+  return s
+end
+
+fn ts_silu(x)
+  return x / (1.0 + ts_exp(0.0 - x))
+end
+
+fn ts_align_up(v, al)
+  if al <= 1
+    return v
+  end
+  rem = v % al
+  if rem == 0
+    return v
+  end
+  return v + (al - rem)
+end
+
+fn ts_ensure(pos, need)
+  if pos < 0
+    ts_st[19] = 0 - 1
+    return 0 - 1
+  end
+  if need > 131072
+    ts_st[19] = 0 - 2
+    return 0 - 2
+  end
+  woff = ts_st[2]
+  wlen = ts_st[3]
+  if wlen > 0
+    if pos >= woff
+      if pos + need <= woff + wlen
+        return pos - woff
+      end
+    end
+  end
+  fsize = ts_st[1]
+  if pos + need > fsize
+    ts_st[19] = 0 - 3
+    return 0 - 3
+  end
+  to_read = 131072
+  if pos + to_read > fsize
+    to_read = fsize - pos
+  end
+  got = file_read_at(ts_chunk, ts_st[0], pos, to_read)
+  if got < need
+    ts_st[19] = 0 - 4
+    return 0 - 4
+  end
+  ts_st[2] = pos
+  ts_st[3] = got
+  return 0
+end
+
+fn ts_u8(pos)
+  rel = ts_ensure(pos, 1)
+  if rel < 0
+    return 0
+  end
+  return u8_read(ts_chunk, rel)
+end
+
+fn ts_u16(pos)
+  rel = ts_ensure(pos, 2)
+  if rel < 0
+    return 0
+  end
+  return u8_read(ts_chunk, rel) | (u8_read(ts_chunk, rel + 1) << 8)
+end
+
+fn ts_u32(pos)
+  rel = ts_ensure(pos, 4)
+  if rel < 0
+    return 0
+  end
+  b0 = u8_read(ts_chunk, rel)
+  b1 = u8_read(ts_chunk, rel + 1)
+  b2 = u8_read(ts_chunk, rel + 2)
+  b3 = u8_read(ts_chunk, rel + 3)
+  return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+end
+
+fn ts_u64(pos)
+  lo = ts_u32(pos)
+  hi = ts_u32(pos + 4)
+  return lo | (hi << 32)
+end
+
+fn ts_read_bytes_to_key(pos, ln)
+  cp = ln
+  if cp > 255
+    cp = 255
+  end
+  i = 0
+  while i < cp
+    u8_write(ts_key, i, ts_u8(pos + i))
+    i = i + 1
+  end
+  return cp
+end
+
+fn ts_read_bytes_to_name(pos, ln)
+  cp = ln
+  if cp > 255
+    cp = 255
+  end
+  i = 0
+  while i < cp
+    u8_write(ts_name, i, ts_u8(pos + i))
+    i = i + 1
+  end
+  return cp
+end
+
+fn ts_key_ends(klen, plen)
+  if klen < plen
+    return 0
+  end
+  off = klen - plen
+  i = 0
+  while i < plen
+    if u8_read(ts_key, off + i) != u8_read(ts_pat, i)
+      return 0
+    end
+    i = i + 1
+  end
+  return 1
+end
+
+fn ts_name_eq(nlen, plen)
+  if nlen != plen
+    return 0
+  end
+  i = 0
+  while i < plen
+    if u8_read(ts_name, i) != u8_read(ts_pat, i)
+      return 0
+    end
+    i = i + 1
+  end
+  return 1
+end
+
+fn ts_name_sub_eq(off, nlen, plen)
+  if nlen - off != plen
+    return 0
+  end
+  i = 0
+  while i < plen
+    if u8_read(ts_name, off + i) != u8_read(ts_pat, i)
+      return 0
+    end
+    i = i + 1
+  end
+  return 1
+end
+
+fn ts_scalar_sz(vt)
+  if vt == 0
+    return 1
+  end
+  if vt == 1
+    return 1
+  end
+  if vt == 2
+    return 2
+  end
+  if vt == 3
+    return 2
+  end
+  if vt == 4
+    return 4
+  end
+  if vt == 5
+    return 4
+  end
+  if vt == 6
+    return 4
+  end
+  if vt == 7
+    return 1
+  end
+  if vt == 10
+    return 8
+  end
+  if vt == 11
+    return 8
+  end
+  if vt == 12
+    return 8
+  end
+  return 0 - 1
+end
+
+fn ts_skip_val(pos, vt)
+  p = pos
+  sp = 1
+  ts_sk_cnt[0] = 1
+  ts_sk_vt[0] = vt
+  while sp > 0
+    top = sp - 1
+    if ts_sk_cnt[top] <= 0
+      sp = sp - 1
+    else
+      ts_sk_cnt[top] = ts_sk_cnt[top] - 1
+      cvt = ts_sk_vt[top]
+      if cvt == 8
+        sl = ts_u64(p)
+        if sl < 0
+          return 0 - 1
+        end
+        p = p + 8 + sl
+      else
+        if cvt == 9
+          avt = ts_u32(p)
+          acnt = ts_u64(p + 4)
+          if acnt < 0
+            return 0 - 1
+          end
+          p = p + 12
+          ss = ts_scalar_sz(avt)
+          if ss > 0
+            p = p + acnt * ss
+          else
+            if sp >= 16
+              return 0 - 1
+            end
+            ts_sk_cnt[sp] = acnt
+            ts_sk_vt[sp] = avt
+            sp = sp + 1
+          end
+        else
+          ss = ts_scalar_sz(cvt)
+          if ss <= 0
+            return 0 - 1
+          end
+          p = p + ss
+        end
+      end
+    end
+  end
+  if p > ts_st[1]
+    return 0 - 1
+  end
+  return p
+end
+
+fn ts_set_pat_str(s, ln)
+  # unused placeholder; explicit helper writes keep selfhost compatibility
+  return ln
+end
+
+# Classify tensor into global (returns 0..2) or layer (returns 100 + layer*12 + kind)
+fn ts_classify_tensor_ex(nlen)
+  # token_embd.weight
+  u8_write(ts_pat, 0, 't')
+  u8_write(ts_pat, 1, 'o')
+  u8_write(ts_pat, 2, 'k')
+  u8_write(ts_pat, 3, 'e')
+  u8_write(ts_pat, 4, 'n')
+  u8_write(ts_pat, 5, '_')
+  u8_write(ts_pat, 6, 'e')
+  u8_write(ts_pat, 7, 'm')
+  u8_write(ts_pat, 8, 'b')
+  u8_write(ts_pat, 9, 'd')
+  u8_write(ts_pat, 10, '.')
+  u8_write(ts_pat, 11, 'w')
+  u8_write(ts_pat, 12, 'e')
+  u8_write(ts_pat, 13, 'i')
+  u8_write(ts_pat, 14, 'g')
+  u8_write(ts_pat, 15, 'h')
+  u8_write(ts_pat, 16, 't')
+  if ts_name_eq(nlen, 17) == 1
+    return 0
+  end
+  # output_norm.weight
+  u8_write(ts_pat, 0, 'o')
+  u8_write(ts_pat, 1, 'u')
+  u8_write(ts_pat, 2, 't')
+  u8_write(ts_pat, 3, 'p')
+  u8_write(ts_pat, 4, 'u')
+  u8_write(ts_pat, 5, 't')
+  u8_write(ts_pat, 6, '_')
+  u8_write(ts_pat, 7, 'n')
+  u8_write(ts_pat, 8, 'o')
+  u8_write(ts_pat, 9, 'r')
+  u8_write(ts_pat, 10, 'm')
+  u8_write(ts_pat, 11, '.')
+  u8_write(ts_pat, 12, 'w')
+  u8_write(ts_pat, 13, 'e')
+  u8_write(ts_pat, 14, 'i')
+  u8_write(ts_pat, 15, 'g')
+  u8_write(ts_pat, 16, 'h')
+  u8_write(ts_pat, 17, 't')
+  if ts_name_eq(nlen, 18) == 1
+    return 1
+  end
+  # output.weight
+  u8_write(ts_pat, 6, '.')
+  u8_write(ts_pat, 7, 'w')
+  u8_write(ts_pat, 8, 'e')
+  u8_write(ts_pat, 9, 'i')
+  u8_write(ts_pat, 10, 'g')
+  u8_write(ts_pat, 11, 'h')
+  u8_write(ts_pat, 12, 't')
+  if ts_name_eq(nlen, 13) == 1
+    return 2
+  end
+  if nlen < 8
+    return 0 - 1
+  end
+  if u8_read(ts_name, 0) != 'b'
+    return 0 - 1
+  end
+  if u8_read(ts_name, 1) != 'l'
+    return 0 - 1
+  end
+  if u8_read(ts_name, 2) != 'k'
+    return 0 - 1
+  end
+  if u8_read(ts_name, 3) != '.'
+    return 0 - 1
+  end
+  p = 4
+  layer = 0
+  hasd = 0
+  sc = 1
+  while sc == 1
+    if p >= nlen
+      return 0 - 1
+    end
+    c = u8_read(ts_name, p)
+    if c >= '0'
+      if c <= '9'
+        layer = layer * 10 + (c - '0')
+        hasd = 1
+        p = p + 1
+      else
+        if c == '.'
+          p = p + 1
+          sc = 0
+        else
+          return 0 - 1
+        end
+      end
+    else
+      if c == '.'
+        p = p + 1
+        sc = 0
+      else
+        return 0 - 1
+      end
+    end
+  end
+  if hasd == 0
+    return 0 - 1
+  end
+  if layer >= 36
+    return 0 - 1
+  end
+  lb = 100 + layer * 12
+  # attn_norm.weight (16)
+  u8_write(ts_pat, 0, 'a')
+  u8_write(ts_pat, 1, 't')
+  u8_write(ts_pat, 2, 't')
+  u8_write(ts_pat, 3, 'n')
+  u8_write(ts_pat, 4, '_')
+  u8_write(ts_pat, 5, 'n')
+  u8_write(ts_pat, 6, 'o')
+  u8_write(ts_pat, 7, 'r')
+  u8_write(ts_pat, 8, 'm')
+  u8_write(ts_pat, 9, '.')
+  u8_write(ts_pat, 10, 'w')
+  u8_write(ts_pat, 11, 'e')
+  u8_write(ts_pat, 12, 'i')
+  u8_write(ts_pat, 13, 'g')
+  u8_write(ts_pat, 14, 'h')
+  u8_write(ts_pat, 15, 't')
+  if ts_name_sub_eq(p, nlen, 16) == 1
+    return lb + 0
+  end
+  # attn_q.weight (13), attn_k.weight (13), attn_v.weight (13)
+  u8_write(ts_pat, 5, 'q')
+  u8_write(ts_pat, 6, '.')
+  u8_write(ts_pat, 7, 'w')
+  u8_write(ts_pat, 8, 'e')
+  u8_write(ts_pat, 9, 'i')
+  u8_write(ts_pat, 10, 'g')
+  u8_write(ts_pat, 11, 'h')
+  u8_write(ts_pat, 12, 't')
+  if ts_name_sub_eq(p, nlen, 13) == 1
+    return lb + 5
+  end
+  u8_write(ts_pat, 5, 'k')
+  if ts_name_sub_eq(p, nlen, 13) == 1
+    return lb + 6
+  end
+  u8_write(ts_pat, 5, 'v')
+  if ts_name_sub_eq(p, nlen, 13) == 1
+    return lb + 7
+  end
+  # attn_q.bias (11), attn_k.bias (11), attn_v.bias (11)
+  u8_write(ts_pat, 7, 'b')
+  u8_write(ts_pat, 8, 'i')
+  u8_write(ts_pat, 9, 'a')
+  u8_write(ts_pat, 10, 's')
+  if ts_name_sub_eq(p, nlen, 11) == 1
+    return lb + 11
+  end
+  u8_write(ts_pat, 5, 'k')
+  if ts_name_sub_eq(p, nlen, 11) == 1
+    return lb + 10
+  end
+  u8_write(ts_pat, 5, 'q')
+  if ts_name_sub_eq(p, nlen, 11) == 1
+    return lb + 9
+  end
+  # attn_output.weight (18)
+  u8_write(ts_pat, 5, 'o')
+  u8_write(ts_pat, 6, 'u')
+  u8_write(ts_pat, 7, 't')
+  u8_write(ts_pat, 8, 'p')
+  u8_write(ts_pat, 9, 'u')
+  u8_write(ts_pat, 10, 't')
+  u8_write(ts_pat, 11, '.')
+  u8_write(ts_pat, 12, 'w')
+  u8_write(ts_pat, 13, 'e')
+  u8_write(ts_pat, 14, 'i')
+  u8_write(ts_pat, 15, 'g')
+  u8_write(ts_pat, 16, 'h')
+  u8_write(ts_pat, 17, 't')
+  if ts_name_sub_eq(p, nlen, 18) == 1
+    return lb + 8
+  end
+  # ffn_norm.weight (15)
+  u8_write(ts_pat, 0, 'f')
+  u8_write(ts_pat, 1, 'f')
+  u8_write(ts_pat, 2, 'n')
+  u8_write(ts_pat, 3, '_')
+  u8_write(ts_pat, 4, 'n')
+  u8_write(ts_pat, 5, 'o')
+  u8_write(ts_pat, 6, 'r')
+  u8_write(ts_pat, 7, 'm')
+  u8_write(ts_pat, 8, '.')
+  u8_write(ts_pat, 9, 'w')
+  u8_write(ts_pat, 10, 'e')
+  u8_write(ts_pat, 11, 'i')
+  u8_write(ts_pat, 12, 'g')
+  u8_write(ts_pat, 13, 'h')
+  u8_write(ts_pat, 14, 't')
+  if ts_name_sub_eq(p, nlen, 15) == 1
+    return lb + 1
+  end
+  # ffn_gate.weight (15)
+  u8_write(ts_pat, 4, 'g')
+  u8_write(ts_pat, 5, 'a')
+  u8_write(ts_pat, 6, 't')
+  u8_write(ts_pat, 7, 'e')
+  if ts_name_sub_eq(p, nlen, 15) == 1
+    return lb + 2
+  end
+  # ffn_down.weight (15)
+  u8_write(ts_pat, 4, 'd')
+  u8_write(ts_pat, 5, 'o')
+  u8_write(ts_pat, 6, 'w')
+  u8_write(ts_pat, 7, 'n')
+  if ts_name_sub_eq(p, nlen, 15) == 1
+    return lb + 4
+  end
+  # ffn_up.weight (13)
+  u8_write(ts_pat, 4, 'u')
+  u8_write(ts_pat, 5, 'p')
+  u8_write(ts_pat, 6, '.')
+  u8_write(ts_pat, 7, 'w')
+  u8_write(ts_pat, 8, 'e')
+  u8_write(ts_pat, 9, 'i')
+  u8_write(ts_pat, 10, 'g')
+  u8_write(ts_pat, 11, 'h')
+  u8_write(ts_pat, 12, 't')
+  if ts_name_sub_eq(p, nlen, 13) == 1
+    return lb + 3
+  end
+  return 0 - 1
+end
+
+fn ts_read_kv_uint(pos, vt)
+  if vt == 4
+    return ts_u32(pos)
+  end
+  if vt == 5
+    return ts_u32(pos)
+  end
+  if vt == 10
+    return ts_u64(pos)
+  end
+  if vt == 11
+    return ts_u64(pos)
+  end
+  return 0 - 1
+end
+
+fn ts_record_kv(klen, pos, vt)
+  # alignment (9)
+  u8_write(ts_pat, 0, 'a')
+  u8_write(ts_pat, 1, 'l')
+  u8_write(ts_pat, 2, 'i')
+  u8_write(ts_pat, 3, 'g')
+  u8_write(ts_pat, 4, 'n')
+  u8_write(ts_pat, 5, 'm')
+  u8_write(ts_pat, 6, 'e')
+  u8_write(ts_pat, 7, 'n')
+  u8_write(ts_pat, 8, 't')
+  if ts_key_ends(klen, 9) == 1
+    v = ts_read_kv_uint(pos, vt)
+    if v > 0
+      ts_st[8] = v
+    end
+    return 0
+  end
+  # .embedding_length (17)
+  u8_write(ts_pat, 0, '.')
+  u8_write(ts_pat, 1, 'e')
+  u8_write(ts_pat, 2, 'm')
+  u8_write(ts_pat, 3, 'b')
+  u8_write(ts_pat, 4, 'e')
+  u8_write(ts_pat, 5, 'd')
+  u8_write(ts_pat, 6, 'd')
+  u8_write(ts_pat, 7, 'i')
+  u8_write(ts_pat, 8, 'n')
+  u8_write(ts_pat, 9, 'g')
+  u8_write(ts_pat, 10, '_')
+  u8_write(ts_pat, 11, 'l')
+  u8_write(ts_pat, 12, 'e')
+  u8_write(ts_pat, 13, 'n')
+  u8_write(ts_pat, 14, 'g')
+  u8_write(ts_pat, 15, 't')
+  u8_write(ts_pat, 16, 'h')
+  if ts_key_ends(klen, 17) == 1
+    v = ts_read_kv_uint(pos, vt)
+    if v > 0
+      ts_st[9] = v
+    end
+    return 0
+  end
+  # .feed_forward_length (20)
+  u8_write(ts_pat, 1, 'f')
+  u8_write(ts_pat, 2, 'e')
+  u8_write(ts_pat, 3, 'e')
+  u8_write(ts_pat, 4, 'd')
+  u8_write(ts_pat, 5, '_')
+  u8_write(ts_pat, 6, 'f')
+  u8_write(ts_pat, 7, 'o')
+  u8_write(ts_pat, 8, 'r')
+  u8_write(ts_pat, 9, 'w')
+  u8_write(ts_pat, 10, 'a')
+  u8_write(ts_pat, 11, 'r')
+  u8_write(ts_pat, 12, 'd')
+  u8_write(ts_pat, 13, '_')
+  u8_write(ts_pat, 14, 'l')
+  u8_write(ts_pat, 15, 'e')
+  u8_write(ts_pat, 16, 'n')
+  u8_write(ts_pat, 17, 'g')
+  u8_write(ts_pat, 18, 't')
+  u8_write(ts_pat, 19, 'h')
+  if ts_key_ends(klen, 20) == 1
+    v = ts_read_kv_uint(pos, vt)
+    if v > 0
+      ts_st[10] = v
+    end
+    return 0
+  end
+  # .block_count (12)
+  u8_write(ts_pat, 1, 'b')
+  u8_write(ts_pat, 2, 'l')
+  u8_write(ts_pat, 3, 'o')
+  u8_write(ts_pat, 4, 'c')
+  u8_write(ts_pat, 5, 'k')
+  u8_write(ts_pat, 6, '_')
+  u8_write(ts_pat, 7, 'c')
+  u8_write(ts_pat, 8, 'o')
+  u8_write(ts_pat, 9, 'u')
+  u8_write(ts_pat, 10, 'n')
+  u8_write(ts_pat, 11, 't')
+  if ts_key_ends(klen, 12) == 1
+    v = ts_read_kv_uint(pos, vt)
+    if v > 0
+      ts_st[13] = v
+    end
+    return 0
+  end
+  # .context_length (15)
+  u8_write(ts_pat, 1, 'c')
+  u8_write(ts_pat, 2, 'o')
+  u8_write(ts_pat, 3, 'n')
+  u8_write(ts_pat, 4, 't')
+  u8_write(ts_pat, 5, 'e')
+  u8_write(ts_pat, 6, 'x')
+  u8_write(ts_pat, 7, 't')
+  u8_write(ts_pat, 8, '_')
+  u8_write(ts_pat, 9, 'l')
+  u8_write(ts_pat, 10, 'e')
+  u8_write(ts_pat, 11, 'n')
+  u8_write(ts_pat, 12, 'g')
+  u8_write(ts_pat, 13, 't')
+  u8_write(ts_pat, 14, 'h')
+  if ts_key_ends(klen, 15) == 1
+    v = ts_read_kv_uint(pos, vt)
+    if v > 0
+      ts_st[14] = v
+    end
+    return 0
+  end
+  # .attention.head_count (21)
+  u8_write(ts_pat, 1, 'a')
+  u8_write(ts_pat, 2, 't')
+  u8_write(ts_pat, 3, 't')
+  u8_write(ts_pat, 4, 'e')
+  u8_write(ts_pat, 5, 'n')
+  u8_write(ts_pat, 6, 't')
+  u8_write(ts_pat, 7, 'i')
+  u8_write(ts_pat, 8, 'o')
+  u8_write(ts_pat, 9, 'n')
+  u8_write(ts_pat, 10, '.')
+  u8_write(ts_pat, 11, 'h')
+  u8_write(ts_pat, 12, 'e')
+  u8_write(ts_pat, 13, 'a')
+  u8_write(ts_pat, 14, 'd')
+  u8_write(ts_pat, 15, '_')
+  u8_write(ts_pat, 16, 'c')
+  u8_write(ts_pat, 17, 'o')
+  u8_write(ts_pat, 18, 'u')
+  u8_write(ts_pat, 19, 'n')
+  u8_write(ts_pat, 20, 't')
+  if ts_key_ends(klen, 21) == 1
+    v = ts_read_kv_uint(pos, vt)
+    if v > 0
+      ts_st[11] = v
+    end
+    return 0
+  end
+  # .attention.head_count_kv (24)
+  u8_write(ts_pat, 21, '_')
+  u8_write(ts_pat, 22, 'k')
+  u8_write(ts_pat, 23, 'v')
+  if ts_key_ends(klen, 24) == 1
+    v = ts_read_kv_uint(pos, vt)
+    if v > 0
+      ts_st[12] = v
+    end
+    return 0
+  end
+  # .rope.freq_base (15)
+  u8_write(ts_pat, 1, 'r')
+  u8_write(ts_pat, 2, 'o')
+  u8_write(ts_pat, 3, 'p')
+  u8_write(ts_pat, 4, 'e')
+  u8_write(ts_pat, 5, '.')
+  u8_write(ts_pat, 6, 'f')
+  u8_write(ts_pat, 7, 'r')
+  u8_write(ts_pat, 8, 'e')
+  u8_write(ts_pat, 9, 'q')
+  u8_write(ts_pat, 10, '_')
+  u8_write(ts_pat, 11, 'b')
+  u8_write(ts_pat, 12, 'a')
+  u8_write(ts_pat, 13, 's')
+  u8_write(ts_pat, 14, 'e')
+  if ts_key_ends(klen, 15) == 1
+    if vt == 6
+      ts_fcfg[1] = ts_f32_to_f64(ts_u32(pos))
+    end
+    return 0
+  end
+  # .rope.dimension_count (21)
+  u8_write(ts_pat, 6, 'd')
+  u8_write(ts_pat, 7, 'i')
+  u8_write(ts_pat, 8, 'm')
+  u8_write(ts_pat, 9, 'e')
+  u8_write(ts_pat, 10, 'n')
+  u8_write(ts_pat, 11, 's')
+  u8_write(ts_pat, 12, 'i')
+  u8_write(ts_pat, 13, 'o')
+  u8_write(ts_pat, 14, 'n')
+  u8_write(ts_pat, 15, '_')
+  u8_write(ts_pat, 16, 'c')
+  u8_write(ts_pat, 17, 'o')
+  u8_write(ts_pat, 18, 'u')
+  u8_write(ts_pat, 19, 'n')
+  u8_write(ts_pat, 20, 't')
+  if ts_key_ends(klen, 21) == 1
+    v = ts_read_kv_uint(pos, vt)
+    if v > 0
+      ts_st[16] = v
+    end
+    return 0
+  end
+  # layer_norm_rms_epsilon (22)
+  u8_write(ts_pat, 0, 'l')
+  u8_write(ts_pat, 1, 'a')
+  u8_write(ts_pat, 2, 'y')
+  u8_write(ts_pat, 3, 'e')
+  u8_write(ts_pat, 4, 'r')
+  u8_write(ts_pat, 5, '_')
+  u8_write(ts_pat, 6, 'n')
+  u8_write(ts_pat, 7, 'o')
+  u8_write(ts_pat, 8, 'r')
+  u8_write(ts_pat, 9, 'm')
+  u8_write(ts_pat, 10, '_')
+  u8_write(ts_pat, 11, 'r')
+  u8_write(ts_pat, 12, 'm')
+  u8_write(ts_pat, 13, 's')
+  u8_write(ts_pat, 14, '_')
+  u8_write(ts_pat, 15, 'e')
+  u8_write(ts_pat, 16, 'p')
+  u8_write(ts_pat, 17, 's')
+  u8_write(ts_pat, 18, 'i')
+  u8_write(ts_pat, 19, 'l')
+  u8_write(ts_pat, 20, 'o')
+  u8_write(ts_pat, 21, 'n')
+  if ts_key_ends(klen, 22) == 1
+    if vt == 6
+      ev = ts_f32_to_f64(ts_u32(pos))
+      ts_eps[0] = ev
+      ts_fcfg[0] = ev
+    end
+    return 0
+  end
+  # bos_token_id / eos_token_id (12)
+  u8_write(ts_pat, 0, 'b')
+  u8_write(ts_pat, 1, 'o')
+  u8_write(ts_pat, 2, 's')
+  u8_write(ts_pat, 3, '_')
+  u8_write(ts_pat, 4, 't')
+  u8_write(ts_pat, 5, 'o')
+  u8_write(ts_pat, 6, 'k')
+  u8_write(ts_pat, 7, 'e')
+  u8_write(ts_pat, 8, 'n')
+  u8_write(ts_pat, 9, '_')
+  u8_write(ts_pat, 10, 'i')
+  u8_write(ts_pat, 11, 'd')
+  if ts_key_ends(klen, 12) == 1
+    ts_st[17] = ts_read_kv_uint(pos, vt)
+    return 0
+  end
+  u8_write(ts_pat, 0, 'e')
+  if ts_key_ends(klen, 12) == 1
+    ts_st[18] = ts_read_kv_uint(pos, vt)
+    return 0
+  end
+  return 0
+end
+
+fn ts_open_gguf(plen)
+  ts_init()
+  fd = file_open(ts_path, plen)
+  if fd < 0
+    return 0 - 1
+  end
+  fsz = file_size(fd)
+  if fsz < 24
+    rc = file_close(fd)
+    return 0 - 2
+  end
+  ts_st[0] = fd
+  ts_st[1] = fsz
+  ts_st[2] = 0
+  ts_st[3] = 0
+  mrc = file_mmap_open(ts_path, ts_mmap_meta, plen)
+  if mrc == 0
+    ts_st[25] = 1
+  else
+    ts_st[25] = 0
+  end
+  if ts_u32(0) != 0x46554747
+    rc = file_close(fd)
+    return 0 - 3
+  end
+  ver = ts_u32(4)
+  if ver < 2
+    rc = file_close(fd)
+    return 0 - 4
+  end
+  if ver > 3
+    rc = file_close(fd)
+    return 0 - 4
+  end
+  nt = ts_u64(8)
+  nkv = ts_u64(16)
+  ts_st[5] = ver
+  ts_st[6] = nt
+  ts_st[7] = nkv
+  pos = 24
+  i = 0
+  while i < nkv
+    klen = ts_u64(pos)
+    pos = pos + 8
+    if klen < 0
+      return 0 - 5
+    end
+    if pos + klen + 4 > fsz
+      return 0 - 5
+    end
+    gotk = ts_read_bytes_to_key(pos, klen)
+    pos = pos + klen
+    vt = ts_u32(pos)
+    pos = pos + 4
+    tmp = ts_record_kv(gotk, pos, vt)
+    pos = ts_skip_val(pos, vt)
+    if pos < 0
+      return 0 - 6
+    end
+    i = i + 1
+  end
+  i = 0
+  while i < nt
+    nlen = ts_u64(pos)
+    pos = pos + 8
+    if nlen < 0
+      return 0 - 7
+    end
+    gotn = ts_read_bytes_to_name(pos, nlen)
+    pos = pos + nlen
+    nd = ts_u32(pos)
+    pos = pos + 4
+    d0 = 1
+    d1 = 1
+    j = 0
+    while j < nd
+      dv = ts_u64(pos)
+      pos = pos + 8
+      if j == 0
+        d0 = dv
+      end
+      if j == 1
+        d1 = dv
+      end
+      j = j + 1
+    end
+    ttyp = ts_u32(pos)
+    pos = pos + 4
+    toff = ts_u64(pos)
+    pos = pos + 8
+    cls = ts_classify_tensor_ex(gotn)
+    if cls >= 0
+      if cls < 8
+        ts_g_off[cls] = toff
+        ts_g_typ[cls] = ttyp
+        ts_g_n0[cls] = d0
+        ts_g_n1[cls] = d1
+        ts_t_off[cls] = toff
+        ts_t_typ[cls] = ttyp
+        ts_t_n0[cls] = d0
+        ts_t_n1[cls] = d1
+        if cls == 0
+          ts_st[15] = d1
+        end
+        if cls == 2
+          ts_st[22] = 2
+        end
+      else
+        lidx = cls - 100
+        ts_l_off[lidx] = toff
+        ts_l_typ[lidx] = ttyp
+        ts_l_n0[lidx] = d0
+        ts_l_n1[lidx] = d1
+        lyr = lidx / 12
+        knd = lidx % 12
+        if lyr < 8
+          if knd < 10
+            m = 16 + lyr * 10 + knd
+            ts_t_off[m] = toff
+            ts_t_typ[m] = ttyp
+            ts_t_n0[m] = d0
+            ts_t_n1[m] = d1
+          end
+        end
+      end
+    end
+    i = i + 1
+  end
+  ts_st[4] = ts_align_up(pos, ts_st[8])
+  if ts_st[12] <= 0
+    ts_st[12] = ts_st[11]
+  end
+  if ts_st[16] <= 0
+    if ts_st[11] > 0
+      ts_st[16] = ts_st[9] / ts_st[11]
+    end
+  end
+  return 0
+end
+
+fn ts_row_bytes(ttyp, cols)
+  if ttyp == 0
+    return cols * 4
+  end
+  if ttyp == 1
+    return cols * 2
+  end
+  if ttyp == 8
+    if (cols % 32) != 0
+      return 0 - 1
+    end
+    return (cols / 32) * 34
+  end
+  if ttyp == 12
+    if (cols % 256) != 0
+      return 0 - 1
+    end
+    return (cols / 256) * 144
+  end
+  if ttyp == 6
+    if (cols % 32) != 0
+      return 0 - 1
+    end
+    return (cols / 32) * 22
+  end
+  if ttyp == 14
+    if (cols % 256) != 0
+      return 0 - 1
+    end
+    return (cols / 256) * 210
+  end
+  return 0 - 1
+end
+
+fn ts_src_get(sel, idx)
+  if sel == 0
+    return ts_x[idx]
+  end
+  if sel == 1
+    return ts_xb[idx]
+  end
+  if sel == 2
+    return ts_gate[idx]
+  end
+  if sel == 3
+    return ts_att[idx]
+  end
+  return ts_out[idx]
+end
+
+# Decode GGML Q4_K 6-bit packed scales/mins into ts_q4_sc[0..7], ts_q4_mn[0..7]
+fn ts_q4k_unpack_scales(rel_sc)
+  j = 0
+  while j < 4
+    ts_q4_sc[j] = u8_read(ts_chunk, rel_sc + j) & 63
+    ts_q4_mn[j] = u8_read(ts_chunk, rel_sc + j + 4) & 63
+    j = j + 1
+  end
+  while j < 8
+    q_lo = u8_read(ts_chunk, rel_sc + j + 4)
+    q_hi1 = u8_read(ts_chunk, rel_sc + j - 4) >> 6
+    q_hi2 = u8_read(ts_chunk, rel_sc + j) >> 6
+    ts_q4_sc[j] = (q_lo & 15) | (q_hi1 << 4)
+    ts_q4_mn[j] = (q_lo >> 4) | (q_hi2 << 4)
+    j = j + 1
+  end
+  return 0
+end
+
+# Quantize activation vector src_sel[0..cols) into blockwise Q8_0 (ts_act_i8 + ts_act_sc[b])
+# Per-32-element block scaling eliminates outlier collapse in SwiGLU/RMSNorm for NEON SDOT.4s.
+fn ts_quant_act_i8(src_sel, cols)
+  nb = (cols + 31) / 32
+  b = 0
+  while b < nb
+    base = b * 32
+    lim = base + 32
+    if lim > cols
+      lim = cols
+    end
+    amax = 0.0
+    i = base
+    while i < lim
+      v = ts_src_get(src_sel, i)
+      if v < 0.0
+        v = 0.0 - v
+      end
+      if v > amax
+        amax = v
+      end
+      i = i + 1
+    end
+    if amax == 0.0
+      ts_act_sc[b] = 0.0
+      i = base
+      while i < lim
+        u8_write(ts_act_i8, i, 0)
+        i = i + 1
+      end
+    else
+      sc = amax / 127.0
+      inv = 1.0 / sc
+      ts_act_sc[b] = sc
+      i = base
+      while i < lim
+        v = ts_src_get(src_sel, i) * inv
+        q = int(v)
+        if v - float(q) >= 0.5
+          q = q + 1
+        end
+        if float(q) - v >= 0.5
+          q = q - 1
+        end
+        if q > 127
+          q = 127
+        end
+        if q < 0 - 127
+          q = 0 - 127
+        end
+        u8_write(ts_act_i8, i, q & 0xFF)
+        i = i + 1
+      end
+    end
+    b = b + 1
+  end
+  if nb > 0
+    ts_fcfg[5] = ts_act_sc[0]
+  else
+    ts_fcfg[5] = 0.0
+  end
+  return 0
+end
+
+# Streaming dot product for arbitrary tensor (abs_off, typ, cols, row, src_sel)
+fn ts_dot_row_abs(abs_off, typ, cols, r, src_sel)
+  rb = ts_row_bytes(typ, cols)
+  if rb <= 0
+    return 0.0
+  end
+  base = abs_off + r * rb
+  rel = ts_ensure(base, rb)
+  if rel < 0
+    return 0.0
+  end
+  acc = 0.0
+  if typ == 0
+    i = 0
+    while i < cols
+      p = rel + i * 4
+      u = u8_read(ts_chunk, p) | (u8_read(ts_chunk, p + 1) << 8) | (u8_read(ts_chunk, p + 2) << 16) | (u8_read(ts_chunk, p + 3) << 24)
+      acc = acc + ts_f32_to_f64(u) * ts_src_get(src_sel, i)
+      i = i + 1
+    end
+    return acc
+  end
+  if typ == 1
+    i = 0
+    while i < cols
+      p = rel + i * 2
+      h = u8_read(ts_chunk, p) | (u8_read(ts_chunk, p + 1) << 8)
+      acc = acc + ts_f16_to_f64(h) * ts_src_get(src_sel, i)
+      i = i + 1
+    end
+    return acc
+  end
+  if typ == 8
+    nb = cols / 32
+    if ts_st[23] == 1
+      # NEON SDOT.4s fast path using blockwise Q8_0 ts_act_i8 and ts_act_sc[b]
+      b = 0
+      while b < nb
+        p = rel + b * 34
+        h = u8_read(ts_chunk, p) | (u8_read(ts_chunk, p + 1) << 8)
+        wsc = ts_f16_to_f64(h)
+        buf_copy(ts_w_i8, ts_chunk, 0, p + 2, 32)
+        dp = dot_i8(ts_w_i8, ts_act_i8, 0, b * 32, 32)
+        acc = acc + (wsc * ts_act_sc[b]) * float(dp)
+        b = b + 1
+      end
+      return acc
+    end
+    b = 0
+    while b < nb
+      p = rel + b * 34
+      h = u8_read(ts_chunk, p) | (u8_read(ts_chunk, p + 1) << 8)
+      sc = ts_f16_to_f64(h)
+      bsum = 0.0
+      j = 0
+      while j < 32
+        q = u8_read(ts_chunk, p + 2 + j)
+        if q >= 128
+          q = q - 256
+        end
+        bsum = bsum + float(q) * ts_src_get(src_sel, b * 32 + j)
+        j = j + 1
+      end
+      acc = acc + sc * bsum
+      b = b + 1
+    end
+    return acc
+  end
+  if typ == 12
+    nb = cols / 256
+    b = 0
+    while b < nb
+      p = rel + b * 144
+      d = ts_f16_to_f64(u8_read(ts_chunk, p) | (u8_read(ts_chunk, p + 1) << 8))
+      dmin = ts_f16_to_f64(u8_read(ts_chunk, p + 2) | (u8_read(ts_chunk, p + 3) << 8))
+      tmp = ts_q4k_unpack_scales(p + 4)
+      qp = p + 16
+      isb = 0
+      ch = 0
+      while ch < 4
+        sc1 = d * float(ts_q4_sc[isb])
+        m1 = dmin * float(ts_q4_mn[isb])
+        sc2 = d * float(ts_q4_sc[isb + 1])
+        m2 = dmin * float(ts_q4_mn[isb + 1])
+        base_x = b * 256 + ch * 64
+        l = 0
+        while l < 32
+          bv = u8_read(ts_chunk, qp + l)
+          acc = acc + (sc1 * float(bv & 15) - m1) * ts_src_get(src_sel, base_x + l)
+          acc = acc + (sc2 * float(bv >> 4) - m2) * ts_src_get(src_sel, base_x + 32 + l)
+          l = l + 1
+        end
+        qp = qp + 32
+        isb = isb + 2
+        ch = ch + 1
+      end
+      b = b + 1
+    end
+    return acc
+  end
+  if typ == 6
+    nb = cols / 32
+    b = 0
+    while b < nb
+      p = rel + b * 22
+      d = ts_f16_to_f64(u8_read(ts_chunk, p) | (u8_read(ts_chunk, p + 1) << 8))
+      qh = u8_read(ts_chunk, p + 2) | (u8_read(ts_chunk, p + 3) << 8) | (u8_read(ts_chunk, p + 4) << 16) | (u8_read(ts_chunk, p + 5) << 24)
+      bsum = 0.0
+      j = 0
+      while j < 16
+        bv = u8_read(ts_chunk, p + 6 + j)
+        xh0 = ((qh >> j) & 1) << 4
+        xh1 = ((qh >> (j + 16)) & 1) << 4
+        x0 = (bv & 15) | xh0
+        x1 = (bv >> 4) | xh1
+        bsum = bsum + float(x0 - 16) * ts_src_get(src_sel, b * 32 + j)
+        bsum = bsum + float(x1 - 16) * ts_src_get(src_sel, b * 32 + j + 16)
+        j = j + 1
+      end
+      acc = acc + d * bsum
+      b = b + 1
+    end
+    return acc
+  end
+  if typ == 14
+    nb = cols / 256
+    b = 0
+    while b < nb
+      p = rel + b * 210
+      d = ts_f16_to_f64(u8_read(ts_chunk, p + 208) | (u8_read(ts_chunk, p + 209) << 8))
+      half_i = 0
+      while half_i < 2
+        ql_p = p + half_i * 64
+        qh_p = p + 128 + half_i * 32
+        sc_p = p + 192 + half_i * 8
+        out_b = b * 256 + half_i * 128
+        l = 0
+        while l < 32
+          is_b = l / 16
+          ql0 = u8_read(ts_chunk, ql_p + l)
+          ql1 = u8_read(ts_chunk, ql_p + l + 32)
+          qhv = u8_read(ts_chunk, qh_p + l)
+          q1 = ((ql0 & 15) | (((qhv >> 0) & 3) << 4)) - 32
+          q2 = ((ql1 & 15) | (((qhv >> 2) & 3) << 4)) - 32
+          q3 = ((ql0 >> 4) | (((qhv >> 4) & 3) << 4)) - 32
+          q4 = ((ql1 >> 4) | (((qhv >> 6) & 3) << 4)) - 32
+          s1 = u8_read(ts_chunk, sc_p + is_b + 0)
+          if s1 >= 128
+            s1 = s1 - 256
+          end
+          s2 = u8_read(ts_chunk, sc_p + is_b + 2)
+          if s2 >= 128
+            s2 = s2 - 256
+          end
+          s3 = u8_read(ts_chunk, sc_p + is_b + 4)
+          if s3 >= 128
+            s3 = s3 - 256
+          end
+          s4 = u8_read(ts_chunk, sc_p + is_b + 6)
+          if s4 >= 128
+            s4 = s4 - 256
+          end
+          acc = acc + d * (float(s1 * q1) * ts_src_get(src_sel, out_b + l))
+          acc = acc + d * (float(s2 * q2) * ts_src_get(src_sel, out_b + l + 32))
+          acc = acc + d * (float(s3 * q3) * ts_src_get(src_sel, out_b + l + 64))
+          acc = acc + d * (float(s4 * q4) * ts_src_get(src_sel, out_b + l + 96))
+          l = l + 1
+        end
+        half_i = half_i + 1
+      end
+      b = b + 1
+    end
+    return acc
+  end
+  return 0.0
+end
+
+# Load embedding row tok_id into ts_x[0..d)
+fn ts_load_embed(tok_id, d)
+  off = ts_g_off[0]
+  typ = ts_g_typ[0]
+  if off < 0
+    return 0 - 1
+  end
+  rb = ts_row_bytes(typ, d)
+  if rb <= 0
+    return 0 - 2
+  end
+  base = ts_st[4] + off + tok_id * rb
+  rel = ts_ensure(base, rb)
+  if rel < 0
+    return 0 - 3
+  end
+  if typ == 0
+    i = 0
+    while i < d
+      p = rel + i * 4
+      u = u8_read(ts_chunk, p) | (u8_read(ts_chunk, p + 1) << 8) | (u8_read(ts_chunk, p + 2) << 16) | (u8_read(ts_chunk, p + 3) << 24)
+      ts_x[i] = ts_f32_to_f64(u)
+      i = i + 1
+    end
+    return 0
+  end
+  if typ == 1
+    i = 0
+    while i < d
+      p = rel + i * 2
+      ts_x[i] = ts_f16_to_f64(u8_read(ts_chunk, p) | (u8_read(ts_chunk, p + 1) << 8))
+      i = i + 1
+    end
+    return 0
+  end
+  if typ == 8
+    nb = d / 32
+    b = 0
+    while b < nb
+      p = rel + b * 34
+      sc = ts_f16_to_f64(u8_read(ts_chunk, p) | (u8_read(ts_chunk, p + 1) << 8))
+      j = 0
+      while j < 32
+        q = u8_read(ts_chunk, p + 2 + j)
+        if q >= 128
+          q = q - 256
+        end
+        ts_x[b * 32 + j] = sc * float(q)
+        j = j + 1
+      end
+      b = b + 1
+    end
+    return 0
+  end
+  return 0 - 4
+end
+
+fn ts_rmsnorm_abs(off, typ, d)
+  if off < 0
+    return 0 - 1
+  end
+  ss = 0.0
+  i = 0
+  while i < d
+    v = ts_x[i]
+    ss = ss + v * v
+    i = i + 1
+  end
+  inv = 1.0 / ts_sqrt(ss / float(d) + ts_fcfg[0])
+  base = ts_st[4] + off
+  i = 0
+  while i < d
+    w = 1.0
+    if typ == 0
+      w = ts_f32_to_f64(ts_u32(base + i * 4))
+    else
+      if typ == 1
+        w = ts_f16_to_f64(ts_u16(base + i * 2))
+      end
+    end
+    ts_xb[i] = ts_x[i] * inv * w
+    i = i + 1
+  end
+  return 0
+end
+
+# Wave 4 backward-compatible helpers
+fn ts_rmsnorm(slot, d)
+  if slot < 8
+    return ts_rmsnorm_abs(ts_g_off[slot], ts_g_typ[slot], d)
+  end
+  return ts_rmsnorm_abs(ts_t_off[slot], ts_t_typ[slot], d)
+end
+
+fn ts_matvec_row(slot, cols, r, src_sel)
+  if slot < 8
+    return ts_dot_row_abs(ts_st[4] + ts_g_off[slot], ts_g_typ[slot], cols, r, src_sel)
+  end
+  return ts_dot_row_abs(ts_st[4] + ts_t_off[slot], ts_t_typ[slot], cols, r, src_sel)
+end
+
+fn ts_matvec_try_mmap(abs_off, typ, rows, cols, src_sel)
+  if ts_st[25] != 1
+    return 0
+  end
+  if rows <= 0
+    return 0
+  end
+  if rows > 4096
+    return 0
+  end
+  nt = ts_st[24]
+  if nt < 1
+    nt = 1
+  end
+  if typ == 8
+    if ts_st[23] == 1
+      if (cols & 31) == 0
+        rc = q8_0_matvec_mmap(ts_mv_out, ts_mmap_meta, ts_act_i8, ts_act_sc, abs_off, rows, cols, nt)
+        return 1
+      end
+    end
+    return 0
+  end
+  if typ == 12
+    if cols <= 4096
+      if (cols & 255) == 0
+        i = 0
+        while i < cols
+          ts_mv_x[i] = ts_src_get(src_sel, i)
+          i = i + 1
+        end
+        rc = q4_k_matvec_mmap(ts_mv_out, ts_mmap_meta, ts_mv_x, abs_off, rows, cols, nt)
+        return 1
+      end
+    end
+    return 0
+  end
+  if typ == 6
+    if cols <= 4096
+      if (cols & 31) == 0
+        i = 0
+        while i < cols
+          ts_mv_x[i] = ts_src_get(src_sel, i)
+          i = i + 1
+        end
+        rc = q5_0_matvec_mmap(ts_mv_out, ts_mmap_meta, ts_mv_x, abs_off, rows, cols, nt)
+        return 1
+      end
+    end
+    return 0
+  end
+  if typ == 14
+    if cols <= 4096
+      if (cols & 255) == 0
+        i = 0
+        while i < cols
+          ts_mv_x[i] = ts_src_get(src_sel, i)
+          i = i + 1
+        end
+        rc = q6_k_matvec_mmap(ts_mv_out, ts_mmap_meta, ts_mv_x, abs_off, rows, cols, nt)
+        return 1
+      end
+    end
+    return 0
+  end
+  if typ == 1
+    if cols <= 4096
+      i = 0
+      while i < cols
+        ts_mv_x[i] = ts_src_get(src_sel, i)
+        i = i + 1
+      end
+      rc = f16_matvec_mmap(ts_mv_out, ts_mmap_meta, ts_mv_x, abs_off, rows, cols, nt)
+      return 1
+    end
+    return 0
+  end
+  return 0
+end
+
+fn ts_stream_ffn_layer(layer, d, ffn, norm_kind)
+  lb = layer * 12
+  rc = ts_rmsnorm_abs(ts_l_off[lb + norm_kind], ts_l_typ[lb + norm_kind], d)
+  if rc < 0
+    return rc
+  end
+  if ts_st[23] == 1
+    tmp = ts_quant_act_i8(1, d)
+  end
+  go = ts_st[4] + ts_l_off[lb + 2]
+  gt = ts_l_typ[lb + 2]
+  if ts_matvec_try_mmap(go, gt, ffn, d, 1) == 1
+    r = 0
+    while r < ffn
+      ts_gate[r] = ts_silu(ts_mv_out[r])
+      r = r + 1
+    end
+  else
+    r = 0
+    while r < ffn
+      ts_gate[r] = ts_silu(ts_dot_row_abs(go, gt, d, r, 1))
+      r = r + 1
+    end
+  end
+  uo = ts_st[4] + ts_l_off[lb + 3]
+  ut = ts_l_typ[lb + 3]
+  if ts_matvec_try_mmap(uo, ut, ffn, d, 1) == 1
+    r = 0
+    while r < ffn
+      ts_up[r] = ts_mv_out[r]
+      r = r + 1
+    end
+  else
+    r = 0
+    while r < ffn
+      ts_up[r] = ts_dot_row_abs(uo, ut, d, r, 1)
+      r = r + 1
+    end
+  end
+  r = 0
+  while r < ffn
+    ts_gate[r] = ts_gate[r] * ts_up[r]
+    r = r + 1
+  end
+  if ts_st[23] == 1
+    tmp = ts_quant_act_i8(2, ffn)
+  end
+  dn = ts_st[4] + ts_l_off[lb + 4]
+  dt = ts_l_typ[lb + 4]
+  if ts_matvec_try_mmap(dn, dt, d, ffn, 2) == 1
+    r = 0
+    while r < d
+      ts_out[r] = ts_mv_out[r]
+      r = r + 1
+    end
+  else
+    r = 0
+    while r < d
+      ts_out[r] = ts_dot_row_abs(dn, dt, ffn, r, 2)
+      r = r + 1
+    end
+  end
+  return 0
+end
+
+# NeoX split-half RoPE on ts_q (is_k=0) or ts_k (is_k=1)
+fn ts_apply_rope_pair(is_k, h_off, hd, pos, rope_dim)
+  r_half = rope_dim / 2
+  base = ts_fcfg[1]
+  j = 0
+  while j < r_half
+    freq = 1.0 / ts_pow_f(base, float(2 * j) / float(rope_dim))
+    ang = float(pos) * freq
+    ca = ts_cos(ang)
+    sa = ts_sin(ang)
+    if is_k == 0
+      a0 = ts_q[h_off + j]
+      a1 = ts_q[h_off + j + r_half]
+      ts_q[h_off + j] = a0 * ca - a1 * sa
+      ts_q[h_off + j + r_half] = a0 * sa + a1 * ca
+    else
+      a0 = ts_k[h_off + j]
+      a1 = ts_k[h_off + j + r_half]
+      ts_k[h_off + j] = a0 * ca - a1 * sa
+      ts_k[h_off + j + r_half] = a0 * sa + a1 * ca
+    end
+    j = j + 1
+  end
+  return 0
+end
+
+fn ts_add_bias_vec(slot, n, dst_sel)
+  off = ts_l_off[slot]
+  if off < 0
+    return 0
+  end
+  typ = ts_l_typ[slot]
+  base = ts_st[4] + off
+  i = 0
+  while i < n
+    bv = 0.0
+    if typ == 0
+      bv = ts_f32_to_f64(ts_u32(base + i * 4))
+    else
+      if typ == 1
+        bv = ts_f16_to_f64(ts_u16(base + i * 2))
+      end
+    end
+    if dst_sel == 0
+      ts_q[i] = ts_q[i] + bv
+    else
+      if dst_sel == 1
+        ts_k[i] = ts_k[i] + bv
+      else
+        ts_v[i] = ts_v[i] + bv
+      end
+    end
+    i = i + 1
+  end
+  return 0
+end
+
+# Execute full Transformer layer L (attn_norm + QKV + RoPE + GQA + KV cache + attn_out + FFN)
+fn ts_stream_full_layer(layer, pos)
+  d = ts_st[9]
+  ffn = ts_st[10]
+  nh = ts_st[11]
+  nkv = ts_st[12]
+  hd = d / nh
+  kv_dim = nkv * hd
+  ms = ts_st[20]
+  rdim = ts_st[16]
+  if rdim <= 0
+    rdim = hd
+  end
+  lb = layer * 12
+  rc = ts_rmsnorm_abs(ts_l_off[lb + 0], ts_l_typ[lb + 0], d)
+  if rc < 0
+    return rc
+  end
+  if ts_st[23] == 1
+    tmp = ts_quant_act_i8(1, d)
+  end
+  # Q, K, V projections (mmap multi-thread fast-path with 128KB pread64 fallback)
+  qo = ts_st[4] + ts_l_off[lb + 5]
+  qt = ts_l_typ[lb + 5]
+  if ts_matvec_try_mmap(qo, qt, d, d, 1) == 1
+    r = 0
+    while r < d
+      ts_q[r] = ts_mv_out[r]
+      r = r + 1
+    end
+  else
+    r = 0
+    while r < d
+      ts_q[r] = ts_dot_row_abs(qo, qt, d, r, 1)
+      r = r + 1
+    end
+  end
+  tmp = ts_add_bias_vec(lb + 9, d, 0)
+  ko = ts_st[4] + ts_l_off[lb + 6]
+  kt = ts_l_typ[lb + 6]
+  if ts_matvec_try_mmap(ko, kt, kv_dim, d, 1) == 1
+    r = 0
+    while r < kv_dim
+      ts_k[r] = ts_mv_out[r]
+      r = r + 1
+    end
+  else
+    r = 0
+    while r < kv_dim
+      ts_k[r] = ts_dot_row_abs(ko, kt, d, r, 1)
+      r = r + 1
+    end
+  end
+  tmp = ts_add_bias_vec(lb + 10, kv_dim, 1)
+  vo = ts_st[4] + ts_l_off[lb + 7]
+  vt = ts_l_typ[lb + 7]
+  if ts_matvec_try_mmap(vo, vt, kv_dim, d, 1) == 1
+    r = 0
+    while r < kv_dim
+      ts_v[r] = ts_mv_out[r]
+      r = r + 1
+    end
+  else
+    r = 0
+    while r < kv_dim
+      ts_v[r] = ts_dot_row_abs(vo, vt, d, r, 1)
+      r = r + 1
+    end
+  end
+  tmp = ts_add_bias_vec(lb + 11, kv_dim, 2)
+  # RoPE on Q and K
+  h = 0
+  while h < nh
+    tmp = ts_apply_rope_pair(0, h * hd, hd, pos, rdim)
+    h = h + 1
+  end
+  h = 0
+  while h < nkv
+    tmp = ts_apply_rope_pair(1, h * hd, hd, pos, rdim)
+    h = h + 1
+  end
+  # Write KV cache
+  kv_base = (layer * ms + pos) * kv_dim
+  i = 0
+  while i < kv_dim
+    ts_kcache[kv_base + i] = ts_k[i]
+    ts_vcache[kv_base + i] = ts_v[i]
+    i = i + 1
+  end
+  # GQA causal attention
+  grp = nh / nkv
+  inv_sq = 1.0 / ts_sqrt(float(hd))
+  h = 0
+  while h < nh
+    kh = h / grp
+    qh_off = h * hd
+    kvh_off = kh * hd
+    mx = 0.0 - 1000000000.0
+    t = 0
+    while t <= pos
+      sc_off = (layer * ms + t) * kv_dim + kvh_off
+      dotv = 0.0
+      j = 0
+      while j < hd
+        dotv = dotv + ts_q[qh_off + j] * ts_kcache[sc_off + j]
+        j = j + 1
+      end
+      s = dotv * inv_sq
+      ts_scores[t] = s
+      if s > mx
+        mx = s
+      end
+      t = t + 1
+    end
+    sum_e = 0.0
+    t = 0
+    while t <= pos
+      ev = ts_exp(ts_scores[t] - mx)
+      ts_scores[t] = ev
+      sum_e = sum_e + ev
+      t = t + 1
+    end
+    inv_se = 1.0 / sum_e
+    j = 0
+    while j < hd
+      acc = 0.0
+      t = 0
+      while t <= pos
+        sc_off = (layer * ms + t) * kv_dim + kvh_off + j
+        acc = acc + (ts_scores[t] * inv_se) * ts_vcache[sc_off]
+        t = t + 1
+      end
+      ts_att[qh_off + j] = acc
+      j = j + 1
+    end
+    h = h + 1
+  end
+  # attn_output projection + residual add into ts_x
+  if ts_st[23] == 1
+    tmp = ts_quant_act_i8(3, d)
+  end
+  ao = ts_st[4] + ts_l_off[lb + 8]
+  at = ts_l_typ[lb + 8]
+  if ts_matvec_try_mmap(ao, at, d, d, 3) == 1
+    r = 0
+    while r < d
+      ts_x[r] = ts_x[r] + ts_mv_out[r]
+      r = r + 1
+    end
+  else
+    r = 0
+    while r < d
+      ts_x[r] = ts_x[r] + ts_dot_row_abs(ao, at, d, r, 3)
+      r = r + 1
+    end
+  end
+  # FFN block (uses ffn_norm = slot +1) + residual add into ts_x
+  rc = ts_stream_ffn_layer(layer, d, ffn, 1)
+  if rc < 0
+    return rc
+  end
+  r = 0
+  while r < d
+    ts_x[r] = ts_x[r] + ts_out[r]
+    r = r + 1
+  end
+  return 0
+end
+
+# O(1)-RAM streaming lm_head: updates ts_top_id/val[0..4], ts_st[21]=argmax, ts_fcfg[2]=NLL(target_id)
+fn ts_stream_lm_head(vocab, d, target_id)
+  gslot = ts_st[22]
+  lo = ts_st[4] + ts_g_off[gslot]
+  lt = ts_g_typ[gslot]
+  if ts_g_off[gslot] < 0
+    return 0 - 1
+  end
+  i = 0
+  while i < 5
+    ts_top_id[i] = 0 - 1
+    ts_top_val[i] = 0.0 - 1000000000.0
+    i = i + 1
+  end
+  if ts_st[23] == 1
+    tmp = ts_quant_act_i8(1, d)
+  end
+  mx = 0.0 - 1000000000.0
+  se = 0.0
+  tgt_l = 0.0 - 1000000000.0
+  rb_lm = ts_row_bytes(lt, d)
+  v0 = 0
+  while v0 < vocab
+    chunk = vocab - v0
+    if chunk > 4096
+      chunk = 4096
+    end
+    used_mm = ts_matvec_try_mmap(lo + v0 * rb_lm, lt, chunk, d, 1)
+    k = 0
+    while k < chunk
+      v = v0 + k
+      if used_mm == 1
+        lv = ts_mv_out[k]
+      else
+        lv = ts_dot_row_abs(lo, lt, d, v, 1)
+      end
+      if v == target_id
+        tgt_l = lv
+      end
+      # Online numerically stable log-sum-exp
+      if lv > mx
+        if v > 0
+          se = se * ts_exp(mx - lv) + 1.0
+        else
+          se = 1.0
+        end
+        mx = lv
+      else
+        se = se + ts_exp(lv - mx)
+      end
+      # Maintain top-5 descending
+      if lv > ts_top_val[4]
+        ins = 4
+        sh = 1
+        while sh == 1
+          if ins <= 0
+            sh = 0
+          else
+            if lv > ts_top_val[ins - 1]
+              ts_top_val[ins] = ts_top_val[ins - 1]
+              ts_top_id[ins] = ts_top_id[ins - 1]
+              ins = ins - 1
+            else
+              sh = 0
+            end
+          end
+        end
+        ts_top_val[ins] = lv
+        ts_top_id[ins] = v
+      end
+      k = k + 1
+    end
+    v0 = v0 + chunk
+  end
+  ts_st[21] = ts_top_id[0]
+  ts_fcfg[3] = mx
+  ts_fcfg[4] = se
+  if target_id >= 0
+    ts_fcfg[2] = (mx + ts_ln(se)) - tgt_l
+  else
+    ts_fcfg[2] = 0.0
+  end
+  return ts_top_id[0]
+end
+
+# Full multi-layer forward pass for token tok_id at pos; returns argmax next token ID (or <0 on error)
+fn ts_forward_token(tok_id, pos, target_id)
+  nl = ts_st[13]
+  d = ts_st[9]
+  vocab = ts_st[15]
+  if nl <= 0
+    return 0 - 1
+  end
+  if nl > 36
+    return 0 - 2
+  end
+  if d <= 0
+    return 0 - 3
+  end
+  if d > 1024
+    return 0 - 4
+  end
+  if ts_st[10] > 3072
+    return 0 - 5
+  end
+  if pos < 0
+    return 0 - 6
+  end
+  if pos >= ts_st[20]
+    return 0 - 7
+  end
+  rc = ts_load_embed(tok_id, d)
+  if rc < 0
+    return rc
+  end
+  l = 0
+  while l < nl
+    rc = ts_stream_full_layer(l, pos)
+    if rc < 0
+      return rc
+    end
+    l = l + 1
+  end
+  rc = ts_rmsnorm_abs(ts_g_off[1], ts_g_typ[1], d)
+  if rc < 0
+    return rc
+  end
+  return ts_stream_lm_head(vocab, d, target_id)
+end
+
+fn ts_close()
+  if ts_st[25] == 1
+    rc = file_mmap_close(ts_mmap_meta)
+    ts_st[25] = 0
+  end
+  if ts_st[0] >= 0
+    rc = file_close(ts_st[0])
+    ts_st[0] = 0 - 1
+  end
+  return 0
+end

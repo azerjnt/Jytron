@@ -1,0 +1,23 @@
+[cap: out_file("v2_hud.png"), arena 128KB]
+// Kutup v2.0.0 zero-libc Bresenham line + 5x7 ASCII bitmap HUD -> buffered RFC 2083 PNG!
+img: canvas[128, 64]
+
+// Background gradient
+0..64 | y ->
+  0..128 | x ->
+    (x, y, x / 2, 16 + y, 48 + x) -> img
+
+// Wireframe border + diagonal + diamond (zero-libc Bresenham!)
+img.line(2, 2, 125, 2, 255, 220, 80)
+img.line(125, 2, 125, 61, 255, 220, 80)
+img.line(125, 61, 2, 61, 255, 220, 80)
+img.line(2, 61, 2, 2, 255, 220, 80)
+img.line(10, 50, 64, 18, 80, 255, 180)
+img.line(64, 18, 118, 50, 80, 255, 180)
+img.line(10, 50, 118, 50, 80, 255, 180)
+
+// Zero-libc 5x7 bitmap text overlay
+img.text(12, 8, "KUTUP V2.0", 255, 255, 255)
+img.text(35, 39, "ZERO-LIBC!", 120, 255, 220)
+
+img -> @file("v2_hud.png")

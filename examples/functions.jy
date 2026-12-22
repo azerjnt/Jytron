@@ -1,0 +1,15 @@
+base = 100
+
+fn fact(n)
+  if n <= 1
+    return 1
+  end
+  return n * fact(n - 1)
+end
+
+fn add_base(x)
+  return base + x
+end
+
+print(fact(6))
+print(add_base(23))

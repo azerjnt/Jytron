@@ -1,0 +1,14 @@
+[cap: @1 256B, net(listen:"127.0.0.1:18082"), arena 16KB]
+// Kutup v2.0.0 zero-libc HTTP/1.1 TCP client!
+buf: bytes[256]
+buf.http_get("127.0.0.1", 18082, "/?q=1")
+"b0=" -> @1
+buf[0] -> @1
+"b1=" -> @1
+buf[1] -> @1
+"b2=" -> @1
+buf[2] -> @1
+"b3=" -> @1
+buf[3] -> @1
+"b4=" -> @1
+buf[4] -> @1
