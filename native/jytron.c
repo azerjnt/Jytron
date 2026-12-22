@@ -7,6 +7,9 @@
  */
 #define _POSIX_C_SOURCE 200809L
 #define _DEFAULT_SOURCE
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#endif
 
 #include <ctype.h>
 #include <dirent.h>
@@ -31,6 +34,7 @@
 #if defined(__linux__) && defined(__aarch64__)
 #include <sys/auxv.h>
 #elif defined(__APPLE__) && defined(__aarch64__)
+#include <sys/types.h>
 #include <sys/sysctl.h>
 #endif
 
@@ -3176,7 +3180,8 @@ static void vm_run_from(VM *vm, size_t start_pc) {
                         vm_push(vm, val_int(-1));
                     } else {
                         if (len > sz - off) len = sz - off;
-                        uintptr_t pg = 4096U;
+                        long pgl = sysconf(_SC_PAGESIZE);
+                        uintptr_t pg = (pgl > 0) ? (uintptr_t)pgl : 4096U;
                         uintptr_t s = ((uintptr_t)addr + (uintptr_t)off) & ~(pg - 1U);
                         uintptr_t e = ((uintptr_t)addr + (uintptr_t)off + (uintptr_t)len + pg - 1U) & ~(pg - 1U);
                         int rc = 0;
