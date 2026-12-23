@@ -43,6 +43,11 @@ array ts_l_typ[1024]
 array ts_l_n0[1024]
 array ts_l_n1[1024]
 array ts_l_n2[1024]
+# Optional per-layer QK-norm weights (e.g. OLMoE: blk.L.attn_{q,k}_norm.weight; -1 = absent)
+array ts_l_qn_off[64]
+array ts_l_qn_typ[64]
+array ts_l_kn_off[64]
+array ts_l_kn_typ[64]
 
 # Global tensors: 0=token_embd.weight, 1=output_norm.weight, 2=output.weight
 array ts_g_off[8]
@@ -154,6 +159,7 @@ fn ts_init()
   ts_st[40] = 123456789
   ts_st[41] = 8388608
   ts_st[42] = 0 - 1
+  ts_st[51] = 0
   np = nproc()
   if np < 1
     np = 4
@@ -173,6 +179,14 @@ fn ts_init()
     ts_l_n0[i] = 0
     ts_l_n1[i] = 0
     ts_l_n2[i] = 0
+    i = i + 1
+  end
+  i = 0
+  while i < 64
+    ts_l_qn_off[i] = 0 - 1
+    ts_l_qn_typ[i] = 0 - 1
+    ts_l_kn_off[i] = 0 - 1
+    ts_l_kn_typ[i] = 0 - 1
     i = i + 1
   end
   i = 0
@@ -1396,6 +1410,15 @@ fn ts_classify_tensor_ex(nlen)
   if ts_name_sub_eq(p, nlen, 18) == 1
     return lb + 8
   end
+  # attn_q_norm.weight (18) and attn_k_norm.weight (18) (OLMoE QK-norm)
+  str_put(ts_pat, 0, "attn_q_norm.weight")
+  if ts_name_sub_eq(p, nlen, 18) == 1
+    return 2000 + layer
+  end
+  str_put(ts_pat, 0, "attn_k_norm.weight")
+  if ts_name_sub_eq(p, nlen, 18) == 1
+    return 2100 + layer
+  end
   # ffn_norm.weight (15)
   u8_write(ts_pat, 0, 'f')
   u8_write(ts_pat, 1, 'f')
@@ -1484,6 +1507,27 @@ fn ts_read_kv_uint(pos, vt)
 end
 
 fn ts_record_kv(klen, pos, vt)
+  # general.architecture == "olmoe" => OLMoE disables top-K MoE weight renormalization (norm_w=false)
+  str_put(ts_pat, 0, "general.architecture")
+  if ts_key_ends(klen, 20) == 1
+    if vt == 8
+      alen = ts_u64(pos)
+      if alen == 5
+        if ts_u8(pos + 8) == 'o'
+          if ts_u8(pos + 9) == 'l'
+            if ts_u8(pos + 10) == 'm'
+              if ts_u8(pos + 11) == 'o'
+                if ts_u8(pos + 12) == 'e'
+                  ts_st[51] = 1
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+    return 0
+  end
   # alignment (9)
   u8_write(ts_pat, 0, 'a')
   u8_write(ts_pat, 1, 'l')
@@ -1886,21 +1930,37 @@ fn ts_open_gguf(plen)
           ts_st[22] = 2
         end
       else
-        lidx = cls - 100
-        ts_l_off[lidx] = toff
-        ts_l_typ[lidx] = ttyp
-        ts_l_n0[lidx] = d0
-        ts_l_n1[lidx] = d1
-        ts_l_n2[lidx] = d2
-        lyr = lidx / 16
-        knd = lidx % 16
-        if lyr < 8
-          if knd < 10
-            m = 16 + lyr * 10 + knd
-            ts_t_off[m] = toff
-            ts_t_typ[m] = ttyp
-            ts_t_n0[m] = d0
-            ts_t_n1[m] = d1
+        if cls >= 2100
+          ql = cls - 2100
+          if ql < 64
+            ts_l_kn_off[ql] = toff
+            ts_l_kn_typ[ql] = ttyp
+          end
+        else
+          if cls >= 2000
+            ql = cls - 2000
+            if ql < 64
+              ts_l_qn_off[ql] = toff
+              ts_l_qn_typ[ql] = ttyp
+            end
+          else
+            lidx = cls - 100
+            ts_l_off[lidx] = toff
+            ts_l_typ[lidx] = ttyp
+            ts_l_n0[lidx] = d0
+            ts_l_n1[lidx] = d1
+            ts_l_n2[lidx] = d2
+            lyr = lidx / 16
+            knd = lidx % 16
+            if lyr < 8
+              if knd < 10
+                m = 16 + lyr * 10 + knd
+                ts_t_off[m] = toff
+                ts_t_typ[m] = ttyp
+                ts_t_n0[m] = d0
+                ts_t_n1[m] = d1
+              end
+            end
           end
         end
       end
@@ -4195,12 +4255,14 @@ fn ts_stream_moe_layer(layer, d, norm_kind)
     ts_moe_logits[best_i] = 0.0 - 2.0
     ki = ki + 1
   end
-  if wsum > 0.0
-    inv_w = 1.0 / wsum
-    ki = 0
-    while ki < k_use
-      ts_moe_w[ki] = ts_moe_w[ki] * inv_w
-      ki = ki + 1
+  if ts_st[51] == 0
+    if wsum > 0.0
+      inv_w = 1.0 / wsum
+      ki = 0
+      while ki < k_use
+        ts_moe_w[ki] = ts_moe_w[ki] * inv_w
+        ki = ki + 1
+      end
     end
   end
   i = 0
@@ -4227,6 +4289,17 @@ fn ts_stream_moe_layer(layer, d, norm_kind)
     go = go_base + eid * exp_g_sz
     uo = uo_base + eid * exp_u_sz
     dn = do_base + eid * exp_d_sz
+    if ki > 0
+      if ts_st[23] == 1
+        if gt == 8
+          tmp = ts_quant_act_i8(1, d)
+        else
+          if ut == 8
+            tmp = ts_quant_act_i8(1, d)
+          end
+        end
+      end
+    end
     r0 = 0
     while r0 < ffn_e
       ch = ffn_e - r0
@@ -4305,6 +4378,42 @@ fn ts_stream_moe_layer(layer, d, norm_kind)
 end
 
 # NeoX split-half RoPE on ts_q (is_k=0) or ts_k (is_k=1)
+fn ts_rmsnorm_qk_abs(is_k, off, typ, dim)
+  if off < 0
+    return 0
+  end
+  ss = 0.0
+  i = 0
+  while i < dim
+    v = ts_q[i]
+    if is_k == 1
+      v = ts_k[i]
+    end
+    ss = ss + v * v
+    i = i + 1
+  end
+  inv = 1.0 / ts_sqrt(ss / float(dim) + ts_fcfg[0])
+  base = ts_st[4] + off
+  i = 0
+  while i < dim
+    w = 1.0
+    if typ == 0
+      w = ts_f32_to_f64(ts_u32(base + i * 4))
+    else
+      if typ == 1
+        w = ts_f16_to_f64(ts_u16(base + i * 2))
+      end
+    end
+    if is_k == 1
+      ts_k[i] = ts_k[i] * inv * w
+    else
+      ts_q[i] = ts_q[i] * inv * w
+    end
+    i = i + 1
+  end
+  return 0
+end
+
 fn ts_apply_rope_pair(is_k, h_off, hd, pos, rope_dim)
   r_half = rope_dim / 2
   if r_half <= 256
@@ -4480,6 +4589,15 @@ fn ts_stream_full_layer_ex(layer, pos, do_evict)
     end
   end
   tmp = ts_add_bias_vec(lb + 11, kv_dim, 2)
+  # Optional full-vector QK-norm before RoPE (OLMoE)
+  if layer < 64
+    if ts_l_qn_off[layer] >= 0
+      tmp = ts_rmsnorm_qk_abs(0, ts_l_qn_off[layer], ts_l_qn_typ[layer], d)
+    end
+    if ts_l_kn_off[layer] >= 0
+      tmp = ts_rmsnorm_qk_abs(1, ts_l_kn_off[layer], ts_l_kn_typ[layer], kv_dim)
+    end
+  end
   # RoPE on Q and K
   h = 0
   while h < nh

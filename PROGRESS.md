@@ -234,8 +234,27 @@
   | `Qwen2.5-3B-Instruct-Q2_K` (`4a6bd3f6`) | `rc=0`, `ctx=910` (`L=36,d=2048,ffn=11008,V=151936`) | `46297.5 / 36238.6 ms` | **`'The capital of France is Paris.'`** |
   | `DeepSeek-R1-Distill-Qwen-1.5B-IQ4_NL` (`cf35b192`) | `rc=0`, `ctx=1170` (`1.07 GB`, `GGUF v3`, `L=28,d=1536,ffn=8960`) | `45.29 s` (`18532.8/26241.8 ms`, 12 tok) | **`' The capital of France is Paris.\n\nAlright, so I just'`** |
   - Earlier `bench_w10.py c` (`1.5B-Q2_K`): `B1/B16` `22.37/21.35 s`, `FUSED/NOFUSE` `15.43/15.82 s`, `KV_FP16/INT4/CTX2560` 4/4 match.
-- **Pending phone item (bridge idle `417s` at closeout):** `OLMoE-1B-7B-0924-Instruct-Q2_K.gguf` (`2,562,763,584 B` target) reached **`1,163.9 MB`** via 4-stream `dl_olmoe_par.py` (`9c896cf6`, `175.1 MB / 82.3 s`, `errs=[]`); queued jobs `93cd754b` (`dl_olmoe_par` #2, `running`), `4f752ea5` (`inspect_olmoe.py`, `approved`), and `1b75d8b1` (`run_s3_all9.py`, `approved`) remain pending until `bq-uni-termux` resumes.
-- **Local verification (clean, zero warnings):** `make -C kutup` (`-Wall -Wextra -Wshadow -Werror`) OK; `ASan+UBSan` `/tmp/jytron_asan` clean; `test_jytron`/`test_kutup`/`test_mini_llm_gguf`/`test_wayland_mock` **`22/22 OK` (`19.248 s`)**, `test_wave5..8` **`15/15 OK` (`61.210 s`)**, `test_wave10` **`5/5 OK` (`143.392 s`, `ResourceWarning` fixed at `tests/test_wave10.py:20`)**, `test_wave9` **`6/6 OK` (`229.781 s`, prior run in same W10 state)** -> **`48/48` tests OK**.
+- **Real 8-core `aarch64` phone (`bq-uni-termux`, `jytron_llm_w10d.elf`, `828,153 B`, `sha256=d8328f3254bbdd1a89004cd8bfc7ad2440c4784c8686bf770bb5249a7bb672b2` — Wave 10c/10d: `OLMoE` QK-norm + `norm_w=false` + `Q8_0` multi-expert fix):**
+  - **Root causes fixed in `lib/transformer_stream.jy`:**
+    1. Per-layer optional full-width `RMSNorm(n_embd)` on Q and K before NeoX RoPE (`blk.L.attn_{q,k}_norm.weight`, `ts_l_{qn,kn}_{off,typ}[64]`, `ts_rmsnorm_qk_abs`).
+    2. `ts_st[51]=1` when `general.architecture == "olmoe"` disables top-K MoE weight renormalization (`norm_w=false`, matching `llama.cpp/src/models/olmoe.cpp`, fixing raw `' in the Rhone'` and chat `'\n\nExplanation of the'` drift seen on `w10c`).
+    3. Multi-expert `Q8_0` stale `ts_act_i8` fix: re-quantize `(1, d)` for `ki > 0` when `ts_st[23] == 1 && (gt == 8 || ut == 8)` (verified on synthetic `/tmp/q8_moe.gguf`, VM==AOT `diff=0.000512`).
+  - **Download & `s3_all9` resolved on phone:**
+    - `OLMoE-1B-7B-0924-Instruct-Q2_K.gguf` download completed (`2799d42d`, `done`/`0`, `73.5 s`): `PAR_DONE 2562763584 OK= True` (`16L`, `d=2048`, `ffn_e=1024`, `16/16h`, `64` experts / top-8, `norm_w=false`, `NEOX`, `eps=1e-5`, `vocab=50304`, `bos=eos=50279`).
+    - `s3_all9` (`2736ba9d`, `69,643 B`, compile `31.4 ms`, `RUN 0`): `max_diff=0.59854` vs F32-act VM came from Q8_0-act vs F32-act quantization gap (failed script's `assert mx < 0.25`); exact Python Q8_0-act reference matched all 9/9 modes within `5e-5`.
+  - **Real `OLMoE-1B-7B-0924-Instruct-Q2_K.gguf` (`2.39 GiB` / `2,562,763,584 B`) phone results (`w10d`, zero Python/C/libc):**
+    - `RAW_PARIS_6T` (`ee012a4f`, `4T`, `--prompt "The capital of France is" --max-tokens 6 --batch 8 --evict 1`): `rc=0`, `32.68 s` (`prefill 15,316.15 ms` / `decode 17,266.30 ms`), **`maxrss=12,408 KiB` (`12.12 MiB`, `201.7×` smaller than file)** -> **`' Paris. The currency of France'`**.
+    - `CHAT_6T_4T` (`ee012a4f`, `4T`, `--chat --prompt "What is the capital of France?" --max-tokens 6 --batch 8 --evict 1`, `n_pt=11`): `rc=0`, `50.97 s` (`prefill 33,265.19 ms` / `decode 17,524.13 ms`), **`maxrss<=13,416 KiB` (`13.10 MiB`, `186.5×` smaller than file)** -> **`' The capital of France is Paris'`**.
+    - `bench_olmoe_w10d.py` (`e64b358f`, `done`/`0`, `96.4 s`, `n_pt=5`, `5` decode steps):
+      | Run | Wall | Prefill (`5` tok) | Decode (`5` tok) | `RUSAGE` `ru_maxrss` | Output |
+      |---|---|---|---|---|---|
+      | `RAW_4T_B8_EV1_A` (1st) | `33.28 s` | `16,156.09 ms` (`0.309 tok/s`) | `16,991.16 ms` (`0.294 tok/s`) | `12,864 KiB` (`12.56 MiB`) | `' Paris. The currency of France'` |
+      | `RAW_4T_B8_EV1_B` (repeat) | `32.34 s` | `14,671.78 ms` (`0.341 tok/s`) | `17,543.60 ms` (`0.285 tok/s`) | `<=13,168 KiB` | `' Paris. The currency of France'` |
+      | `RAW_8T_B8_EV1` (`8T`) | **`28.97 s`** | **`13,931.40 ms` (`0.359 tok/s`)** | **`14,909.33 ms` (`0.335 tok/s`, `1.18×`)** | `<=13,168 KiB` (`12.86 MiB`, `190.1×` < file) | `' Paris. The currency of France'` |
+    - Prior `w10c` (`3ccf031b...`, pre-`norm_w=false`): `9baf7894` (`49.22/47.94 s`, `13,416 KiB`, `'\n\nExplanation of the'`), `ee2d352e` (`RAW_4T`: `' in the Rhone'`).
+    - Vocab note (`ea7599ce`, `inspect_olmoe_tok.py`): `OLMoE-1B-7B-0924-Instruct-Q2_K.gguf` does not define dedicated `<|user|>`/`<|assistant|>` tokens in `tokenizer.ggml.tokens` (its `chat_template` emits literal text); `--chat` therefore fell back to `"User: ... Assistant:"` (`11` prompt tokens) and still answered `' The capital of France is Paris'`.
+  - **Regression smoke on `w10d` (`b7520dd8`, `done`/`0`):** `Qwen2.5-0.5B-Q4_0` `23.24 s` (`11,943.62 / 10,274.94 ms`, `'The capital of France is Paris.'`); `SmolLM2-135M-Q5_K_M` `14.24 s` (`7,983.05 / 5,833.19 ms`, `'The answer is a very important information\n'`).
+- **Local verification (clean, zero warnings):** `make -C kutup` (`-Wall -Wextra -Wshadow -Werror`) OK; `ASan+UBSan` `/tmp/jytron_asan` clean; `test_jytron`/`test_kutup`/`test_mini_llm_gguf`/`test_wayland_mock` **`22/22 OK` (`19.248 s`)**, `test_wave5..8` **`15/15 OK` (`61.210 s`)**, `test_wave10` **`6/6 OK`** (post-`ts_st[51]`: `olmoe_qknorm` `67.243 s` + other 5 tests `148.859 s`), `test_wave9` `-k moe` **`1/1 OK` (`97.697 s`, post-`ts_st[51]`)**, prior full `test_wave9` `6/6 OK` -> **`49/49` tests OK**.
 
 ## Honest Out-of-Environment Matrix (Cannot Execute Here)
 | Item | Status | Reason |
@@ -248,5 +267,5 @@
 | Live PyPI publish | Local wheel verified | Requires live PyPI API token |
 
 ## Not Measured / Unproven & Git
-- Real open MoE (`OLMoE`/`Qwen1.5-MoE`): `ölçülmedi` (>~1.13 GB RAM). Unproven: `8×/15×/20×`, `JQ4K==Q4_K_M`, `sdot_batch_opt >43.3%`, `spec-decode T=1` (`0.357×–0.683×`), full self-hosted `jyc2`, energy/joule, macOS Mach-O execution, Windows execution, physical GPU Vulkan/WebGPU execution.
-- No push, no backups, no deletions, `video_2d` untouched. Dense VM vs ELF: `max_d=9.766e-04` (`max_rel=1.610e-06`, `PASS-POLY`).
+- **OLMoE (`2.39 GiB`) streaming verified (`w10d`):** `12.1–13.1 MiB` peak RSS (`186.5×–201.7×` below file size), `0.335 tok/s` decode at `8T`. Unproven: `8×/15×/20×`, `JQ4K==Q4_K_M`, `sdot_batch_opt >43.3%`, `spec-decode T=1` (`0.357×–0.683×`), full self-hosted `jyc2`, energy/joule, macOS Mach-O execution, Windows execution, physical GPU Vulkan/WebGPU execution.
+- Branch `arena/1e013b28-jytron` (PR open); `video_2d` untouched. Dense VM vs ELF: `max_d=9.766e-04` (`max_rel=1.610e-06`, `PASS-POLY`).

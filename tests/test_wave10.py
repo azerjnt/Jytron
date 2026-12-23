@@ -569,6 +569,206 @@ tmp = ts_close()
                 [18, 11, 14, 15, 16, 17, 3, 19, 14, 18, 20, 14],
             )
 
+    def test_w10c_olmoe_qknorm_2tok_parity(self):
+        # Verifies optional per-layer full-vector QK-norm (OLMoE: attn_{q,k}_norm.weight)
+        # applied BEFORE RoPE over 2 tokens (so Q.K is strongly sensitive to QK-norm)
+        # matches exact Python reference and differs markedly from no-QK-norm.
+        def gs(s):
+            b = s.encode("utf-8")
+            return struct.pack("<Q", len(b)) + b
+
+        def kv_u(k, v):
+            return gs(k) + struct.pack("<II", 4, v)
+
+        def kv_f(k, v):
+            return gs(k) + struct.pack("<If", 6, v)
+
+        def kv_s(k, v):
+            return gs(k) + struct.pack("<I", 8) + gs(v)
+
+        d, ffn, nh, nkv, n_exp, k_use, vocab = 32, 32, 2, 2, 4, 2, 16
+        hd, eps, theta = d // nh, 1e-5, 10000.0
+        st = 12345
+
+        def rnd(n, sc=0.15):
+            nonlocal st
+            out = []
+            for _ in range(n):
+                st = (st * 1103515245 + 12345) & 0xFFFFFFFF
+                out.append((((st >> 16) % 2001) - 1000) / 1000.0 * sc)
+            return out
+
+        emb = rnd(vocab * d, 0.3)
+        an = [0.7 + (i % 7) * 0.1 for i in range(d)]
+        qn = [0.4 + (i % 11) * 0.25 for i in range(d)]
+        kn = [2.0 - (i % 9) * 0.2 for i in range(d)]
+        fn_w = [0.8 + (i % 5) * 0.08 for i in range(d)]
+        on_w = [0.9 + (i % 3) * 0.1 for i in range(d)]
+        wq, wk, wv, wo = rnd(d * d), rnd(d * d), rnd(d * d), rnd(d * d)
+        w_inp = rnd(n_exp * d, 0.4)
+        w_ge = rnd(n_exp * ffn * d, 0.2)
+        w_ue = rnd(n_exp * ffn * d, 0.2)
+        w_de = rnd(n_exp * d * ffn, 0.2)
+        w_lm = rnd(vocab * d, 0.2)
+        tensors = [
+            ("token_embd.weight", (d, vocab), emb),
+            ("output_norm.weight", (d,), on_w),
+            ("output.weight", (d, vocab), w_lm),
+            ("blk.0.attn_norm.weight", (d,), an),
+            ("blk.0.attn_q.weight", (d, d), wq),
+            ("blk.0.attn_k.weight", (d, d), wk),
+            ("blk.0.attn_v.weight", (d, d), wv),
+            ("blk.0.attn_output.weight", (d, d), wo),
+            ("blk.0.attn_q_norm.weight", (d,), qn),
+            ("blk.0.attn_k_norm.weight", (d,), kn),
+            ("blk.0.ffn_norm.weight", (d,), fn_w),
+            ("blk.0.ffn_gate_inp.weight", (d, n_exp), w_inp),
+            ("blk.0.ffn_gate_exps.weight", (d, ffn, n_exp), w_ge),
+            ("blk.0.ffn_up_exps.weight", (d, ffn, n_exp), w_ue),
+            ("blk.0.ffn_down_exps.weight", (ffn, d, n_exp), w_de),
+        ]
+        kvs = [
+            kv_s("general.architecture", "olmoe"),
+            kv_u("olmoe.block_count", 1),
+            kv_u("olmoe.embedding_length", d),
+            kv_u("olmoe.feed_forward_length", ffn),
+            kv_u("olmoe.attention.head_count", nh),
+            kv_u("olmoe.attention.head_count_kv", nkv),
+            kv_f("olmoe.rope.freq_base", theta),
+            kv_f("olmoe.attention.layer_norm_rms_epsilon", eps),
+            kv_u("olmoe.expert_count", n_exp),
+            kv_u("olmoe.expert_used_count", k_use),
+            kv_u("olmoe.context_length", 16),
+        ]
+        hdr = struct.pack("<4sIQQ", b"GGUF", 3, len(tensors), len(kvs)) + b"".join(kvs)
+        tinfo, data = bytearray(), bytearray()
+        for nm, dims, vals in tensors:
+            while len(data) % 32:
+                data.append(0)
+            off = len(data)
+            data.extend(struct.pack("<" + "f" * len(vals), *vals))
+            tinfo += (
+                gs(nm)
+                + struct.pack("<I", len(dims))
+                + struct.pack("<" + "Q" * len(dims), *dims)
+                + struct.pack("<IQ", 0, off)
+            )
+        buf = bytearray(hdr + tinfo)
+        while len(buf) % 32:
+            buf.append(0)
+        buf.extend(data)
+
+        def rmsn(x, w):
+            inv = 1.0 / math.sqrt(sum(v * v for v in x) / len(x) + eps)
+            return [x[i] * inv * w[i] for i in range(len(x))]
+
+        def mv(W, x, r, c):
+            return [sum(W[i * c + j] * x[j] for j in range(c)) for i in range(r)]
+
+        def silu(v):
+            return v / (1.0 + math.exp(-v))
+
+        def rope(vec, pos):
+            out = vec[:]
+            for h in range(nh):
+                ho = h * hd
+                for j in range(hd // 2):
+                    ang = pos / (theta ** (2.0 * j / hd))
+                    ca, sa = math.cos(ang), math.sin(ang)
+                    x0, x1 = vec[ho + j], vec[ho + j + hd // 2]
+                    out[ho + j] = x0 * ca - x1 * sa
+                    out[ho + j + hd // 2] = x0 * sa + x1 * ca
+            return out
+
+        def ref_seq(use_qkn):
+            ks, vs, logits = [], [], None
+            for pos, tok in enumerate((3, 7)):
+                x = emb[tok * d : (tok + 1) * d][:]
+                xb = rmsn(x, an)
+                q, k, v = mv(wq, xb, d, d), mv(wk, xb, d, d), mv(wv, xb, d, d)
+                if use_qkn:
+                    q, k = rmsn(q, qn), rmsn(k, kn)
+                q, k = rope(q, pos), rope(k, pos)
+                ks.append(k)
+                vs.append(v)
+                ao = [0.0] * d
+                for h in range(nh):
+                    ho = h * hd
+                    sc = [
+                        sum(q[ho + j] * ks[t][ho + j] for j in range(hd)) / math.sqrt(hd)
+                        for t in range(pos + 1)
+                    ]
+                    mx = max(sc)
+                    ex = [math.exp(a - mx) for a in sc]
+                    sm = sum(ex)
+                    p = [a / sm for a in ex]
+                    for j in range(hd):
+                        ao[ho + j] = sum(p[t] * vs[t][ho + j] for t in range(pos + 1))
+                x = [x[i] + mv(wo, ao, d, d)[i] for i in range(d)]
+                xb = rmsn(x, fn_w)
+                rl = mv(w_inp, xb, n_exp, d)
+                mx = max(rl)
+                ex = [math.exp(a - mx) for a in rl]
+                sm = sum(ex)
+                pr = [a / sm for a in ex]
+                top = sorted(range(n_exp), key=lambda i: -pr[i])[:k_use]
+                ws = sum(pr[i] for i in top)
+                acc = [0.0] * d
+                for eid in top:
+                    # OLMoE (llama.cpp olmoe.cpp): norm_w=false (raw softmax top-K weights)
+                    ew = pr[eid]
+                    ge = w_ge[eid * ffn * d : (eid + 1) * ffn * d]
+                    ue = w_ue[eid * ffn * d : (eid + 1) * ffn * d]
+                    de = w_de[eid * d * ffn : (eid + 1) * d * ffn]
+                    g = [silu(a) * b for a, b in zip(mv(ge, xb, ffn, d), mv(ue, xb, ffn, d))]
+                    dn = mv(de, g, d, ffn)
+                    for i in range(d):
+                        acc[i] += ew * dn[i]
+                x = [x[i] + acc[i] for i in range(d)]
+                logits = mv(w_lm, rmsn(x, on_w), vocab, d)
+            return logits
+
+        ref_on = ref_seq(True)
+        ref_off = ref_seq(False)
+        top_on = sorted(range(vocab), key=lambda i: -ref_on[i])[:5]
+        top_off = sorted(range(vocab), key=lambda i: -ref_off[i])[:5]
+        self.assertNotEqual(top_on, top_off)
+
+        with tempfile.TemporaryDirectory() as td:
+            gp = os.path.join(td, "olmoe_qkn.gguf")
+            with open(gp, "wb") as f:
+                f.write(buf)
+            with open(os.path.join(ROOT, "lib", "transformer_stream.jy")) as f:
+                lib_src = f.read()
+            src = (
+                lib_src
+                + f"""
+str_put(ts_path, 0, "{gp}")
+rc = ts_open_gguf({len(gp)})
+print(rc)
+print(ts_l_qn_off[0] >= 0)
+print(ts_l_kn_off[0] >= 0)
+n0 = ts_forward_token(3, 0, 0)
+n1 = ts_forward_token(7, 1, 0)
+print(n1)
+i = 0
+while i < 5
+  print(ts_top_id[i])
+  print(ts_top_val[i])
+  i = i + 1
+end
+tmp = ts_close()
+"""
+            )
+            vm_out, aot_out = self._run_vm_and_aot(src, bin_path=gp)
+            self.assertEqual(vm_out[:4], ["0", "1", "1", str(top_on[0])])
+            self.assertEqual(aot_out[:4], ["0", "1", "1", str(top_on[0])])
+            for i in range(5):
+                self.assertEqual(int(vm_out[4 + 2 * i]), top_on[i])
+                self.assertAlmostEqual(float(vm_out[5 + 2 * i]), ref_on[top_on[i]], delta=1e-3)
+                self.assertEqual(int(aot_out[4 + 2 * i]), top_on[i])
+                self.assertAlmostEqual(float(aot_out[5 + 2 * i]), ref_on[top_on[i]], delta=1e-3)
+
 
 if __name__ == "__main__":
     unittest.main()
