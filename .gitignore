@@ -11,6 +11,9 @@ kutup/kutup-fmt
 kutup/kutup-pkg
 kutup/kutup-lsp
 kutup/kutup-wayland
+native/jytronc_bin
+kutup/jytron-jyt
+.arena_backups/
 jytron_pkg/bin/
 jytron_pkg/core/
 jytron-pack-b/ornek/smollm2_135m

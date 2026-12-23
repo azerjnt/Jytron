@@ -1,6 +1,47 @@
-# Jytron
+# Jytron (v20 Unified `.jyt` + Legacy `.jy`)
 
-**Jytron** is a standalone, English-only programming language and runtime written in pure C11 — with **zero Python runtime dependencies** and an integrated **zero-libc ARM64 Linux ELF64 ahead-of-time compiler** (`jytronc` / `jytron build`).
+**Jytron** unifies Kütüp's capability-sealed streaming syntax (`.jyt`) and zero-libc W^X compiler with the standalone C11 **Jytron** runtime and legacy `.jy` compiler. Kütüp does not continue as a separate language. See [`SPEC.md`](SPEC.md) for the v20 specification.
+
+One unified command (**`./install.sh`**) builds and installs with **zero Python dependency** (verified in a clean environment with a failing decoy `python3`/`python` on `PATH`):
+- **`jytronc`** (`jytronc 20.0.0`): unified dispatcher — routes `.jyt`/`.ktp` to **`jytron-jyt`** and legacy `.jy` / `-c` to **`jytron`**.
+- **`jytron-jyt`** (also symlinked as `kutupc`): zero-libc W^X compiler for `.jyt` (`arm64`, `x86_64`, `wasm32`, `wgsl`, `macho-arm64`, `spirv`), featuring `-> ekran` (or `-> @1`), default-OFF file/network capabilities (`--allow-file`, `--allow-out-file`, `--allow-net`, `--require-sha`), strict runtime bounds (`rc=2`, opt-out `--clamp-bounds`), float `±0.0` div0 traps (`rc=5`), and ported v19 NEON `SDOT.4s` / batched `lin_p8_g64` kernels (`kutup/kutup_v19_sdot.h`).
+- **`jytron`**: legacy standalone C11 runtime/VM + embedded AOT compiler (`jytron-pack-b/jyc2.py` and legacy `.jy` programs remain preserved unchanged until `.jyt` matches all legacy workloads and speed).
+- **`kutup-fmt`, `kutup-lsp`, `kutup-pkg`**: companion zero-libc C11 tools (core `2.1.0`).
+
+### Jytron v20 Quick Start (`.jyt`)
+
+```bash
+./install.sh                                          # Zero-Python install into ~/.local/bin
+jytronc --version                                     # jytronc 20.0.0 (...)
+jytronc app.jyt -o app --target arm64                 # Strict default-OFF caps & bounds checks
+jytronc net_app.jyt -o net_app --allow-net            # Explicit CLI grant for network
+jytronc io_app.jyt -o io_app --allow-file --require-sha  # Explicit read + mandatory SHA-256
+jytronc examples/hello.jy -o hello                    # Legacy .jy preserved unchanged
+```
+
+Example (`.jyt`):
+
+```text
+[cap: ekran 64B]
+"merhaba jytron v20\n" -> ekran
+s: s4 = +5
+s ?
+  + : "pozitif\n" -> ekran
+  0 : "notr\n" -> ekran
+  - : "negatif\n" -> ekran
+```
+
+Release checks:
+```bash
+python3 tests_v20/run_v20_suite.py   # 10 pos + 18 neg + 9 sec/dispatch = 37/37
+python3 tests/test_kutup.py -v       # Full cross-backend test suite = 9/9
+```
+
+---
+
+## Legacy Jytron Overview (`.jy`, preserved unchanged)
+
+**Jytron** (legacy `.jy`) is a standalone, English-only programming language and runtime written in pure C11 — with **zero Python runtime dependencies** and an integrated **zero-libc ARM64 Linux ELF64 ahead-of-time compiler** (`jytronc` / `jytron build`).
 
 One ~160 KB native binary provides both:
 - **`jytron`**: Interactive REPL, bytecode VM, binary I/O with SHA-256 verification, and built-in Transformer inference ops (`embed8`, `rmsnorm`, `quant8`, `lin8`, `rope`, `kv_write`, `gqa`, `silu_mul`, `softmax`, `topk_f`, `argmax_f`).

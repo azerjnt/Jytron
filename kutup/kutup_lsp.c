@@ -74,7 +74,7 @@ static void emit_diagnostics_for_text(const char *uri, const char *text) {
         ln++;
         const char *le = p;
         while (*le && *le != '\n') le++;
-        if (strncmp(p, "print(", 6) == 0) { bad_line = ln - 1; msg = "Kutup uses -> @1 instead of print()"; break; }
+        if (strncmp(p, "print(", 6) == 0) { bad_line = ln - 1; msg = "Jytron (.jyt) uses -> ekran (or -> @1) instead of print()"; break; }
         for (const char *q = p; q + 3 < le; q++) {
             if (strncmp(q, "eval", 4) == 0 && !isalnum((unsigned char)q[4])) {
                 bad_line = ln - 1; msg = "eval is forbidden in Kutup capability model"; break;
