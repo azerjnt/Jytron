@@ -33,6 +33,9 @@
 #include <time.h>
 #include <unistd.h>
 #include "jy_iq3_tables.h"
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 #if defined(__linux__) && defined(__aarch64__)
 #include <sys/auxv.h>
 #elif defined(__APPLE__) && defined(__aarch64__)
@@ -186,6 +189,551 @@ static float jy_f16_to_f32(uint16_t h) {
     return out;
 }
 
+static int jy_ttype_info(int ttype, int *blk_n, int *blk_b) {
+    switch (ttype) {
+        case 1:  *blk_n = 16;  *blk_b = 32;  return 1; /* F16 (16 elems chunked) */
+        case 2:  *blk_n = 32;  *blk_b = 18;  return 1; /* Q4_0 */
+        case 3:  *blk_n = 32;  *blk_b = 20;  return 1; /* Q4_1 */
+        case 6:  *blk_n = 32;  *blk_b = 22;  return 1; /* Q5_0 */
+        case 7:  *blk_n = 32;  *blk_b = 24;  return 1; /* Q5_1 */
+        case 8:  *blk_n = 32;  *blk_b = 34;  return 1; /* Q8_0 */
+        case 10: *blk_n = 256; *blk_b = 84;  return 1; /* Q2_K */
+        case 11: *blk_n = 256; *blk_b = 110; return 1; /* Q3_K */
+        case 12: *blk_n = 256; *blk_b = 144; return 1; /* Q4_K */
+        case 13: *blk_n = 256; *blk_b = 176; return 1; /* Q5_K */
+        case 14: *blk_n = 256; *blk_b = 210; return 1; /* Q6_K */
+        case 18: *blk_n = 256; *blk_b = 98;  return 1; /* IQ3_XXS */
+        case 20: *blk_n = 32;  *blk_b = 18;  return 1; /* IQ4_NL */
+        case 23: *blk_n = 256; *blk_b = 136; return 1; /* IQ4_XS */
+        default: return 0;
+    }
+}
+
+static void jy_dequant_blk_f32(int ttype, const uint8_t *bp, float *wb) {
+    static const int8_t kv_iq4nl[16] = {
+        -127, -104, -83, -65, -49, -35, -22, -10,
+           1,   13,  25,  38,  53,  69,  89, 113
+    };
+    if (ttype == 1) { /* F16 x16 */
+        for (int j = 0; j < 16; j++) {
+            wb[j] = jy_f16_to_f32((uint16_t)bp[j * 2] | ((uint16_t)bp[j * 2 + 1] << 8));
+        }
+    } else if (ttype == 2) { /* Q4_0 */
+        float d = jy_f16_to_f32((uint16_t)bp[0] | ((uint16_t)bp[1] << 8));
+        for (int j = 0; j < 16; j++) {
+            uint8_t bv = bp[2 + j];
+            wb[j]      = d * (float)((int)(bv & 15U) - 8);
+            wb[j + 16] = d * (float)((int)(bv >> 4) - 8);
+        }
+    } else if (ttype == 3) { /* Q4_1 */
+        float d = jy_f16_to_f32((uint16_t)bp[0] | ((uint16_t)bp[1] << 8));
+        float m = jy_f16_to_f32((uint16_t)bp[2] | ((uint16_t)bp[3] << 8));
+        for (int j = 0; j < 16; j++) {
+            uint8_t bv = bp[4 + j];
+            wb[j]      = d * (float)(bv & 15U) + m;
+            wb[j + 16] = d * (float)(bv >> 4) + m;
+        }
+    } else if (ttype == 6) { /* Q5_0 */
+        float d = jy_f16_to_f32((uint16_t)bp[0] | ((uint16_t)bp[1] << 8));
+        uint32_t qh = 0;
+        memcpy(&qh, bp + 2, 4);
+        for (int j = 0; j < 16; j++) {
+            uint8_t bv = bp[6 + j];
+            int q0 = (int)((bv & 15U) | (((qh >> j) & 1U) << 4)) - 16;
+            int q1 = (int)((bv >> 4)  | (((qh >> (j + 16)) & 1U) << 4)) - 16;
+            wb[j]      = d * (float)q0;
+            wb[j + 16] = d * (float)q1;
+        }
+    } else if (ttype == 7) { /* Q5_1 */
+        float d = jy_f16_to_f32((uint16_t)bp[0] | ((uint16_t)bp[1] << 8));
+        float m = jy_f16_to_f32((uint16_t)bp[2] | ((uint16_t)bp[3] << 8));
+        uint32_t qh = 0;
+        memcpy(&qh, bp + 4, 4);
+        for (int j = 0; j < 16; j++) {
+            uint8_t bv = bp[8 + j];
+            int q0 = (int)((bv & 15U) | (((qh >> j) & 1U) << 4));
+            int q1 = (int)((bv >> 4)  | (((qh >> (j + 16)) & 1U) << 4));
+            wb[j]      = d * (float)q0 + m;
+            wb[j + 16] = d * (float)q1 + m;
+        }
+    } else if (ttype == 8) { /* Q8_0 */
+        float d = jy_f16_to_f32((uint16_t)bp[0] | ((uint16_t)bp[1] << 8));
+        for (int j = 0; j < 32; j++) wb[j] = d * (float)((int8_t)bp[2 + j]);
+    } else if (ttype == 20) { /* IQ4_NL */
+        float d = jy_f16_to_f32((uint16_t)bp[0] | ((uint16_t)bp[1] << 8));
+        for (int j = 0; j < 16; j++) {
+            uint8_t bv = bp[2 + j];
+            wb[j]      = d * (float)kv_iq4nl[bv & 15U];
+            wb[j + 16] = d * (float)kv_iq4nl[bv >> 4];
+        }
+    } else if (ttype == 10) { /* Q2_K */
+        const uint8_t *scales = bp;
+        const uint8_t *qs = bp + 16;
+        float d = jy_f16_to_f32((uint16_t)bp[80] | ((uint16_t)bp[81] << 8));
+        float dmin = jy_f16_to_f32((uint16_t)bp[82] | ((uint16_t)bp[83] << 8));
+        int is = 0, wo = 0;
+        for (int n = 0; n < 2; n++) {
+            const uint8_t *qp = qs + n * 32;
+            for (int shift = 0; shift < 8; shift += 2) {
+                uint8_t sc = scales[is++];
+                float dl = d * (float)(sc & 15U), ml = dmin * (float)(sc >> 4);
+                for (int l = 0; l < 16; l++) wb[wo + l] = dl * (float)((qp[l] >> shift) & 3U) - ml;
+                sc = scales[is++];
+                dl = d * (float)(sc & 15U); ml = dmin * (float)(sc >> 4);
+                for (int l = 0; l < 16; l++) wb[wo + 16 + l] = dl * (float)((qp[16 + l] >> shift) & 3U) - ml;
+                wo += 32;
+            }
+        }
+    } else if (ttype == 11) { /* Q3_K */
+        const uint8_t *hm = bp;
+        const uint8_t *qs = bp + 32;
+        uint32_t a0 = 0, a1 = 0, a2 = 0;
+        memcpy(&a0, bp + 96, 4); memcpy(&a1, bp + 100, 4); memcpy(&a2, bp + 104, 4);
+        const uint32_t km1 = 0x03030303U, km2 = 0x0F0F0F0FU;
+        uint32_t aux[4] = {
+            (a0 & km2) | (((a2 >> 0) & km1) << 4),
+            (a1 & km2) | (((a2 >> 2) & km1) << 4),
+            ((a0 >> 4) & km2) | (((a2 >> 4) & km1) << 4),
+            ((a1 >> 4) & km2) | (((a2 >> 6) & km1) << 4),
+        };
+        int sc_i[16];
+        for (int k = 0; k < 16; k++) sc_i[k] = (int)((aux[k >> 2] >> ((k & 3) * 8)) & 0xFFU) - 32;
+        float d = jy_f16_to_f32((uint16_t)bp[108] | ((uint16_t)bp[109] << 8));
+        int is = 0, wo = 0;
+        uint8_t m = 1;
+        for (int n = 0; n < 2; n++) {
+            const uint8_t *qp = qs + n * 32;
+            for (int shift = 0; shift < 8; shift += 2) {
+                float dl = d * (float)sc_i[is++];
+                for (int l = 0; l < 16; l++) wb[wo + l] = dl * (float)((int)((qp[l] >> shift) & 3U) - ((hm[l] & m) ? 0 : 4));
+                dl = d * (float)sc_i[is++];
+                for (int l = 0; l < 16; l++) wb[wo + 16 + l] = dl * (float)((int)((qp[16 + l] >> shift) & 3U) - ((hm[16 + l] & m) ? 0 : 4));
+                m = (uint8_t)(m << 1);
+                wo += 32;
+            }
+        }
+    } else if (ttype == 12) { /* Q4_K */
+        float d = jy_f16_to_f32((uint16_t)bp[0] | ((uint16_t)bp[1] << 8));
+        float dmin = jy_f16_to_f32((uint16_t)bp[2] | ((uint16_t)bp[3] << 8));
+        const uint8_t *sc = bp + 4, *qs = bp + 16;
+        int isb = 0;
+        for (int ch = 0; ch < 4; ch++) {
+            uint8_t s1, m1, s2, m2;
+            if (isb < 4) { s1 = sc[isb] & 63; m1 = sc[isb + 4] & 63; }
+            else { s1 = (uint8_t)((sc[isb + 4] & 0xF) | ((sc[isb - 4] >> 6) << 4)); m1 = (uint8_t)((sc[isb + 4] >> 4) | ((sc[isb] >> 6) << 4)); }
+            if (isb + 1 < 4) { s2 = sc[isb + 1] & 63; m2 = sc[isb + 5] & 63; }
+            else { s2 = (uint8_t)((sc[isb + 5] & 0xF) | ((sc[isb - 3] >> 6) << 4)); m2 = (uint8_t)((sc[isb + 5] >> 4) | ((sc[isb + 1] >> 6) << 4)); }
+            float ds1 = d * (float)s1, dm1 = dmin * (float)m1, ds2 = d * (float)s2, dm2 = dmin * (float)m2;
+            const uint8_t *qp = qs + ch * 32;
+            float *wo = wb + ch * 64;
+            for (int l = 0; l < 32; l++) {
+                uint8_t bv = qp[l];
+                wo[l]      = ds1 * (float)(bv & 15) - dm1;
+                wo[32 + l] = ds2 * (float)(bv >> 4) - dm2;
+            }
+            isb += 2;
+        }
+    } else if (ttype == 13) { /* Q5_K */
+        float d = jy_f16_to_f32((uint16_t)bp[0] | ((uint16_t)bp[1] << 8));
+        float dmin = jy_f16_to_f32((uint16_t)bp[2] | ((uint16_t)bp[3] << 8));
+        const uint8_t *scales = bp + 4, *qh = bp + 16, *ql = bp + 48;
+        uint8_t u1 = 1, u2 = 2;
+        int isb = 0;
+        for (int j = 0; j < 256; j += 64) {
+            uint8_t s1, m1, s2, m2;
+            if (isb < 4) { s1 = scales[isb] & 63; m1 = scales[isb + 4] & 63; s2 = scales[isb + 1] & 63; m2 = scales[isb + 5] & 63; }
+            else {
+                s1 = (uint8_t)((scales[isb + 4] & 0xF) | ((scales[isb - 4] >> 6) << 4));
+                m1 = (uint8_t)((scales[isb + 4] >> 4) | ((scales[isb] >> 6) << 4));
+                s2 = (uint8_t)((scales[isb + 5] & 0xF) | ((scales[isb - 3] >> 6) << 4));
+                m2 = (uint8_t)((scales[isb + 5] >> 4) | ((scales[isb + 1] >> 6) << 4));
+            }
+            float d1 = d * (float)s1, mn1 = dmin * (float)m1, d2 = d * (float)s2, mn2 = dmin * (float)m2;
+            for (int l = 0; l < 32; l++) {
+                int q0 = (int)(ql[l] & 0x0F) + ((qh[l] & u1) ? 16 : 0);
+                int q1 = (int)(ql[l] >> 4)   + ((qh[l] & u2) ? 16 : 0);
+                wb[j + l]      = d1 * (float)q0 - mn1;
+                wb[j + l + 32] = d2 * (float)q1 - mn2;
+            }
+            ql += 32; isb += 2; u1 = (uint8_t)(u1 << 2); u2 = (uint8_t)(u2 << 2);
+        }
+    } else if (ttype == 14) { /* Q6_K */
+        float d = jy_f16_to_f32((uint16_t)bp[208] | ((uint16_t)bp[209] << 8));
+        for (int half_i = 0; half_i < 2; half_i++) {
+            const uint8_t *ql = bp + half_i * 64, *qh = bp + 128 + half_i * 32;
+            const int8_t *sc = (const int8_t *)(bp + 192 + half_i * 8);
+            float *wo = wb + half_i * 128;
+            for (int l = 0; l < 32; l++) {
+                int is_b = l >> 4;
+                uint8_t ql0 = ql[l], ql1 = ql[l + 32], qhv = qh[l];
+                int q1 = (int)((ql0 & 15U) | (((qhv >> 0) & 3U) << 4)) - 32;
+                int q2 = (int)((ql1 & 15U) | (((qhv >> 2) & 3U) << 4)) - 32;
+                int q3 = (int)((ql0 >> 4)  | (((qhv >> 4) & 3U) << 4)) - 32;
+                int q4 = (int)((ql1 >> 4)  | (((qhv >> 6) & 3U) << 4)) - 32;
+                wo[l]      = d * (float)(sc[is_b + 0] * q1);
+                wo[l + 32] = d * (float)(sc[is_b + 2] * q2);
+                wo[l + 64] = d * (float)(sc[is_b + 4] * q3);
+                wo[l + 96] = d * (float)(sc[is_b + 6] * q4);
+            }
+        }
+    } else if (ttype == 18) { /* IQ3_XXS */
+        float d = jy_f16_to_f32((uint16_t)bp[0] | ((uint16_t)bp[1] << 8));
+        const uint8_t *qs = bp + 2, *scs = qs + 64;
+        for (int ib32 = 0; ib32 < 8; ib32++) {
+            uint32_t aux32 = 0;
+            memcpy(&aux32, scs + 4 * ib32, 4);
+            float db = d * (0.5f + (float)(aux32 >> 28)) * 0.5f;
+            float *wo = wb + ib32 * 32;
+            for (int l = 0; l < 4; l++) {
+                uint8_t signs = jy_ksigns_iq2xs[(aux32 >> (7 * l)) & 127U];
+                uint32_t g1 = jy_iq3xxs_grid[qs[ib32 * 8 + 2 * l + 0]];
+                uint32_t g2 = jy_iq3xxs_grid[qs[ib32 * 8 + 2 * l + 1]];
+                for (int j = 0; j < 4; j++) {
+                    float w0 = (float)((g1 >> (8 * j)) & 0xFFU);
+                    float w1 = (float)((g2 >> (8 * j)) & 0xFFU);
+                    if (signs & (1U << j)) w0 = -w0;
+                    if (signs & (1U << (j + 4))) w1 = -w1;
+                    wo[l * 8 + j]     = db * w0;
+                    wo[l * 8 + j + 4] = db * w1;
+                }
+            }
+        }
+    } else if (ttype == 23) { /* IQ4_XS */
+        float d = jy_f16_to_f32((uint16_t)bp[0] | ((uint16_t)bp[1] << 8));
+        uint16_t sc_h = (uint16_t)bp[2] | ((uint16_t)bp[3] << 8);
+        const uint8_t *sc_l = bp + 4, *qs = bp + 8;
+        for (int ib = 0; ib < 8; ib++) {
+            int ls = (int)((sc_l[ib >> 1] >> (4 * (ib & 1))) & 15U) | (int)(((sc_h >> (2 * ib)) & 3U) << 4);
+            float dl = d * (float)(ls - 32);
+            const uint8_t *qp = qs + ib * 16;
+            float *wo = wb + ib * 32;
+            for (int j = 0; j < 16; j++) {
+                uint8_t bv = qp[j];
+                wo[j]      = dl * (float)kv_iq4nl[bv & 15U];
+                wo[j + 16] = dl * (float)kv_iq4nl[bv >> 4];
+            }
+        }
+    }
+}
+
+static void jy_gqa_attn_core(
+    float *att, const float *q,
+    const uint8_t *kp, int64_t k_sz,
+    const uint8_t *vp, int64_t v_sz,
+    const float *ksc, int64_t ksc_n,
+    const float *vsc, int64_t vsc_n,
+    float *sc, int64_t sc_n,
+    const int64_t *st, int64_t layer, int64_t pos
+) {
+    int64_t d = st[9], nh = st[11], nkv = st[12], ms = st[20];
+    int64_t kv_mode = st[30], kv_win = st[31], ngrp = st[53];
+    if (d <= 0 || nh <= 0 || nkv <= 0 || (nh % nkv) != 0 || (d % nh) != 0 || ms <= 0 || layer < 0 || pos < 0) {
+        die(2, "gqa_attn: invalid dimensions");
+    }
+    int64_t hd = d / nh;
+    int64_t kv_dim = nkv * hd;
+    if (ngrp < 1) ngrp = (kv_dim + 31) / 32;
+    int64_t t_start = 0;
+    if (kv_win == 1 && pos >= ms) t_start = pos - ms + 1;
+    int64_t span = pos - t_start + 1;
+    if (span > sc_n) die(2, "gqa_attn: scores buffer too small");
+    int64_t max_slot = layer * ms + (ms - 1);
+    int64_t bps = (kv_mode == 2) ? ((kv_dim + 1) / 2) : ((kv_mode == 1) ? kv_dim : (kv_dim * 2));
+    if (max_slot < 0 || (max_slot + 1) > k_sz / bps || (max_slot + 1) > v_sz / bps) {
+        die(2, "gqa_attn: kv buffer out of bounds");
+    }
+    if (kv_mode > 0) {
+        if ((max_slot + 1) > ksc_n / ngrp || (max_slot + 1) > vsc_n / ngrp) {
+            die(2, "gqa_attn: scale buffer out of bounds");
+        }
+    }
+    int64_t grp = nh / nkv;
+    float inv_sq = 1.0f / sqrtf((float)hd);
+    for (int64_t h = 0; h < nh; h++) {
+        int64_t kh = h / grp;
+        const float *qh = q + h * hd;
+        int64_t kvh_off = kh * hd;
+        float mx = -1e30f;
+        for (int64_t t = t_start; t <= pos; t++) {
+            int64_t tp = (kv_win == 1) ? (t % ms) : t;
+            int64_t sidx = layer * ms + tp;
+            float dotv = 0.0f;
+            if (kv_mode == 2) {
+                const uint8_t *krow = kp + sidx * bps;
+                const float *ksr = ksc + sidx * ngrp;
+                for (int64_t j = 0; j < hd; j++) {
+                    int64_t elem = kvh_off + j;
+                    uint8_t bv = krow[elem >> 1];
+                    int qv = ((elem & 1) ? ((bv >> 4) & 15) : (bv & 15)) - 8;
+                    dotv += qh[j] * ((float)qv * ksr[elem >> 5]);
+                }
+            } else if (kv_mode == 1) {
+                const uint8_t *krow = kp + sidx * kv_dim;
+                const float *ksr = ksc + sidx * ngrp;
+                for (int64_t j = 0; j < hd; j++) {
+                    int64_t elem = kvh_off + j;
+                    dotv += qh[j] * ((float)((int8_t)krow[elem]) * ksr[elem >> 5]);
+                }
+            } else {
+                const uint8_t *krow = kp + (sidx * kv_dim + kvh_off) * 2;
+                for (int64_t j = 0; j < hd; j++) {
+                    uint16_t hv = (uint16_t)krow[j * 2] | ((uint16_t)krow[j * 2 + 1] << 8);
+                    dotv += qh[j] * jy_f16_to_f32(hv);
+                }
+            }
+            float s = dotv * inv_sq;
+            sc[t - t_start] = s;
+            if (s > mx) mx = s;
+        }
+        float sum_e = 0.0f;
+        for (int64_t t = 0; t < span; t++) {
+            float ev = expf(sc[t] - mx);
+            sc[t] = ev;
+            sum_e += ev;
+        }
+        float inv_se = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
+        float *ah = att + h * hd;
+        for (int64_t j = 0; j < hd; j++) ah[j] = 0.0f;
+        for (int64_t t = t_start; t <= pos; t++) {
+            float w = sc[t - t_start] * inv_se;
+            int64_t tp = (kv_win == 1) ? (t % ms) : t;
+            int64_t sidx = layer * ms + tp;
+            if (kv_mode == 2) {
+                const uint8_t *vrow = vp + sidx * bps;
+                const float *vsr = vsc + sidx * ngrp;
+                for (int64_t j = 0; j < hd; j++) {
+                    int64_t elem = kvh_off + j;
+                    uint8_t bv = vrow[elem >> 1];
+                    int qv = ((elem & 1) ? ((bv >> 4) & 15) : (bv & 15)) - 8;
+                    ah[j] += w * ((float)qv * vsr[elem >> 5]);
+                }
+            } else if (kv_mode == 1) {
+                const uint8_t *vrow = vp + sidx * kv_dim;
+                const float *vsr = vsc + sidx * ngrp;
+                for (int64_t j = 0; j < hd; j++) {
+                    int64_t elem = kvh_off + j;
+                    ah[j] += w * ((float)((int8_t)vrow[elem]) * vsr[elem >> 5]);
+                }
+            } else {
+                const uint8_t *vrow = vp + (sidx * kv_dim + kvh_off) * 2;
+                for (int64_t j = 0; j < hd; j++) {
+                    uint16_t hv = (uint16_t)vrow[j * 2] | ((uint16_t)vrow[j * 2 + 1] << 8);
+                    ah[j] += w * jy_f16_to_f32(hv);
+                }
+            }
+        }
+    }
+}
+
+static int64_t jy_pin_big_cores(int64_t n_threads) {
+#if defined(__linux__)
+    if (n_threads <= 0) return 0;
+    long freqs[16] = {0};
+    long fmax = 0;
+    int n_total = 0;
+    for (int i = 0; i < 16; i++) {
+        char path[80];
+        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", i);
+        FILE *f = fopen(path, "r");
+        if (!f) continue;
+        long fv = 0;
+        if (fscanf(f, "%ld", &fv) == 1 && fv > 0) {
+            freqs[i] = fv;
+            if (fv > fmax) fmax = fv;
+            n_total++;
+        }
+        fclose(f);
+    }
+    if (n_total < 2 || fmax <= 0) return 0;
+    unsigned long mask[2] = {0, 0};
+    int n_big = 0;
+    for (int i = 0; i < 16; i++) {
+        if (freqs[i] > 0 && freqs[i] * 100L >= fmax * 85L) {
+            mask[0] |= (1UL << i);
+            n_big++;
+        }
+    }
+    if (n_big >= n_threads && n_big < n_total) {
+        if (syscall(SYS_sched_setaffinity, 0, sizeof(mask), mask) == 0) return (int64_t)n_big;
+    }
+    return 0;
+#else
+    (void)n_threads;
+    return 0;
+#endif
+}
+
+/* Phase 4 (P2.4): persistent 1-slot async L+1 prefetch worker (madvise MADV_WILLNEED) */
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv_req;
+    pthread_cond_t cv_done;
+    pthread_t th;
+    int started;
+    int stop;
+    int in_flight;
+    uint64_t req_seq;
+    uint64_t done_seq;
+    uintptr_t addr;
+    size_t len;
+    int op;         /* 0 = madvise(MADV_WILLNEED), 1 = pread64(fd, addr, len, off) */
+    int fd;
+    int64_t off;
+    int64_t last_ret;
+} JyPrefetchState;
+
+static JyPrefetchState g_pf = {
+    .mu = PTHREAD_MUTEX_INITIALIZER,
+    .cv_req = PTHREAD_COND_INITIALIZER,
+    .cv_done = PTHREAD_COND_INITIALIZER,
+    .fd = -1,
+};
+
+static void *jy_pf_worker(void *arg) {
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&g_pf.mu);
+        while (!g_pf.stop && g_pf.done_seq == g_pf.req_seq) {
+            pthread_cond_wait(&g_pf.cv_req, &g_pf.mu);
+        }
+        if (g_pf.stop) {
+            pthread_mutex_unlock(&g_pf.mu);
+            return NULL;
+        }
+        uint64_t cur = g_pf.req_seq;
+        uintptr_t s = g_pf.addr;
+        size_t len = g_pf.len;
+        int op = g_pf.op;
+        int fd = g_pf.fd;
+        int64_t off = g_pf.off;
+        g_pf.in_flight = 1;
+        pthread_mutex_unlock(&g_pf.mu);
+        int64_t ret = 0;
+        if (op == 1) {
+            if (fd >= 0 && s != 0 && len > 0 && off >= 0) {
+                size_t got = 0;
+                uint8_t *dst = (uint8_t *)s;
+                while (got < len) {
+                    ssize_t r = pread(fd, dst + got, len - got, (off_t)(off + (int64_t)got));
+                    if (r < 0) {
+                        if (errno == EINTR) continue;
+                        ret = -1;
+                        break;
+                    }
+                    if (r == 0) break;
+                    got += (size_t)r;
+                }
+                if (ret == 0) ret = (int64_t)got;
+            } else {
+                ret = -1;
+            }
+        } else {
+#ifdef MADV_WILLNEED
+            if (s != 0 && len > 0) (void)madvise((void *)s, len, MADV_WILLNEED);
+#else
+            (void)s; (void)len;
+#endif
+            ret = 0;
+        }
+        pthread_mutex_lock(&g_pf.mu);
+        g_pf.in_flight = 0;
+        g_pf.last_ret = ret;
+        if (cur > g_pf.done_seq) g_pf.done_seq = cur;
+        pthread_cond_broadcast(&g_pf.cv_done);
+        pthread_mutex_unlock(&g_pf.mu);
+    }
+}
+
+static int64_t jy_pf_sync(void) {
+    int64_t ret = 0;
+    pthread_mutex_lock(&g_pf.mu);
+    if (g_pf.started == 1) {
+        while (g_pf.in_flight || g_pf.done_seq != g_pf.req_seq) {
+            pthread_cond_wait(&g_pf.cv_done, &g_pf.mu);
+        }
+    }
+    ret = g_pf.last_ret;
+    pthread_mutex_unlock(&g_pf.mu);
+    return ret;
+}
+
+static void jy_pf_shutdown(void) {
+    pthread_t th;
+    int do_join = 0;
+    pthread_mutex_lock(&g_pf.mu);
+    if (g_pf.started == 1) {
+        g_pf.stop = 1;
+        th = g_pf.th;
+        do_join = 1;
+        pthread_cond_broadcast(&g_pf.cv_req);
+    }
+    pthread_mutex_unlock(&g_pf.mu);
+    if (do_join) (void)pthread_join(th, NULL);
+}
+
+static int64_t jy_pf_submit_op(uintptr_t s, size_t len, int op, int fd, int64_t off) {
+    if (s == 0 || len == 0) return -1;
+    pthread_mutex_lock(&g_pf.mu);
+    if (g_pf.started == 0) {
+        if (pthread_create(&g_pf.th, NULL, jy_pf_worker, NULL) == 0) {
+            g_pf.started = 1;
+            (void)atexit(jy_pf_shutdown);
+        } else {
+            g_pf.started = -1;
+        }
+    }
+    if (g_pf.started != 1 || g_pf.stop) {
+        pthread_mutex_unlock(&g_pf.mu);
+        if (op == 1) {
+            if (fd < 0 || off < 0) return -1;
+            size_t got = 0;
+            uint8_t *dst = (uint8_t *)s;
+            while (got < len) {
+                ssize_t r = pread(fd, dst + got, len - got, (off_t)(off + (int64_t)got));
+                if (r < 0) {
+                    if (errno == EINTR) continue;
+                    g_pf.last_ret = -1;
+                    return -1;
+                }
+                if (r == 0) break;
+                got += (size_t)r;
+            }
+            g_pf.last_ret = (int64_t)got;
+            return 0;
+        }
+#ifdef MADV_WILLNEED
+        return (int64_t)madvise((void *)s, len, MADV_WILLNEED);
+#else
+        return 0;
+#endif
+    }
+    while (g_pf.in_flight || g_pf.done_seq != g_pf.req_seq) {
+        pthread_cond_wait(&g_pf.cv_done, &g_pf.mu);
+    }
+    g_pf.op = op;
+    g_pf.addr = s;
+    g_pf.len = len;
+    g_pf.fd = fd;
+    g_pf.off = off;
+    g_pf.req_seq++;
+    pthread_cond_signal(&g_pf.cv_req);
+    pthread_mutex_unlock(&g_pf.mu);
+    return 0;
+}
+
+static int64_t jy_pf_submit(uintptr_t s, size_t len) {
+    return jy_pf_submit_op(s, len, 0, -1, 0);
+}
+
+static inline uint8_t jy_q8_round_u8(float fv) {
+    int q = (int)fv;
+    if (fv - (float)q >= 0.5f) q++;
+    if ((float)q - fv >= 0.5f) q--;
+    if (q > 127) q = 127;
+    if (q < -127) q = -127;
+    return (uint8_t)(q & 0xFF);
+}
+
 static float jy_f32_round(double x) {
     return (float)x;
 }
@@ -277,7 +825,9 @@ static const TrSpec TR_EXPRS[] = {
     {"f64_bits",     0, 0, 1},
     {"bits_f64",     0, 0, 1},
     {"file_open",    0, 1, 1},
+    {"file_open_wr", 0, 1, 1},
     {"file_read_at", 0, 1, 3},
+    {"file_write_at", 0, 1, 3},
     {"file_size",    0, 0, 1},
     {"file_close",   0, 0, 1},
     {"stdin_line",   0, 1, 1},
@@ -318,8 +868,18 @@ static const TrSpec TR_EXPRS[] = {
     {"mm_f32_read",      0, 1, 1},
     {"mm_f32_write",     0, 1, 2},
     {"file_madvise",     0, 1, 3},
+    {"file_prefetch",    0, 1, 2},
+    {"file_prefetch_sync", 0, 0, 0},
+    {"file_pread_async", 0, 2, 2},
+    {"file_pread_wait",  0, 0, 0},
     {"cpu_caps",         0, 0, 0},
     {"set_cpu_mode",     0, 0, 1},
+    {"gemm_mmap",        0, 3, 5},
+    {"rmsnorm_q8",       0, 5, 5},
+    {"swiglu_q8",        0, 4, 2},
+    {"gqa_attn_kv",      0, 8, 2},
+    {"gqa_attn_mm",      0, 8, 2},
+    {"pin_big_cores",    0, 0, 1},
     {NULL, 0, 0, 0}
 };
 
@@ -3029,6 +3589,15 @@ static void vm_run_from(VM *vm, size_t start_pc) {
                     fpath[plen] = '\0';
                     int fd = open(fpath, O_RDONLY);
                     vm_push(vm, val_int((int64_t)fd));
+                } else if (strcmp(op, "file_open_wr") == 0) {
+                    ArrayBuf *pbuf = vm_req_arr(vm, ins->names[0], ARR_PAK8, "file_open_wr");
+                    int64_t plen = vals[0];
+                    if (plen < 0 || plen > 4095 || (size_t)plen > pbuf->nbytes) die(2, "file_open_wr: out of bounds");
+                    char fpath[4096];
+                    memcpy(fpath, pbuf->data, (size_t)plen);
+                    fpath[plen] = '\0';
+                    int fd = open(fpath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                    vm_push(vm, val_int((int64_t)fd));
                 } else if (strcmp(op, "file_read_at") == 0) {
                     ArrayBuf *dst = vm_req_arr(vm, ins->names[0], ARR_PAK8, "file_read_at");
                     int64_t fd = vals[0], off = vals[1], max_n = vals[2];
@@ -3040,6 +3609,19 @@ static void vm_run_from(VM *vm, size_t start_pc) {
                         if (r < 0) { if (errno == EINTR) continue; total = -1; break; }
                         if (r == 0) break;
                         total += (int64_t)r;
+                    }
+                    vm_push(vm, val_int(total));
+                } else if (strcmp(op, "file_write_at") == 0) {
+                    ArrayBuf *src = vm_req_arr(vm, ins->names[0], ARR_PAK8, "file_write_at");
+                    int64_t fd = vals[0], off = vals[1], len_n = vals[2];
+                    if (off < 0 || len_n < 0 || (size_t)len_n > src->nbytes) die(2, "file_write_at: out of bounds");
+                    if (fd < 0) { vm_push(vm, val_int(-1)); break; }
+                    int64_t total = 0;
+                    while (total < len_n) {
+                        ssize_t w = pwrite((int)fd, (const uint8_t *)src->data + total, (size_t)(len_n - total), (off_t)(off + total));
+                        if (w < 0) { if (errno == EINTR) continue; total = -1; break; }
+                        if (w == 0) break;
+                        total += (int64_t)w;
                     }
                     vm_push(vm, val_int(total));
                 } else if (strcmp(op, "file_size") == 0) {
@@ -3224,6 +3806,7 @@ static void vm_run_from(VM *vm, size_t start_pc) {
                 } else if (strcmp(op, "file_mmap_close") == 0) {
                     ArrayBuf *ma = vm_req_arr(vm, ins->names[0], ARR_I64, "file_mmap_close");
                     if (ma->len < 3) die(2, "file_mmap_close: meta array needs >= 3 elements");
+                    jy_pf_sync();
                     int64_t fd = ((int64_t *)ma->data)[0];
                     int64_t sz = ((int64_t *)ma->data)[1];
                     int64_t addr = ((int64_t *)ma->data)[2];
@@ -3260,6 +3843,161 @@ static void vm_run_from(VM *vm, size_t start_pc) {
 #endif
                         vm_push(vm, val_int((int64_t)rc));
                     }
+                } else if (strcmp(op, "file_prefetch") == 0) {
+                    ArrayBuf *ma = vm_req_arr(vm, ins->names[0], ARR_I64, "file_prefetch");
+                    int64_t off = vals[0], len = vals[1];
+                    if (ma->len < 3) die(2, "file_prefetch: meta array needs >= 3 elements");
+                    int64_t sz = ((int64_t *)ma->data)[1];
+                    int64_t addr = ((int64_t *)ma->data)[2];
+                    if (addr == 0 || sz <= 0 || off < 0 || off >= sz || len <= 0) {
+                        vm_push(vm, val_int(-1));
+                    } else {
+                        if (len > sz - off) len = sz - off;
+                        long pgl = sysconf(_SC_PAGESIZE);
+                        uintptr_t pg = (pgl > 0) ? (uintptr_t)pgl : 4096U;
+                        uintptr_t s = ((uintptr_t)addr + (uintptr_t)off) & ~(pg - 1U);
+                        uintptr_t e = ((uintptr_t)addr + (uintptr_t)off + (uintptr_t)len + pg - 1U) & ~(pg - 1U);
+                        vm_push(vm, val_int(jy_pf_submit(s, (size_t)(e - s))));
+                    }
+                } else if (strcmp(op, "file_prefetch_sync") == 0) {
+                    (void)jy_pf_sync();
+                    vm_push(vm, val_int(0));
+                } else if (strcmp(op, "file_pread_async") == 0) {
+                    ArrayBuf *ba = vm_req_arr(vm, ins->names[0], ARR_PAK8, "file_pread_async");
+                    ArrayBuf *ma = vm_req_arr(vm, ins->names[1], ARR_I64, "file_pread_async");
+                    int64_t off = vals[0], len = vals[1];
+                    if (ma->len < 2) die(2, "file_pread_async: meta array needs >= 2 elements");
+                    int64_t fd = ((int64_t *)ma->data)[0];
+                    int64_t sz = ((int64_t *)ma->data)[1];
+                    if (fd < 0 || sz <= 0 || off < 0 || off >= sz || len <= 0 || len > sz - off || (size_t)len > ba->nbytes) {
+                        vm_push(vm, val_int(-1));
+                    } else {
+                        vm_push(vm, val_int(jy_pf_submit_op((uintptr_t)ba->data, (size_t)len, 1, (int)fd, off)));
+                    }
+                } else if (strcmp(op, "file_pread_wait") == 0) {
+                    vm_push(vm, val_int(jy_pf_sync()));
+                } else if (strcmp(op, "rmsnorm_q8") == 0) {
+                    ArrayBuf *oa = vm_req_arr(vm, ins->names[0], ARR_F32, "rmsnorm_q8");
+                    ArrayBuf *qa = vm_req_arr(vm, ins->names[1], ARR_PAK8, "rmsnorm_q8");
+                    ArrayBuf *sa = vm_req_arr(vm, ins->names[2], ARR_F32, "rmsnorm_q8");
+                    ArrayBuf *xa = vm_req_arr(vm, ins->names[3], ARR_F32, "rmsnorm_q8");
+                    ArrayBuf *ma = vm_req_arr(vm, ins->names[4], ARR_I64, "rmsnorm_q8");
+                    int64_t off = vals[0], typ = vals[1], d = vals[2], do_q8 = vals[4];
+                    double eps = 1e-5;
+                    uint64_t ebits = (uint64_t)vals[3];
+                    memcpy(&eps, &ebits, 8);
+                    if (ma->len < 3) die(2, "rmsnorm_q8: meta array needs >= 3 elements");
+                    int64_t sz = ((int64_t *)ma->data)[1];
+                    int64_t addr = ((int64_t *)ma->data)[2];
+                    int64_t esz = (typ == 0) ? 4 : ((typ == 1) ? 2 : 0);
+                    int64_t nb = (d > 0) ? ((d + 31) / 32) : 0;
+                    if (addr == 0 || esz == 0 || d <= 0 || off < 0 || off > sz || d > (sz - off) / esz ||
+                        d > oa->len || d > xa->len || (do_q8 == 1 && ((size_t)d > qa->nbytes || nb > sa->len))) {
+                        vm_push(vm, val_int(-1));
+                    } else {
+                        const float *xp = (const float *)xa->data;
+                        float *op_f = (float *)oa->data;
+                        uint8_t *qp = (uint8_t *)qa->data;
+                        float *sp = (float *)sa->data;
+                        const uint8_t *wp = (const uint8_t *)(uintptr_t)addr + off;
+                        double ss = 0.0;
+                        for (int64_t i = 0; i < d; i++) {
+                            double v = (double)xp[i];
+                            ss += v * v;
+                        }
+                        float inv = (float)(1.0 / sqrt(ss / (double)d + eps));
+                        if (do_q8 == 1) {
+                            for (int64_t b = 0; b < d; b += 32) {
+                                int64_t lim = (b + 32 < d) ? (b + 32) : d;
+                                float amax = 0.0f;
+                                for (int64_t i = b; i < lim; i++) {
+                                    float w = 1.0f;
+                                    if (typ == 0) {
+                                        memcpy(&w, wp + i * 4, 4);
+                                    } else {
+                                        uint16_t h;
+                                        memcpy(&h, wp + i * 2, 2);
+                                        w = jy_f16_to_f32(h);
+                                    }
+                                    float y = xp[i] * inv * w;
+                                    op_f[i] = y;
+                                    float ay = (y < 0.0f) ? -y : y;
+                                    if (ay > amax) amax = ay;
+                                }
+                                int64_t bi = b >> 5;
+                                if (amax == 0.0f) {
+                                    sp[bi] = 0.0f;
+                                    for (int64_t i = b; i < lim; i++) qp[i] = 0;
+                                } else {
+                                    float sc = amax / 127.0f;
+                                    float iv = 1.0f / sc;
+                                    sp[bi] = sc;
+                                    for (int64_t i = b; i < lim; i++) qp[i] = jy_q8_round_u8(op_f[i] * iv);
+                                }
+                            }
+                        } else {
+                            for (int64_t i = 0; i < d; i++) {
+                                float w = 1.0f;
+                                if (typ == 0) {
+                                    memcpy(&w, wp + i * 4, 4);
+                                } else {
+                                    uint16_t h;
+                                    memcpy(&h, wp + i * 2, 2);
+                                    w = jy_f16_to_f32(h);
+                                }
+                                op_f[i] = xp[i] * inv * w;
+                            }
+                        }
+                        vm_push(vm, val_int(0));
+                    }
+                } else if (strcmp(op, "swiglu_q8") == 0) {
+                    ArrayBuf *ga = vm_req_arr(vm, ins->names[0], ARR_F32, "swiglu_q8");
+                    ArrayBuf *ua = vm_req_arr(vm, ins->names[1], ARR_F32, "swiglu_q8");
+                    ArrayBuf *qa = vm_req_arr(vm, ins->names[2], ARR_PAK8, "swiglu_q8");
+                    ArrayBuf *sa = vm_req_arr(vm, ins->names[3], ARR_F32, "swiglu_q8");
+                    int64_t n = vals[0], flags = vals[1];
+                    int do_q8 = (int)(flags & 1);
+                    int do_silu = (int)((flags >> 1) & 1);
+                    int64_t nb = (n > 0) ? ((n + 31) / 32) : 0;
+                    if (n < 0 || n > ga->len || n > ua->len || (do_q8 && ((size_t)n > qa->nbytes || nb > sa->len))) {
+                        vm_push(vm, val_int(-1));
+                    } else {
+                        float *gp = (float *)ga->data;
+                        const float *up = (const float *)ua->data;
+                        uint8_t *qp = (uint8_t *)qa->data;
+                        float *sp = (float *)sa->data;
+                        if (do_q8) {
+                            for (int64_t b = 0; b < n; b += 32) {
+                                int64_t lim = (b + 32 < n) ? (b + 32) : n;
+                                float amax = 0.0f;
+                                for (int64_t i = b; i < lim; i++) {
+                                    float g = gp[i];
+                                    if (do_silu) g = g / (1.0f + expf(-g));
+                                    float y = g * up[i];
+                                    gp[i] = y;
+                                    float ay = (y < 0.0f) ? -y : y;
+                                    if (ay > amax) amax = ay;
+                                }
+                                int64_t bi = b >> 5;
+                                if (amax == 0.0f) {
+                                    sp[bi] = 0.0f;
+                                    for (int64_t i = b; i < lim; i++) qp[i] = 0;
+                                } else {
+                                    float sc = amax / 127.0f;
+                                    float iv = 1.0f / sc;
+                                    sp[bi] = sc;
+                                    for (int64_t i = b; i < lim; i++) qp[i] = jy_q8_round_u8(gp[i] * iv);
+                                }
+                            }
+                        } else {
+                            for (int64_t i = 0; i < n; i++) {
+                                float g = gp[i];
+                                if (do_silu) g = g / (1.0f + expf(-g));
+                                gp[i] = g * up[i];
+                            }
+                        }
+                        vm_push(vm, val_int(0));
+                    }
                 } else if (strcmp(op, "cpu_caps") == 0) {
                     vm_push(vm, val_int(jy_detect_cpu_caps()));
                 } else if (strcmp(op, "set_cpu_mode") == 0) {
@@ -3268,6 +4006,105 @@ static void vm_run_from(VM *vm, size_t start_pc) {
                     else if (m == 2) g_cpu_spin_budget = 512;
                     else g_cpu_spin_budget = 64;
                     vm_push(vm, val_int((int64_t)g_cpu_spin_budget));
+                } else if (strcmp(op, "pin_big_cores") == 0) {
+                    vm_push(vm, val_int(jy_pin_big_cores(vals[0])));
+                } else if (strcmp(op, "gemm_mmap") == 0) {
+                    ArrayBuf *outa = vm_req_arr(vm, ins->names[0], ARR_F32, "gemm_mmap");
+                    ArrayBuf *ma   = vm_req_arr(vm, ins->names[1], ARR_I64, "gemm_mmap");
+                    ArrayBuf *xa   = vm_req_arr(vm, ins->names[2], ARR_F32, "gemm_mmap");
+                    int64_t aoff = vals[0], rows = vals[1], cols = vals[2], m_tok = vals[3], ttype = vals[4];
+                    if (ma->len < 3) die(2, "gemm_mmap: bad meta");
+                    int blk_n = 0, blk_b = 0;
+                    if (!jy_ttype_info((int)ttype, &blk_n, &blk_b)) {
+                        vm_push(vm, val_int(0));
+                    } else {
+                        int64_t sz = ((int64_t *)ma->data)[1];
+                        int64_t addr = ((int64_t *)ma->data)[2];
+                        if (rows < 0 || cols <= 0 || m_tok < 1 || m_tok > 32 || (cols % blk_n) != 0 || aoff < 0) {
+                            die(2, "gemm_mmap: invalid dims");
+                        }
+                        if (rows > outa->len / m_tok || cols > xa->len / m_tok) {
+                            die(2, "gemm_mmap: buffer out of bounds");
+                        }
+                        int64_t nb = cols / blk_n;
+                        int64_t rb = nb * blk_b;
+                        if (addr == 0 || aoff > sz || (rows > 0 && rb > (sz - aoff) / rows)) {
+                            die(2, "gemm_mmap: mmap range out of bounds");
+                        }
+                        const uint8_t *base = (const uint8_t *)(uintptr_t)addr + aoff;
+                        const float *xp = (const float *)xa->data;
+                        float *outp = (float *)outa->data;
+                        float wb[256];
+                        for (int64_t r = 0; r < rows; r++) {
+                            const uint8_t *rp = base + r * rb;
+                            float acc[32] = {0};
+                            for (int64_t b = 0; b < nb; b++) {
+                                jy_dequant_blk_f32((int)ttype, rp + b * blk_b, wb);
+                                int64_t co = b * blk_n;
+                                for (int64_t m = 0; m < m_tok; m++) {
+                                    const float *xb = xp + m * cols + co;
+                                    float s = acc[m];
+                                    for (int j = 0; j < blk_n; j++) s += wb[j] * xb[j];
+                                    acc[m] = s;
+                                }
+                            }
+                            for (int64_t m = 0; m < m_tok; m++) outp[m * rows + r] = acc[m];
+                        }
+                        vm_push(vm, val_int(1));
+                    }
+                } else if (strcmp(op, "gqa_attn_kv") == 0) {
+                    ArrayBuf *atta = vm_req_arr(vm, ins->names[0], ARR_F32, "gqa_attn_kv");
+                    ArrayBuf *qa   = vm_req_arr(vm, ins->names[1], ARR_F32, "gqa_attn_kv");
+                    ArrayBuf *ka   = vm_req_arr(vm, ins->names[2], ARR_PAK8, "gqa_attn_kv");
+                    ArrayBuf *va   = vm_req_arr(vm, ins->names[3], ARR_PAK8, "gqa_attn_kv");
+                    ArrayBuf *ksa  = vm_req_arr(vm, ins->names[4], ARR_F32, "gqa_attn_kv");
+                    ArrayBuf *vsa  = vm_req_arr(vm, ins->names[5], ARR_F32, "gqa_attn_kv");
+                    ArrayBuf *sca  = vm_req_arr(vm, ins->names[6], ARR_F32, "gqa_attn_kv");
+                    ArrayBuf *sta  = vm_req_arr(vm, ins->names[7], ARR_I64, "gqa_attn_kv");
+                    if (sta->len < 54) die(2, "gqa_attn_kv: state too short");
+                    const int64_t *st = (const int64_t *)sta->data;
+                    if (st[9] <= 0 || st[9] > atta->len || st[9] > qa->len) die(2, "gqa_attn_kv: d out of bounds");
+                    jy_gqa_attn_core(
+                        (float *)atta->data, (const float *)qa->data,
+                        (const uint8_t *)ka->data, ka->len,
+                        (const uint8_t *)va->data, va->len,
+                        (const float *)ksa->data, ksa->len,
+                        (const float *)vsa->data, vsa->len,
+                        (float *)sca->data, sca->len,
+                        st, vals[0], vals[1]
+                    );
+                    vm_push(vm, val_int(0));
+                } else if (strcmp(op, "gqa_attn_mm") == 0) {
+                    ArrayBuf *atta = vm_req_arr(vm, ins->names[0], ARR_F32, "gqa_attn_mm");
+                    ArrayBuf *qa   = vm_req_arr(vm, ins->names[1], ARR_F32, "gqa_attn_mm");
+                    ArrayBuf *km   = vm_req_arr(vm, ins->names[2], ARR_I64, "gqa_attn_mm");
+                    ArrayBuf *vm_a = vm_req_arr(vm, ins->names[3], ARR_I64, "gqa_attn_mm");
+                    ArrayBuf *ksm  = vm_req_arr(vm, ins->names[4], ARR_I64, "gqa_attn_mm");
+                    ArrayBuf *vsm  = vm_req_arr(vm, ins->names[5], ARR_I64, "gqa_attn_mm");
+                    ArrayBuf *scm  = vm_req_arr(vm, ins->names[6], ARR_I64, "gqa_attn_mm");
+                    ArrayBuf *sta  = vm_req_arr(vm, ins->names[7], ARR_I64, "gqa_attn_mm");
+                    if (sta->len < 54 || km->len < 3 || vm_a->len < 3 || ksm->len < 3 || vsm->len < 3 || scm->len < 3) {
+                        die(2, "gqa_attn_mm: bad meta");
+                    }
+                    const int64_t *st = (const int64_t *)sta->data;
+                    const int64_t *kd = (const int64_t *)km->data;
+                    const int64_t *vd = (const int64_t *)vm_a->data;
+                    const int64_t *ksd = (const int64_t *)ksm->data;
+                    const int64_t *vsd = (const int64_t *)vsm->data;
+                    const int64_t *sd = (const int64_t *)scm->data;
+                    if (!kd[2] || !vd[2] || !sd[2]) die(2, "gqa_attn_mm: inactive kv/sc slab");
+                    if (st[30] > 0 && (!ksd[2] || !vsd[2])) die(2, "gqa_attn_mm: inactive scale slab");
+                    if (st[9] <= 0 || st[9] > atta->len || st[9] > qa->len) die(2, "gqa_attn_mm: d out of bounds");
+                    jy_gqa_attn_core(
+                        (float *)atta->data, (const float *)qa->data,
+                        (const uint8_t *)(uintptr_t)kd[2], kd[1],
+                        (const uint8_t *)(uintptr_t)vd[2], vd[1],
+                        (const float *)(uintptr_t)ksd[2], ksd[1] / 4,
+                        (const float *)(uintptr_t)vsd[2], vsd[1] / 4,
+                        (float *)(uintptr_t)sd[2], sd[1] / 4,
+                        st, vals[0], vals[1]
+                    );
+                    vm_push(vm, val_int(0));
                 } else if (strcmp(op, "mmap_u8_read") == 0) {
                     ArrayBuf *ma = vm_req_arr(vm, ins->names[0], ARR_I64, "mmap_u8_read");
                     int64_t off = vals[0];

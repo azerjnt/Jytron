@@ -61,6 +61,21 @@ class LinuxAArch64Emu(arm64_emu.AArch64Emu):
 
     def _syscall(self) -> bool:
         nr = arm64_emu.s64(self._gx(8))
+        if nr == 68:  # pwrite64(fd, buf, count, offset)
+            fd = arm64_emu.s64(self._gx(0))
+            buf = self._gx(1)
+            cnt = arm64_emu.s64(self._gx(2))
+            off = arm64_emu.s64(self._gx(3))
+            if fd not in self.fds or cnt < 0 or off < 0:
+                self._sx(0, (-9) & MASK64)
+                return False
+            try:
+                data = self.mem.read_bytes(buf, cnt)
+                n = os.pwrite(self.fds[fd], data, off)
+                self._sx(0, n)
+            except OSError:
+                self._sx(0, (-5) & MASK64)
+            return False
         if nr == 53:  # fchmodat(dirfd, pathname, mode, flags)
             name = self.mem.read_cstr(self._gx(1))
             mode = arm64_emu.s64(self._gx(2)) & 0o777

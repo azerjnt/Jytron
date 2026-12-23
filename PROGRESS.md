@@ -2,6 +2,13 @@
 
 > Date: 2026-12-23 · Branch: `arena/1e013b28-jytron` · Core version: **`2.2.0`** (`jytronc 20.0.0`) · Spec: `SPEC.md`
 
+## v2.2.1–v2.2.5 (Faz 1–5 — Local Verified, `70/70` unittest GREEN; Phone A/B Pending)
+- **Faz 1 (`v2.2.1`):** Smart `MADV_DONTNEED`, dead `ts_exp()` skip (`target_id < 0`), `G=32` grouped `INT4`/`INT8` KV cache, O(1) vocab buckets + full GPT-2 Turkish round-trip (`test_phase1` 4/4).
+- **Faz 2 (`v2.2.2`):** `gemm_mmap` (`M=1..8`), native `gqa_attn_{kv,mm}`, `pin_big_cores`, `32768`-row chunks, `1 MiB` `1T` threshold, partial `MADV_WILLNEED` budget (`test_phase2` 4/4).
+- **Faz 3 (`v2.2.3`):** Prompt-lookup speculative decoding (`--spec-k 0..6`), `JYKV` v1 `--kv-save`/`--kv-load`, DeepSeek-R1/Mistral chat templates & `--rep-pen` (`test_phase3` 5/5).
+- **Faz 4 (`v2.2.4`):** Batched `ts_stream_lm_head_batch` + `ts_spec_verify` `rep_pen` guard, `gemm_mmap` 10 quant types, NEON `FMLA.4S` `jc_gqa_attn_core`, async 1-slot `madvise` prefetch, `±128 MiB` `"jc_oob"` trampolines (`test_phase4` 4/4).
+- **Faz 5 (`v2.2.5`):** Native fused `rmsnorm_q8` & `swiglu_q8` (`SiLU + mul + Q8_0`, `FMUL.4S`), `gemm_mmap` **14/14** GGUF types (`Q4_1`, `Q5_1`, `IQ4_XS`, `IQ3_XXS=18`), `P2.4` async `pread64` double-buffer (`file_pread_async`/`file_pread_wait`, `ts_pf_b0`/`b1`), `native/jytronc` symlink (`test_phase5` 4/4, `test_jytron` 13/13, `test_kutup` 9/9, `test_wave5..10` 30/30 -> **`70/70 OK`**).
+
 ## v2.2.0 Release (Unified Model Manager + `_4row` Kernels + Small-Matrix `1T` + `OLMoE` Tulu Chat)
 - **Zero-Python model manager (`native/jytron_models.h`):** `jytron run/ask/pull/models/rm`, global cache (`$JYTRON_MODEL_DIR` -> `$XDG_CACHE_HOME/jytron/models` -> `$HOME/.cache/jytron/models`, reuses `models_w{9,10}/`), HTTPS resume (HTTP 206/416 exit 22/33), GGUF v2/v3 + SHA-256 verify, atomic rename, auto-profiler (`<=150 MiB -> 1T` else `min(nproc,4)`, KV auto `fp16/int8/int4`), cached ARM64 engine (`~/.cache/jytron/bin/jytron_llm.elf` keyed on version + binary size/mtime + source sha256).
 - **NEON-transposed `_4row` kernels (`native/jytronc.h`):** Added `q4_0`, `q3_k`, `iq4_nl`, `q5_k` alongside `q4_k`/`q5_0`/`q6_k`/`q2_k`; emulator `R=68,71` `16/16 0.000e+00`; universal `< 524,288 B -> 1T` threshold in `jc_mv_pool_run` (`512x512 Q2_K` `SYS_clone=0`).

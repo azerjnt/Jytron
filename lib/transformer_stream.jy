@@ -10,12 +10,12 @@ pack8 ts_path[512]
 pack8 ts_chunk[131072]
 pack8 ts_name[256]
 pack8 ts_key[256]
-pack8 ts_pat[64]
+pack8 ts_pat[1024]
 pack8 ts_act_i8[32768]
 pack8 ts_w_i8[2048]
 f32 ts_act_sc[1024]
 array ts_mmap_meta[4]
-f32 ts_mv_out[4096]
+f32 ts_mv_out[32768]
 f32 ts_mv_x[28672]
 
 # State: [0]=fd, [1]=fsize, [2]=win_off, [3]=win_len, [4]=data_start,
@@ -30,8 +30,16 @@ f32 ts_mv_x[28672]
 #        [35]=vocab_loaded, [36]=tok_arr_off, [37]=tok_count, [38]=batch_size (1..32),
 #        [39]=skip_lm_prefill, [40]=rng_state, [41]=kv_cap_elems, [42]=tok_add_bos,
 #        [45]=kv_dyn_active (0=static,1=SYS_mmap), [46]=chat_fmt (0=plain,1=ChatML,2=Llama3,3=OLMoE),
-#        [47]=bx_dyn_cap_elems, [48]=kv_max_user (0=auto<=8192), [49]=fuse_q8_off (0=fused,1=unfused)
-array ts_st[52]
+#        [47]=bx_dyn_cap_elems, [48]=kv_max_user (0=auto<=8192), [49]=fuse_q8_off (0=fused,1=unfused),
+#        [52]=gpt2_byte_bpe (0=legacy/mixed,1=GPT-2 byte-level), [53]=kv_n_grp ((kv_dim+31)/32),
+#        [54]=warm_layers (P2.5 partial MADV_WILLNEED layer count),
+#        [55]=spec_drafted, [56]=spec_accepted, [57]=spec_steps,
+#        [58]=kv_prefix_len (valid tokens in KV cache), [59]=rep_count,
+#        [60]=pread_db_idx (0/1), [61]=pread_db_last_layer
+array ts_st[64]
+pack8 ts_pf_b0[16384]
+pack8 ts_pf_b1[16384]
+array ts_pf_meta[4]
 
 # Per-layer tensor table (max 64 layers x 16 slots = 1024; -1 = absent)
 # Slot layout: +0 attn_norm, +1 ffn_norm, +2 ffn_gate, +3 ffn_up, +4 ffn_down,
@@ -64,7 +72,7 @@ array ts_t_n1[96]
 # Top-K (up to 64) streaming lm_head results + float config
 array ts_top_id[64]
 f32 ts_top_val[64]
-# ts_fcfg: [0]=rms_eps, [1]=rope_base, [2]=lm_nll, [3]=lm_max_l, [4]=lm_sum_exp, [5]=act_scale
+# ts_fcfg: [0]=rms_eps, [1]=rope_base, [2]=lm_nll, [3]=lm_max_l, [4]=lm_sum_exp, [5]=act_scale, [6]=rep_penalty
 f32 ts_fcfg[8]
 f32 ts_eps[4]
 # Precomputed RoPE cos/sin table (reused across all heads & layers for a given pos!)
@@ -94,6 +102,22 @@ f32 ts_vscale_i8[131072]
 # Batched prefill buffers (static up to B=8*8192; dynamic SYS_mmap ts_bx_mm up to B=32)
 f32 ts_bx[65536]
 f32 ts_bxb[65536]
+# Phase 2 true M=1..8 batched GEMM scratch (demand-paged BSS, 0 B RSS until batched prefill)
+f32 ts_bx_n[65536]
+f32 ts_bq_b[65536]
+f32 ts_bk_b[16384]
+f32 ts_bv_b[16384]
+f32 ts_bout_b[65536]
+f32 ts_bgate_b[262144]
+f32 ts_bup_b[262144]
+# Phase 3: prefix KV token history, PLD speculative buffers, repetition penalty ring buffer
+array ts_kv_toks[2048]
+array ts_spec_draft[8]
+array ts_spec_out[8]
+array ts_bh_id[8]
+f32 ts_bh_mx[8]
+array ts_rep_sav[8]
+array ts_rep_win[128]
 array ts_kv_k_mm[4]
 array ts_kv_v_mm[4]
 array ts_ksc_mm[4]
@@ -160,6 +184,8 @@ fn ts_init()
   ts_st[41] = 8388608
   ts_st[42] = 0 - 1
   ts_st[51] = 0
+  ts_st[52] = 0
+  ts_st[53] = 1
   np = nproc()
   if np < 1
     np = 4
@@ -168,6 +194,12 @@ fn ts_init()
     np = 8
   end
   ts_st[24] = np
+  ts_st[55] = 0
+  ts_st[56] = 0
+  ts_st[57] = 0
+  ts_st[58] = 0
+  ts_st[59] = 0
+  ts_fcfg[6] = 1.0
   ts_mmap_meta[0] = 0 - 1
   ts_mmap_meta[1] = 0
   ts_mmap_meta[2] = 0
@@ -433,175 +465,197 @@ end
 
 fn ts_kv_store_vec(slot_idx, kv_base, kv_dim)
   if ts_st[30] == 2
-    # INT4 symmetric scaled KV cache (2 vals/byte: 2x vs INT8, 4x vs FP16, 8x vs FP32)
-    ak = 0.0
-    av = 0.0
-    i = 0
-    while i < kv_dim
-      vk = ts_k[i]
-      if vk < 0.0
-        vk = 0.0 - vk
+    # INT4 symmetric grouped-scale KV cache (G=32: isolates outlier channels, ~3.2x smaller than FP16)
+    ngrp = (kv_dim + 31) / 32
+    sc_base = slot_idx * ngrp
+    pb = slot_idx * ((kv_dim + 1) / 2)
+    g = 0
+    while g < ngrp
+      g0 = g * 32
+      g1 = g0 + 32
+      if g1 > kv_dim
+        g1 = kv_dim
       end
-      if vk > ak
-        ak = vk
-      end
-      vv = ts_v[i]
-      if vv < 0.0
-        vv = 0.0 - vv
-      end
-      if vv > av
-        av = vv
-      end
-      i = i + 1
-    end
-    sk = ak / 7.0
-    sv = av / 7.0
-    tmp = ts_kv_sc_set_k(slot_idx, sk)
-    tmp = ts_kv_sc_set_v(slot_idx, sv)
-    ik = 0.0
-    if sk > 0.0
-      ik = 1.0 / sk
-    end
-    iv = 0.0
-    if sv > 0.0
-      iv = 1.0 / sv
-    end
-    pb = (slot_idx * ((kv_dim + 1) / 2))
-    i = 0
-    while i < kv_dim
-      fk0 = ts_k[i] * ik
-      qk0 = int(fk0)
-      if fk0 - float(qk0) >= 0.5
-        qk0 = qk0 + 1
-      end
-      if float(qk0) - fk0 >= 0.5
-        qk0 = qk0 - 1
-      end
-      if qk0 > 7
-        qk0 = 7
-      end
-      if qk0 < 0 - 7
-        qk0 = 0 - 7
-      end
-      fv0 = ts_v[i] * iv
-      qv0 = int(fv0)
-      if fv0 - float(qv0) >= 0.5
-        qv0 = qv0 + 1
-      end
-      if float(qv0) - fv0 >= 0.5
-        qv0 = qv0 - 1
-      end
-      if qv0 > 7
-        qv0 = 7
-      end
-      if qv0 < 0 - 7
-        qv0 = 0 - 7
-      end
-      qk1 = 0
-      qv1 = 0
-      if (i + 1) < kv_dim
-        fk1 = ts_k[i + 1] * ik
-        qk1 = int(fk1)
-        if fk1 - float(qk1) >= 0.5
-          qk1 = qk1 + 1
+      ak = 0.0
+      av = 0.0
+      i = g0
+      while i < g1
+        vk = ts_k[i]
+        if vk < 0.0
+          vk = 0.0 - vk
         end
-        if float(qk1) - fk1 >= 0.5
-          qk1 = qk1 - 1
+        if vk > ak
+          ak = vk
         end
-        if qk1 > 7
-          qk1 = 7
+        vv = ts_v[i]
+        if vv < 0.0
+          vv = 0.0 - vv
         end
-        if qk1 < 0 - 7
-          qk1 = 0 - 7
+        if vv > av
+          av = vv
         end
-        fv1 = ts_v[i + 1] * iv
-        qv1 = int(fv1)
-        if fv1 - float(qv1) >= 0.5
-          qv1 = qv1 + 1
-        end
-        if float(qv1) - fv1 >= 0.5
-          qv1 = qv1 - 1
-        end
-        if qv1 > 7
-          qv1 = 7
-        end
-        if qv1 < 0 - 7
-          qv1 = 0 - 7
-        end
+        i = i + 1
       end
-      tmp = ts_kv_u8_set_k(pb + (i / 2), ((qk0 + 8) & 15) | (((qk1 + 8) & 15) << 4))
-      tmp = ts_kv_u8_set_v(pb + (i / 2), ((qv0 + 8) & 15) | (((qv1 + 8) & 15) << 4))
-      i = i + 2
+      sk = ak / 7.0
+      sv = av / 7.0
+      tmp = ts_kv_sc_set_k(sc_base + g, sk)
+      tmp = ts_kv_sc_set_v(sc_base + g, sv)
+      ik = 0.0
+      if sk > 0.0
+        ik = 1.0 / sk
+      end
+      iv = 0.0
+      if sv > 0.0
+        iv = 1.0 / sv
+      end
+      i = g0
+      while i < g1
+        fk0 = ts_k[i] * ik
+        qk0 = int(fk0)
+        if fk0 - float(qk0) >= 0.5
+          qk0 = qk0 + 1
+        end
+        if float(qk0) - fk0 >= 0.5
+          qk0 = qk0 - 1
+        end
+        if qk0 > 7
+          qk0 = 7
+        end
+        if qk0 < 0 - 7
+          qk0 = 0 - 7
+        end
+        fv0 = ts_v[i] * iv
+        qv0 = int(fv0)
+        if fv0 - float(qv0) >= 0.5
+          qv0 = qv0 + 1
+        end
+        if float(qv0) - fv0 >= 0.5
+          qv0 = qv0 - 1
+        end
+        if qv0 > 7
+          qv0 = 7
+        end
+        if qv0 < 0 - 7
+          qv0 = 0 - 7
+        end
+        qk1 = 0
+        qv1 = 0
+        if (i + 1) < g1
+          fk1 = ts_k[i + 1] * ik
+          qk1 = int(fk1)
+          if fk1 - float(qk1) >= 0.5
+            qk1 = qk1 + 1
+          end
+          if float(qk1) - fk1 >= 0.5
+            qk1 = qk1 - 1
+          end
+          if qk1 > 7
+            qk1 = 7
+          end
+          if qk1 < 0 - 7
+            qk1 = 0 - 7
+          end
+          fv1 = ts_v[i + 1] * iv
+          qv1 = int(fv1)
+          if fv1 - float(qv1) >= 0.5
+            qv1 = qv1 + 1
+          end
+          if float(qv1) - fv1 >= 0.5
+            qv1 = qv1 - 1
+          end
+          if qv1 > 7
+            qv1 = 7
+          end
+          if qv1 < 0 - 7
+            qv1 = 0 - 7
+          end
+        end
+        tmp = ts_kv_u8_set_k(pb + (i / 2), ((qk0 + 8) & 15) | (((qk1 + 8) & 15) << 4))
+        tmp = ts_kv_u8_set_v(pb + (i / 2), ((qv0 + 8) & 15) | (((qv1 + 8) & 15) << 4))
+        i = i + 2
+      end
+      g = g + 1
     end
     return 0
   end
   if ts_st[30] == 1
-    # INT8 symmetric scaled KV cache (2x context vs FP16, 4x vs FP32)
-    ak = 0.0
-    av = 0.0
-    i = 0
-    while i < kv_dim
-      vk = ts_k[i]
-      if vk < 0.0
-        vk = 0.0 - vk
+    # INT8 symmetric grouped-scale KV cache (G=32: isolates outlier channels, ~1.8x smaller than FP16)
+    ngrp = (kv_dim + 31) / 32
+    sc_base = slot_idx * ngrp
+    g = 0
+    while g < ngrp
+      g0 = g * 32
+      g1 = g0 + 32
+      if g1 > kv_dim
+        g1 = kv_dim
       end
-      if vk > ak
-        ak = vk
+      ak = 0.0
+      av = 0.0
+      i = g0
+      while i < g1
+        vk = ts_k[i]
+        if vk < 0.0
+          vk = 0.0 - vk
+        end
+        if vk > ak
+          ak = vk
+        end
+        vv = ts_v[i]
+        if vv < 0.0
+          vv = 0.0 - vv
+        end
+        if vv > av
+          av = vv
+        end
+        i = i + 1
       end
-      vv = ts_v[i]
-      if vv < 0.0
-        vv = 0.0 - vv
+      sk = ak / 127.0
+      sv = av / 127.0
+      tmp = ts_kv_sc_set_k(sc_base + g, sk)
+      tmp = ts_kv_sc_set_v(sc_base + g, sv)
+      ik = 0.0
+      if sk > 0.0
+        ik = 1.0 / sk
       end
-      if vv > av
-        av = vv
+      iv = 0.0
+      if sv > 0.0
+        iv = 1.0 / sv
       end
-      i = i + 1
-    end
-    sk = ak / 127.0
-    sv = av / 127.0
-    tmp = ts_kv_sc_set_k(slot_idx, sk)
-    tmp = ts_kv_sc_set_v(slot_idx, sv)
-    ik = 0.0
-    if sk > 0.0
-      ik = 1.0 / sk
-    end
-    iv = 0.0
-    if sv > 0.0
-      iv = 1.0 / sv
-    end
-    i = 0
-    while i < kv_dim
-      fk = ts_k[i] * ik
-      qk = int(fk)
-      if fk - float(qk) >= 0.5
-        qk = qk + 1
+      i = g0
+      while i < g1
+        fk = ts_k[i] * ik
+        qk = int(fk)
+        if fk - float(qk) >= 0.5
+          qk = qk + 1
+        end
+        if float(qk) - fk >= 0.5
+          qk = qk - 1
+        end
+        if qk > 127
+          qk = 127
+        end
+        if qk < 0 - 127
+          qk = 0 - 127
+        end
+        tmp = ts_kv_u8_set_k(kv_base + i, qk & 255)
+        fv = ts_v[i] * iv
+        qv = int(fv)
+        if fv - float(qv) >= 0.5
+          qv = qv + 1
+        end
+        if float(qv) - fv >= 0.5
+          qv = qv - 1
+        end
+        if qv > 127
+          qv = 127
+        end
+        if qv < 0 - 127
+          qv = 0 - 127
+        end
+        tmp = ts_kv_u8_set_v(kv_base + i, qv & 255)
+        i = i + 1
       end
-      if float(qk) - fk >= 0.5
-        qk = qk - 1
-      end
-      if qk > 127
-        qk = 127
-      end
-      if qk < 0 - 127
-        qk = 0 - 127
-      end
-      tmp = ts_kv_u8_set_k(kv_base + i, qk & 255)
-      fv = ts_v[i] * iv
-      qv = int(fv)
-      if fv - float(qv) >= 0.5
-        qv = qv + 1
-      end
-      if float(qv) - fv >= 0.5
-        qv = qv - 1
-      end
-      if qv > 127
-        qv = 127
-      end
-      if qv < 0 - 127
-        qv = 0 - 127
-      end
-      tmp = ts_kv_u8_set_v(kv_base + i, qv & 255)
-      i = i + 1
+      g = g + 1
     end
     return 0
   end
@@ -623,20 +677,30 @@ fn ts_kv_get_ks(slot_idx, kv_idx)
   if ts_st[30] == 2
     kvd = (ts_st[9] * ts_st[12]) / ts_st[11]
     elem = kv_idx - slot_idx * kvd
+    ngrp = ts_st[53]
+    if ngrp < 1
+      ngrp = (kvd + 31) / 32
+    end
     pb = slot_idx * ((kvd + 1) / 2)
     bv = ts_kv_u8_get_k(pb + (elem / 2))
     q = (bv & 15) - 8
     if (elem & 1) != 0
       q = ((bv >> 4) & 15) - 8
     end
-    return float(q) * ts_kv_sc_get_k(slot_idx)
+    return float(q) * ts_kv_sc_get_k(slot_idx * ngrp + (elem >> 5))
   end
   if ts_st[30] == 1
+    kvd = (ts_st[9] * ts_st[12]) / ts_st[11]
+    elem = kv_idx - slot_idx * kvd
+    ngrp = ts_st[53]
+    if ngrp < 1
+      ngrp = (kvd + 31) / 32
+    end
     q = ts_kv_u8_get_k(kv_idx)
     if q >= 128
       q = q - 256
     end
-    return float(q) * ts_kv_sc_get_k(slot_idx)
+    return float(q) * ts_kv_sc_get_k(slot_idx * ngrp + (elem >> 5))
   end
   bo = kv_idx * 2
   h = ts_kv_u8_get_k(bo) | (ts_kv_u8_get_k(bo + 1) << 8)
@@ -647,20 +711,30 @@ fn ts_kv_get_vs(slot_idx, kv_idx)
   if ts_st[30] == 2
     kvd = (ts_st[9] * ts_st[12]) / ts_st[11]
     elem = kv_idx - slot_idx * kvd
+    ngrp = ts_st[53]
+    if ngrp < 1
+      ngrp = (kvd + 31) / 32
+    end
     pb = slot_idx * ((kvd + 1) / 2)
     bv = ts_kv_u8_get_v(pb + (elem / 2))
     q = (bv & 15) - 8
     if (elem & 1) != 0
       q = ((bv >> 4) & 15) - 8
     end
-    return float(q) * ts_kv_sc_get_v(slot_idx)
+    return float(q) * ts_kv_sc_get_v(slot_idx * ngrp + (elem >> 5))
   end
   if ts_st[30] == 1
+    kvd = (ts_st[9] * ts_st[12]) / ts_st[11]
+    elem = kv_idx - slot_idx * kvd
+    ngrp = ts_st[53]
+    if ngrp < 1
+      ngrp = (kvd + 31) / 32
+    end
     q = ts_kv_u8_get_v(kv_idx)
     if q >= 128
       q = q - 256
     end
-    return float(q) * ts_kv_sc_get_v(slot_idx)
+    return float(q) * ts_kv_sc_get_v(slot_idx * ngrp + (elem >> 5))
   end
   bo = kv_idx * 2
   h = ts_kv_u8_get_v(bo) | (ts_kv_u8_get_v(bo + 1) << 8)
@@ -721,7 +795,7 @@ fn ts_probe_avail_mb()
   return 0
 end
 
-fn ts_layer_madvise(layer, advice)
+fn ts_layer_madvise_ex(layer, advice, async_pf)
   if ts_st[25] != 1
     return 0
   end
@@ -804,7 +878,143 @@ fn ts_layer_madvise(layer, advice)
   end
   if lo >= 0
     if hi > lo
-      rc = file_madvise(ts_mmap_meta, ts_st[4] + lo, hi - lo, advice)
+      if async_pf == 1
+        rc = file_prefetch(ts_mmap_meta, ts_st[4] + lo, hi - lo)
+      else
+        rc = file_madvise(ts_mmap_meta, ts_st[4] + lo, hi - lo, advice)
+      end
+    end
+  end
+  return 0
+end
+
+fn ts_layer_madvise(layer, advice)
+  return ts_layer_madvise_ex(layer, advice, 0)
+end
+
+# Phase 4 (P2.4): non-blocking background prefetch of layer L pages
+fn ts_layer_prefetch(layer)
+  return ts_layer_madvise_ex(layer, 3, 1)
+end
+
+# Phase 5 (P2.4): async pread64 double-buffer prefetch for non-mmap streaming fallback
+fn ts_layer_pread_prefetch(layer)
+  if ts_st[25] == 1
+    return 0
+  end
+  if layer < 0
+    return 0
+  end
+  if layer >= ts_st[13]
+    return 0
+  end
+  lb = layer * 16
+  off = ts_l_off[lb + 0]
+  if off < 0
+    return 0
+  end
+  abs_o = ts_st[4] + off
+  rem = ts_st[1] - abs_o
+  if rem <= 0
+    return 0
+  end
+  if rem > 16384
+    rem = 16384
+  end
+  sel = ts_st[60] & 1
+  ts_st[60] = sel ^ 1
+  ts_st[61] = layer
+  if sel == 0
+    return file_pread_async(ts_pf_b0, ts_pf_meta, abs_o, rem)
+  end
+  return file_pread_async(ts_pf_b1, ts_pf_meta, abs_o, rem)
+end
+
+# Phase 2 (P2.5): exact byte span of layer L in the GGUF mmap (0 if absent/unmapped)
+fn ts_layer_bytes(layer)
+  if ts_st[25] != 1
+    return 0
+  end
+  if layer < 0
+    return 0
+  end
+  if layer >= ts_st[13]
+    return 0
+  end
+  lb = layer * 16
+  lo = 0 - 1
+  hi = 0
+  d = ts_st[9]
+  ffn = ts_st[10]
+  nh = ts_st[11]
+  nkv = ts_st[12]
+  kv_dim = d
+  if nh > 0
+    if nkv > 0
+      kv_dim = (d * nkv) / nh
+    end
+  end
+  k = 0
+  while k < 16
+    off = ts_l_off[lb + k]
+    if off >= 0
+      tt = ts_l_typ[lb + k]
+      sz = 0
+      if k <= 1
+        sz = ts_row_bytes(tt, d)
+      end
+      if k == 2
+        sz = ts_row_bytes(tt, d) * ffn
+      end
+      if k == 3
+        sz = ts_row_bytes(tt, d) * ffn
+      end
+      if k == 4
+        sz = ts_row_bytes(tt, ffn) * d
+      end
+      if k == 5
+        sz = ts_row_bytes(tt, d) * d
+      end
+      if k == 6
+        sz = ts_row_bytes(tt, d) * kv_dim
+      end
+      if k == 7
+        sz = ts_row_bytes(tt, d) * kv_dim
+      end
+      if k == 8
+        sz = ts_row_bytes(tt, d) * d
+      end
+      if k == 12
+        sz = ts_row_bytes(tt, d) * ts_l_n1[lb + k]
+      end
+      if k == 13
+        sz = ts_row_bytes(tt, d) * ts_l_n1[lb + k] * ts_l_n2[lb + k]
+      end
+      if k == 14
+        sz = ts_row_bytes(tt, d) * ts_l_n1[lb + k] * ts_l_n2[lb + k]
+      end
+      if k == 15
+        sz = ts_row_bytes(tt, ts_l_n0[lb + k]) * ts_l_n1[lb + k] * ts_l_n2[lb + k]
+      end
+      if sz > 0
+        if lo < 0
+          lo = off
+        else
+          if off < lo
+            lo = off
+          end
+        end
+        en = off + sz
+        if en > hi
+          hi = en
+        end
+      end
+    end
+    k = k + 1
+  end
+  if lo >= 0
+    if hi > lo
+      return hi - lo
     end
   end
   return 0
@@ -1833,6 +2043,12 @@ fn ts_open_gguf(plen)
   ts_st[1] = fsz
   ts_st[2] = 0
   ts_st[3] = 0
+  ts_pf_meta[0] = fd
+  ts_pf_meta[1] = fsz
+  ts_pf_meta[2] = 0
+  ts_pf_meta[3] = 0
+  ts_st[60] = 0
+  ts_st[61] = 0 - 1
   mrc = file_mmap_open(ts_path, ts_mmap_meta, plen)
   if mrc == 0
     ts_st[25] = 1
@@ -1977,16 +2193,46 @@ fn ts_open_gguf(plen)
     end
   end
   tmp = ts_recompute_max_seq()
-  # Auto-enable low-RAM streaming eviction when model exceeds 60% of MemAvailable
+  # Keep MADV_SEQUENTIAL hint when model exceeds 60% of MemAvailable, but only auto-enable
+  # aggressive per-layer MADV_DONTNEED eviction under critical low RAM (< 384 MiB);
+  # otherwise Linux LRU retains warm weight pages instead of forcing flash re-reads.
   amb = ts_probe_avail_mb()
   ts_st[27] = amb
+  ts_st[54] = 0
   if amb > 0
     if ts_st[25] == 1
       # Compare in MB to avoid any overflow
       fmb = ts_st[1] / 1048576
       if (fmb * 10) > (amb * 6)
-        ts_st[26] = 1
         rc = file_madvise(ts_mmap_meta, 0, ts_st[1], 2)
+        if amb < 384
+          ts_st[26] = 1
+        else
+          # Phase 2 (P2.5): partial MADV_WILLNEED budget (~55% of MemAvailable)
+          if amb >= 512
+            if fmb <= 6144
+              keep_b = ((amb * 55) / 100) * 1048576
+              acc_b = 0
+              wl = 0
+              wnl = ts_st[13]
+              while wl < wnl
+                lb_sz = ts_layer_bytes(wl)
+                if lb_sz <= 0
+                  wl = wnl
+                else
+                  if (acc_b + lb_sz) <= keep_b
+                    tmp = ts_layer_madvise(wl, 3)
+                    acc_b = acc_b + lb_sz
+                    ts_st[54] = ts_st[54] + 1
+                  else
+                    wl = wnl
+                  end
+                end
+                wl = wl + 1
+              end
+            end
+          end
+        end
       end
     end
   end
@@ -2075,6 +2321,8 @@ fn ts_recompute_max_seq()
         kvd = (ts_st[9] * ts_st[12]) / ts_st[11]
         if kvd > 0
           nl = ts_st[13]
+          ngrp = (kvd + 31) / 32
+          ts_st[53] = ngrp
           # Target context: user override (ts_st[48]) or model ctx_len capped to 8192 (auto)
           want = ts_st[14]
           if want <= 0
@@ -2097,7 +2345,11 @@ fn ts_recompute_max_seq()
             bps = (kvd + 1) / 2
           end
           need_b = nl * mseq * bps
-          smax_stat = 131072 / nl
+          sc_div = nl
+          if ts_st[30] > 0
+            sc_div = nl * ngrp
+          end
+          smax_stat = 131072 / sc_div
           if ts_st[48] <= 0
             if mseq > 2048
               # Auto-grow with SYS_mmap only when requested or affordable
@@ -2114,7 +2366,7 @@ fn ts_recompute_max_seq()
               end
             end
           end
-          # Enable dynamic SYS_mmap KV + scores when ctx > 2048 or slab exceeds 16 MB or INT4 user-ctx
+          # Enable dynamic SYS_mmap KV + scores when ctx > 2048 or slab exceeds 16 MB or grouped scales exceed static cap
           use_dyn = 0
           if mseq > 2048
             use_dyn = 1
@@ -2125,9 +2377,14 @@ fn ts_recompute_max_seq()
           if (nl * mseq) > 131072
             use_dyn = 1
           end
+          if ts_st[30] > 0
+            if (nl * mseq * ngrp) > 131072
+              use_dyn = 1
+            end
+          end
           if use_dyn == 1
             kv_b = nl * mseq * bps
-            sc_b = nl * mseq * 4
+            sc_b = nl * mseq * ngrp * 4
             rk = mm_alloc_rw(ts_kv_k_mm, kv_b)
             rv = mm_alloc_rw(ts_kv_v_mm, kv_b)
             rs = mm_alloc_rw(ts_sc_mm, mseq * 4)
@@ -3702,6 +3959,13 @@ fn ts_rmsnorm_q8_abs(off, typ, d, do_q8)
   if off < 0
     return 0 - 1
   end
+  if ts_st[25] == 1
+    if rmsnorm_q8(ts_xb, ts_act_i8, ts_act_sc, ts_x, ts_mmap_meta, ts_st[4] + off, typ, d, f64_bits(ts_fcfg[0]), do_q8) == 0
+      ts_st[43] = 0
+      ts_st[44] = 0
+      return 0
+    end
+  end
   ss = 0.0
   i = 0
   while i < d
@@ -3795,6 +4059,11 @@ fn ts_rmsnorm_q8_abs(off, typ, d, do_q8)
 end
 
 fn ts_swiglu_q8(ffn, do_q8)
+  if swiglu_q8(ts_gate, ts_up, ts_act_i8, ts_act_sc, ffn, do_q8) == 0
+    ts_st[43] = 0
+    ts_st[44] = 0
+    return 0
+  end
   if do_q8 == 1
     # Fused SwiGLU (silu(gate)*up) + Q8_0 (32-elem blocks)
     b = 0
@@ -3905,7 +4174,7 @@ fn ts_matvec_try_mmap(abs_off, typ, rows, cols, src_sel)
   if rows <= 0
     return 0
   end
-  if rows > 4096
+  if rows > 32768
     return 0
   end
   nt = ts_st[24]
@@ -4075,19 +4344,19 @@ fn ts_stream_ffn_layer(layer, d, ffn, norm_kind)
   r0 = 0
   while r0 < ffn
     ch = ffn - r0
-    if ch > 4096
-      ch = 4096
+    if ch > 32768
+      ch = 32768
     end
     if ts_matvec_try_mmap(go + r0 * rb_g, gt, ch, d, 1) == 1
       k = 0
       while k < ch
-        ts_gate[r0 + k] = ts_silu(ts_mv_out[k])
+        ts_gate[r0 + k] = ts_mv_out[k]
         k = k + 1
       end
     else
       k = 0
       while k < ch
-        ts_gate[r0 + k] = ts_silu(ts_dot_row_abs(go, gt, d, r0 + k, 1))
+        ts_gate[r0 + k] = ts_dot_row_abs(go, gt, d, r0 + k, 1)
         k = k + 1
       end
     end
@@ -4099,8 +4368,8 @@ fn ts_stream_ffn_layer(layer, d, ffn, norm_kind)
   r0 = 0
   while r0 < ffn
     ch = ffn - r0
-    if ch > 4096
-      ch = 4096
+    if ch > 32768
+      ch = 32768
     end
     if ts_matvec_try_mmap(uo + r0 * rb_u, ut, ch, d, 1) == 1
       k = 0
@@ -4123,7 +4392,12 @@ fn ts_stream_ffn_layer(layer, d, ffn, norm_kind)
       do_fq2 = 1
     end
   end
-  tmp = ts_swiglu_q8(ffn, do_fq2)
+  if swiglu_q8(ts_gate, ts_up, ts_act_i8, ts_act_sc, ffn, do_fq2 | 2) == 0
+    ts_st[43] = 0
+    ts_st[44] = 0
+  else
+    tmp = ts_swiglu_q8(ffn, do_fq2)
+  end
   if ts_st[23] == 1
     if do_fq2 == 0
       tmp = ts_quant_act_i8(2, ffn)
@@ -4135,8 +4409,8 @@ fn ts_stream_ffn_layer(layer, d, ffn, norm_kind)
   r0 = 0
   while r0 < d
     ch = d - r0
-    if ch > 4096
-      ch = 4096
+    if ch > 32768
+      ch = 32768
     end
     if ts_matvec_try_mmap(dn + r0 * rb_d, dt, ch, ffn, 2) == 1
       k = 0
@@ -4303,8 +4577,8 @@ fn ts_stream_moe_layer(layer, d, norm_kind)
     r0 = 0
     while r0 < ffn_e
       ch = ffn_e - r0
-      if ch > 4096
-        ch = 4096
+      if ch > 32768
+        ch = 32768
       end
       if ts_matvec_try_mmap(go + r0 * rb_g, gt, ch, d, 1) == 1
         k = 0
@@ -4342,8 +4616,8 @@ fn ts_stream_moe_layer(layer, d, norm_kind)
     r0 = 0
     while r0 < d
       ch = d - r0
-      if ch > 4096
-        ch = 4096
+      if ch > 32768
+        ch = 32768
       end
       if ts_matvec_try_mmap(dn + r0 * rb_d, dt, ch, ffn_e, 2) == 1
         k = 0
@@ -4516,6 +4790,20 @@ fn ts_stream_full_layer_ex(layer, pos, do_evict)
     rdim = hd
   end
   lb = layer * 16
+  # Phase 4/5 (P2.4): overlap L+1 page/pread prefetch with layer L compute
+  if ts_st[25] == 1
+    if do_evict == 1
+      if ts_st[26] == 1
+        if (layer + 1) < ts_st[13]
+          tmp = ts_layer_prefetch(layer + 1)
+        end
+      end
+    end
+  else
+    if (layer + 1) < ts_st[13]
+      tmp = ts_layer_pread_prefetch(layer + 1)
+    end
+  end
   do_fq = 0
   if ts_st[23] == 1
     if ts_st[49] == 0
@@ -4538,8 +4826,8 @@ fn ts_stream_full_layer_ex(layer, pos, do_evict)
   r0 = 0
   while r0 < d
     ch = d - r0
-    if ch > 4096
-      ch = 4096
+    if ch > 32768
+      ch = 32768
     end
     if ts_matvec_try_mmap(qo + r0 * rb_q, qt, ch, d, 1) == 1
       k = 0
@@ -4617,69 +4905,11 @@ fn ts_stream_full_layer_ex(layer, pos, do_evict)
   slot_cur = layer * ms + ring_p
   kv_base = slot_cur * kv_dim
   tmp = ts_kv_store_vec(slot_cur, kv_base, kv_dim)
-  # GQA causal attention (with optional sliding window)
-  t_start = 0
-  if ts_st[31] == 1
-    if pos >= ms
-      t_start = pos - ms + 1
-    end
-  end
-  grp = nh / nkv
-  inv_sq = 1.0 / ts_sqrt(float(hd))
-  h = 0
-  while h < nh
-    kh = h / grp
-    qh_off = h * hd
-    kvh_off = kh * hd
-    mx = 0.0 - 1000000000.0
-    t = t_start
-    while t <= pos
-      tp = t
-      if ts_st[31] == 1
-        tp = t % ms
-      end
-      sidx = layer * ms + tp
-      sc_off = sidx * kv_dim + kvh_off
-      dotv = 0.0
-      j = 0
-      while j < hd
-        dotv = dotv + ts_q[qh_off + j] * ts_kv_get_ks(sidx, sc_off + j)
-        j = j + 1
-      end
-      s = dotv * inv_sq
-      tmp = ts_sc_set(t - t_start, s)
-      if s > mx
-        mx = s
-      end
-      t = t + 1
-    end
-    sum_e = 0.0
-    t = t_start
-    while t <= pos
-      ev = ts_exp(ts_sc_get(t - t_start) - mx)
-      tmp = ts_sc_set(t - t_start, ev)
-      sum_e = sum_e + ev
-      t = t + 1
-    end
-    inv_se = 1.0 / sum_e
-    j = 0
-    while j < hd
-      acc = 0.0
-      t = t_start
-      while t <= pos
-        tp = t
-        if ts_st[31] == 1
-          tp = t % ms
-        end
-        sidx = layer * ms + tp
-        sc_off = sidx * kv_dim + kvh_off + j
-        acc = acc + (ts_sc_get(t - t_start) * inv_se) * ts_kv_get_vs(sidx, sc_off)
-        t = t + 1
-      end
-      ts_att[qh_off + j] = acc
-      j = j + 1
-    end
-    h = h + 1
+  # Phase 2 (P2.2b): native C11 / AArch64 GQA causal attention (FP16 / INT8 G=32 / INT4 G=32 + sliding window)
+  if ts_st[45] == 1
+    tmp = gqa_attn_mm(ts_att, ts_q, ts_kv_k_mm, ts_kv_v_mm, ts_ksc_mm, ts_vsc_mm, ts_sc_mm, ts_st, layer, pos)
+  else
+    tmp = gqa_attn_kv(ts_att, ts_q, ts_kcache_f16, ts_vcache_f16, ts_kscale_i8, ts_vscale_i8, ts_scores, ts_st, layer, pos)
   end
   # attn_output projection + residual add into ts_x
   ts_st[43] = 0
@@ -4693,8 +4923,8 @@ fn ts_stream_full_layer_ex(layer, pos, do_evict)
   r0 = 0
   while r0 < d
     ch = d - r0
-    if ch > 4096
-      ch = 4096
+    if ch > 32768
+      ch = 32768
     end
     if ts_matvec_try_mmap(ao + r0 * rb_a, at, ch, d, 3) == 1
       k = 0
@@ -4729,13 +4959,10 @@ fn ts_stream_full_layer_ex(layer, pos, do_evict)
     ts_x[r] = ts_x[r] + ts_out[r]
     r = r + 1
   end
-  # Low-RAM eviction mode: release finished layer pages and prefetch next layer
+  # Low-RAM eviction mode: release finished layer pages (L+1 already prefetched async)
   if do_evict == 1
     if ts_st[26] == 1
       tmp = ts_layer_madvise(layer, 4)
-      if (layer + 1) < ts_st[13]
-        tmp = ts_layer_madvise(layer + 1, 3)
-      end
     end
   end
   return 0
@@ -4776,8 +5003,8 @@ fn ts_stream_lm_head(vocab, d, target_id)
   v0 = 0
   while v0 < vocab
     chunk = vocab - v0
-    if chunk > 4096
-      chunk = 4096
+    if chunk > 32768
+      chunk = 32768
     end
     used_mm = ts_matvec_try_mmap(lo + v0 * rb_lm, lt, chunk, d, 1)
     k = 0
@@ -4791,16 +5018,46 @@ fn ts_stream_lm_head(vocab, d, target_id)
       if v == target_id
         tgt_l = lv
       end
-      # Online numerically stable log-sum-exp
-      if lv > mx
-        if v > 0
-          se = se * ts_exp(mx - lv) + 1.0
-        else
-          se = 1.0
+      if target_id < 0
+        # Phase 3 (P3.3): optional multiplicative repetition penalty over recent tokens
+        if ts_fcfg[6] > 1.0
+          rn = ts_st[59]
+          if rn > 0
+            if rn > 128
+              rn = 128
+            end
+            ri = 0
+            while ri < rn
+              if ts_rep_win[ri] == v
+                if lv > 0.0
+                  lv = lv / ts_fcfg[6]
+                else
+                  lv = lv * ts_fcfg[6]
+                end
+                ri = rn
+              else
+                ri = ri + 1
+              end
+            end
+          end
         end
-        mx = lv
+      end
+      if target_id >= 0
+        # Online numerically stable log-sum-exp (needed only for NLL scoring)
+        if lv > mx
+          if v > 0
+            se = se * ts_exp(mx - lv) + 1.0
+          else
+            se = 1.0
+          end
+          mx = lv
+        else
+          se = se + ts_exp(lv - mx)
+        end
       else
-        se = se + ts_exp(lv - mx)
+        if lv > mx
+          mx = lv
+        end
       end
       # Maintain top-tk descending
       if lv > ts_top_val[tk - 1]
@@ -4840,6 +5097,103 @@ fn ts_stream_lm_head(vocab, d, target_id)
     ts_fcfg[2] = 0.0
   end
   return ts_top_id[0]
+end
+
+# Phase 4 (P4.1): Batched single-stream lm_head over M=1..8 normalized vectors in ts_bx_n[0..m*d-1].
+# Updates ts_bh_id[0..m-1] and ts_bh_mx[0..m-1]. Returns 1 if batched gemm_mmap succeeded, else 0.
+fn ts_stream_lm_head_batch(vocab, d, m)
+  if ts_st[25] != 1
+    return 0
+  end
+  if m < 1
+    return 0
+  end
+  if m > 8
+    return 0
+  end
+  if (m * d) > 65536
+    return 0
+  end
+  gslot = ts_st[22]
+  if ts_g_off[gslot] < 0
+    return 0
+  end
+  lo = ts_st[4] + ts_g_off[gslot]
+  lt = ts_g_typ[gslot]
+  rb_lm = ts_row_bytes(lt, d)
+  if rb_lm <= 0
+    return 0
+  end
+  max_ch = 32768 / m
+  if max_ch < 1
+    return 0
+  end
+  j = 0
+  while j < m
+    ts_bh_id[j] = 0 - 1
+    ts_bh_mx[j] = 0.0 - 1000000000.0
+    j = j + 1
+  end
+  use_rep = 0
+  rn = ts_st[59]
+  if ts_fcfg[6] > 1.0
+    if rn > 0
+      use_rep = 1
+      if rn > 128
+        rn = 128
+      end
+    end
+  end
+  v0 = 0
+  while v0 < vocab
+    chunk = vocab - v0
+    if chunk > max_ch
+      chunk = max_ch
+    end
+    ok = gemm_mmap(ts_mv_out, ts_mmap_meta, ts_bx_n, lo + v0 * rb_lm, chunk, d, m, lt)
+    if ok != 1
+      return 0
+    end
+    j = 0
+    while j < m
+      base = j * chunk
+      bm = ts_bh_mx[j]
+      bi = ts_bh_id[j]
+      k = 0
+      while k < chunk
+        lv = ts_mv_out[base + k]
+        if use_rep == 1
+          v = v0 + k
+          ri = 0
+          while ri < rn
+            if ts_rep_win[ri] == v
+              if lv > 0.0
+                lv = lv / ts_fcfg[6]
+              else
+                lv = lv * ts_fcfg[6]
+              end
+              ri = rn
+            else
+              ri = ri + 1
+            end
+          end
+        end
+        if lv > bm
+          bm = lv
+          bi = v0 + k
+        end
+        k = k + 1
+      end
+      ts_bh_mx[j] = bm
+      ts_bh_id[j] = bi
+      j = j + 1
+    end
+    if ts_st[26] == 1
+      tmp = file_madvise(ts_mmap_meta, lo + v0 * rb_lm, chunk * rb_lm, 4)
+    end
+    v0 = v0 + chunk
+  end
+  return 1
 end
 
 # Full multi-layer forward pass for token tok_id at pos; returns argmax next token ID (or <0 on error)
@@ -4892,6 +5246,14 @@ fn ts_forward_token(tok_id, pos, target_id)
     end
     l = l + 1
   end
+  if pos >= 0
+    if pos < 2048
+      ts_kv_toks[pos] = tok_id
+      if (pos + 1) > ts_st[58]
+        ts_st[58] = pos + 1
+      end
+    end
+  end
   rc = ts_rmsnorm_abs(ts_g_off[1], ts_g_typ[1], d)
   if rc < 0
     return rc
@@ -4915,6 +5277,428 @@ fn ts_bx_get(idx)
     return mm_f32_read(ts_bx_mm, idx)
   end
   return ts_bx[idx]
+end
+
+# Phase 2 (P2.1): True M=2..8 batched GEMM for one dense layer (weight read once per micro-batch)
+fn ts_prefill_layer_gemm(layer, start_p, g0, gm)
+  if ts_st[25] != 1
+    return 0 - 1
+  end
+  if ts_st[32] > 0
+    return 0 - 1
+  end
+  if gm < 2
+    return 0 - 1
+  end
+  if gm > 8
+    return 0 - 1
+  end
+  d = ts_st[9]
+  ffn = ts_st[10]
+  nh = ts_st[11]
+  nkv = ts_st[12]
+  hd = ts_st[16]
+  rdim = hd
+  ms = ts_st[20]
+  if nh <= 0
+    return 0 - 1
+  end
+  if nkv <= 0
+    return 0 - 1
+  end
+  kv_dim = (d * nkv) / nh
+  if kv_dim <= 0
+    return 0 - 1
+  end
+  if kv_dim > 2048
+    return 0 - 1
+  end
+  if d > 8192
+    return 0 - 1
+  end
+  if ffn > 28672
+    return 0 - 1
+  end
+  lb = layer * 16
+  if ts_l_off[lb + 0] < 0
+    return 0 - 1
+  end
+  if ts_l_off[lb + 1] < 0
+    return 0 - 1
+  end
+  if ts_l_off[lb + 2] < 0
+    return 0 - 1
+  end
+  if ts_l_off[lb + 3] < 0
+    return 0 - 1
+  end
+  if ts_l_off[lb + 4] < 0
+    return 0 - 1
+  end
+  if ts_l_off[lb + 5] < 0
+    return 0 - 1
+  end
+  if ts_l_off[lb + 6] < 0
+    return 0 - 1
+  end
+  if ts_l_off[lb + 7] < 0
+    return 0 - 1
+  end
+  if ts_l_off[lb + 8] < 0
+    return 0 - 1
+  end
+  base_d = ts_st[4]
+  # 1. Attn RMSNorm for all gm tokens -> ts_bx_n[b*d..]
+  b = 0
+  while b < gm
+    bo = (g0 + b) * d
+    i = 0
+    while i < d
+      ts_x[i] = ts_bx_get(bo + i)
+      i = i + 1
+    end
+    rc = ts_rmsnorm_abs(ts_l_off[lb + 0], ts_l_typ[lb + 0], d)
+    if rc < 0
+      return rc
+    end
+    no = b * d
+    i = 0
+    while i < d
+      ts_bx_n[no + i] = ts_xb[i]
+      i = i + 1
+    end
+    b = b + 1
+  end
+  # 2. Q, K, V batched GEMM (with per-token fallback if ttype unsupported natively)
+  qo = base_d + ts_l_off[lb + 5]
+  qt = ts_l_typ[lb + 5]
+  if gemm_mmap(ts_bq_b, ts_mmap_meta, ts_bx_n, qo, d, d, gm, qt) != 1
+    b = 0
+    while b < gm
+      no = b * d
+      i = 0
+      while i < d
+        ts_xb[i] = ts_bx_n[no + i]
+        i = i + 1
+      end
+      ts_st[43] = 0
+      ts_st[44] = 0
+      if ts_st[23] == 1
+        tmp = ts_quant_act_i8(1, d)
+      end
+      if ts_matvec_try_mmap(qo, qt, d, d, 1) == 1
+        i = 0
+        while i < d
+          ts_bq_b[no + i] = ts_mv_out[i]
+          i = i + 1
+        end
+      else
+        i = 0
+        while i < d
+          ts_bq_b[no + i] = ts_dot_row_abs(qo, qt, d, i, 1)
+          i = i + 1
+        end
+      end
+      b = b + 1
+    end
+  end
+  ko = base_d + ts_l_off[lb + 6]
+  kt = ts_l_typ[lb + 6]
+  if gemm_mmap(ts_bk_b, ts_mmap_meta, ts_bx_n, ko, kv_dim, d, gm, kt) != 1
+    b = 0
+    while b < gm
+      no = b * d
+      ko_b = b * kv_dim
+      i = 0
+      while i < d
+        ts_xb[i] = ts_bx_n[no + i]
+        i = i + 1
+      end
+      ts_st[43] = 0
+      ts_st[44] = 0
+      if ts_st[23] == 1
+        tmp = ts_quant_act_i8(1, d)
+      end
+      if ts_matvec_try_mmap(ko, kt, kv_dim, d, 1) == 1
+        i = 0
+        while i < kv_dim
+          ts_bk_b[ko_b + i] = ts_mv_out[i]
+          i = i + 1
+        end
+      else
+        i = 0
+        while i < kv_dim
+          ts_bk_b[ko_b + i] = ts_dot_row_abs(ko, kt, d, i, 1)
+          i = i + 1
+        end
+      end
+      b = b + 1
+    end
+  end
+  vo = base_d + ts_l_off[lb + 7]
+  vt = ts_l_typ[lb + 7]
+  if gemm_mmap(ts_bv_b, ts_mmap_meta, ts_bx_n, vo, kv_dim, d, gm, vt) != 1
+    b = 0
+    while b < gm
+      no = b * d
+      vo_b = b * kv_dim
+      i = 0
+      while i < d
+        ts_xb[i] = ts_bx_n[no + i]
+        i = i + 1
+      end
+      ts_st[43] = 0
+      ts_st[44] = 0
+      if ts_st[23] == 1
+        tmp = ts_quant_act_i8(1, d)
+      end
+      if ts_matvec_try_mmap(vo, vt, kv_dim, d, 1) == 1
+        i = 0
+        while i < kv_dim
+          ts_bv_b[vo_b + i] = ts_mv_out[i]
+          i = i + 1
+        end
+      else
+        i = 0
+        while i < kv_dim
+          ts_bv_b[vo_b + i] = ts_dot_row_abs(vo, vt, d, i, 1)
+          i = i + 1
+        end
+      end
+      b = b + 1
+    end
+  end
+  # 3. Per-token bias, QK-norm, RoPE, KV store, native GQA causal attention
+  b = 0
+  while b < gm
+    no = b * d
+    kvo = b * kv_dim
+    pos = start_p + b
+    i = 0
+    while i < d
+      ts_q[i] = ts_bq_b[no + i]
+      i = i + 1
+    end
+    i = 0
+    while i < kv_dim
+      ts_k[i] = ts_bk_b[kvo + i]
+      ts_v[i] = ts_bv_b[kvo + i]
+      i = i + 1
+    end
+    tmp = ts_add_bias_vec(lb + 9, d, 0)
+    tmp = ts_add_bias_vec(lb + 10, kv_dim, 1)
+    tmp = ts_add_bias_vec(lb + 11, kv_dim, 2)
+    if layer < 64
+      if ts_l_qn_off[layer] >= 0
+        tmp = ts_rmsnorm_qk_abs(0, ts_l_qn_off[layer], ts_l_qn_typ[layer], d)
+      end
+      if ts_l_kn_off[layer] >= 0
+        tmp = ts_rmsnorm_qk_abs(1, ts_l_kn_off[layer], ts_l_kn_typ[layer], kv_dim)
+      end
+    end
+    h = 0
+    while h < nh
+      tmp = ts_apply_rope_pair(0, h * hd, hd, pos, rdim)
+      h = h + 1
+    end
+    h = 0
+    while h < nkv
+      tmp = ts_apply_rope_pair(1, h * hd, hd, pos, rdim)
+      h = h + 1
+    end
+    ring_p = pos
+    if ts_st[31] == 1
+      ring_p = pos % ms
+    end
+    slot_cur = layer * ms + ring_p
+    kv_base = slot_cur * kv_dim
+    tmp = ts_kv_store_vec(slot_cur, kv_base, kv_dim)
+    if ts_st[45] == 1
+      tmp = gqa_attn_mm(ts_att, ts_q, ts_kv_k_mm, ts_kv_v_mm, ts_ksc_mm, ts_vsc_mm, ts_sc_mm, ts_st, layer, pos)
+    else
+      tmp = gqa_attn_kv(ts_att, ts_q, ts_kcache_f16, ts_vcache_f16, ts_kscale_i8, ts_vscale_i8, ts_scores, ts_st, layer, pos)
+    end
+    i = 0
+    while i < d
+      ts_bout_b[no + i] = ts_att[i]
+      i = i + 1
+    end
+    b = b + 1
+  end
+  # 4. attn_output batched GEMM + residual add
+  ao = base_d + ts_l_off[lb + 8]
+  at = ts_l_typ[lb + 8]
+  if gemm_mmap(ts_bx_n, ts_mmap_meta, ts_bout_b, ao, d, d, gm, at) != 1
+    b = 0
+    while b < gm
+      no = b * d
+      i = 0
+      while i < d
+        ts_att[i] = ts_bout_b[no + i]
+        i = i + 1
+      end
+      ts_st[43] = 0
+      ts_st[44] = 0
+      if ts_st[23] == 1
+        tmp = ts_quant_act_i8(3, d)
+      end
+      if ts_matvec_try_mmap(ao, at, d, d, 3) == 1
+        i = 0
+        while i < d
+          ts_bx_n[no + i] = ts_mv_out[i]
+          i = i + 1
+        end
+      else
+        i = 0
+        while i < d
+          ts_bx_n[no + i] = ts_dot_row_abs(ao, at, d, i, 3)
+          i = i + 1
+        end
+      end
+      b = b + 1
+    end
+  end
+  b = 0
+  while b < gm
+    no = b * d
+    bo = (g0 + b) * d
+    i = 0
+    while i < d
+      v = ts_bx_get(bo + i) + ts_bx_n[no + i]
+      tmp = ts_bx_set(bo + i, v)
+      ts_x[i] = v
+      i = i + 1
+    end
+    # 5. FFN RMSNorm -> ts_bx_n
+    rc = ts_rmsnorm_abs(ts_l_off[lb + 1], ts_l_typ[lb + 1], d)
+    if rc < 0
+      return rc
+    end
+    i = 0
+    while i < d
+      ts_bx_n[no + i] = ts_xb[i]
+      i = i + 1
+    end
+    b = b + 1
+  end
+  # 6. gate & up batched GEMMs
+  go = base_d + ts_l_off[lb + 2]
+  gt = ts_l_typ[lb + 2]
+  if gemm_mmap(ts_bgate_b, ts_mmap_meta, ts_bx_n, go, ffn, d, gm, gt) != 1
+    b = 0
+    while b < gm
+      no = b * d
+      fo = b * ffn
+      i = 0
+      while i < d
+        ts_xb[i] = ts_bx_n[no + i]
+        i = i + 1
+      end
+      ts_st[43] = 0
+      ts_st[44] = 0
+      if ts_st[23] == 1
+        tmp = ts_quant_act_i8(1, d)
+      end
+      if ts_matvec_try_mmap(go, gt, ffn, d, 1) == 1
+        i = 0
+        while i < ffn
+          ts_bgate_b[fo + i] = ts_mv_out[i]
+          i = i + 1
+        end
+      else
+        i = 0
+        while i < ffn
+          ts_bgate_b[fo + i] = ts_dot_row_abs(go, gt, d, i, 1)
+          i = i + 1
+        end
+      end
+      b = b + 1
+    end
+  end
+  uo = base_d + ts_l_off[lb + 3]
+  ut = ts_l_typ[lb + 3]
+  if gemm_mmap(ts_bup_b, ts_mmap_meta, ts_bx_n, uo, ffn, d, gm, ut) != 1
+    b = 0
+    while b < gm
+      no = b * d
+      fo = b * ffn
+      i = 0
+      while i < d
+        ts_xb[i] = ts_bx_n[no + i]
+        i = i + 1
+      end
+      ts_st[43] = 0
+      ts_st[44] = 0
+      if ts_st[23] == 1
+        tmp = ts_quant_act_i8(1, d)
+      end
+      if ts_matvec_try_mmap(uo, ut, ffn, d, 1) == 1
+        i = 0
+        while i < ffn
+          ts_bup_b[fo + i] = ts_mv_out[i]
+          i = i + 1
+        end
+      else
+        i = 0
+        while i < ffn
+          ts_bup_b[fo + i] = ts_dot_row_abs(uo, ut, d, i, 1)
+          i = i + 1
+        end
+      end
+      b = b + 1
+    end
+  end
+  # 7. Fused native SwiGLU (SiLU + Mul) in-place
+  tot_f = gm * ffn
+  tmp = swiglu_q8(ts_bgate_b, ts_bup_b, ts_act_i8, ts_act_sc, tot_f, 2)
+  # 8. down batched GEMM + residual add
+  dn = base_d + ts_l_off[lb + 4]
+  dt = ts_l_typ[lb + 4]
+  if gemm_mmap(ts_bx_n, ts_mmap_meta, ts_bgate_b, dn, d, ffn, gm, dt) != 1
+    b = 0
+    while b < gm
+      no = b * d
+      fo = b * ffn
+      i = 0
+      while i < ffn
+        ts_gate[i] = ts_bgate_b[fo + i]
+        i = i + 1
+      end
+      ts_st[43] = 0
+      ts_st[44] = 0
+      if ts_st[23] == 1
+        tmp = ts_quant_act_i8(2, ffn)
+      end
+      if ts_matvec_try_mmap(dn, dt, d, ffn, 2) == 1
+        i = 0
+        while i < d
+          ts_bx_n[no + i] = ts_mv_out[i]
+          i = i + 1
+        end
+      else
+        i = 0
+        while i < d
+          ts_bx_n[no + i] = ts_dot_row_abs(dn, dt, ffn, i, 2)
+          i = i + 1
+        end
+      end
+      b = b + 1
+    end
+  end
+  b = 0
+  while b < gm
+    no = b * d
+    bo = (g0 + b) * d
+    i = 0
+    while i < d
+      tmp = ts_bx_set(bo + i, ts_bx_get(bo + i) + ts_bx_n[no + i])
+      i = i + 1
+    end
+    b = b + 1
+  end
+  ts_st[43] = 0
+  ts_st[44] = 0
+  return 0
 end
 
 fn ts_prefill_batch(n_tok, start_pos)
@@ -4991,39 +5775,94 @@ fn ts_prefill_batch(n_tok, start_pos)
     end
     # Stream each layer ONCE for the entire batch of bs tokens!
     if ts_st[26] == 1
-      tmp = ts_layer_madvise(0, 3)
+      tmp = ts_layer_prefetch(0)
     end
     l = 0
     while l < nl
-      b = 0
-      while b < bs
-        bo = b * d
-        i = 0
-        while i < d
-          ts_x[i] = ts_bx_get(bo + i)
-          i = i + 1
+      # Phase 4 (P2.4): overlap L+1 page prefetch with layer L compute
+      if ts_st[26] == 1
+        if (l + 1) < nl
+          tmp = ts_layer_prefetch(l + 1)
         end
-        rc = ts_stream_full_layer_ex(l, start_pos + off + b, 0)
-        if rc < 0
-          return rc
+      end
+      # Phase 2 (P2.1): use true M=2..8 batched GEMM on dense mmap layers
+      g_done = 0
+      if ts_st[32] == 0
+        if ts_st[25] == 1
+          if bs >= 2
+            g0 = 0
+            while g0 < bs
+              gm = bs - g0
+              if gm > 8
+                gm = 8
+              end
+              if gm >= 2
+                rc = ts_prefill_layer_gemm(l, start_pos + off + g0, g0, gm)
+                if rc < 0
+                  if g0 > 0
+                    return rc
+                  end
+                  g0 = bs
+                  g_done = 0
+                else
+                  g0 = g0 + gm
+                  g_done = 1
+                end
+              else
+                bo = g0 * d
+                i = 0
+                while i < d
+                  ts_x[i] = ts_bx_get(bo + i)
+                  i = i + 1
+                end
+                rc = ts_stream_full_layer_ex(l, start_pos + off + g0, 0)
+                if rc < 0
+                  return rc
+                end
+                i = 0
+                while i < d
+                  tmp = ts_bx_set(bo + i, ts_x[i])
+                  i = i + 1
+                end
+                g0 = g0 + 1
+                g_done = 1
+              end
+            end
+          end
         end
-        i = 0
-        while i < d
-          tmp = ts_bx_set(bo + i, ts_x[i])
-          i = i + 1
+      end
+      if g_done == 0
+        b = 0
+        while b < bs
+          bo = b * d
+          i = 0
+          while i < d
+            ts_x[i] = ts_bx_get(bo + i)
+            i = i + 1
+          end
+          rc = ts_stream_full_layer_ex(l, start_pos + off + b, 0)
+          if rc < 0
+            return rc
+          end
+          i = 0
+          while i < d
+            tmp = ts_bx_set(bo + i, ts_x[i])
+            i = i + 1
+          end
+          b = b + 1
         end
-        b = b + 1
       end
       if ts_st[26] == 1
         tmp = ts_layer_madvise(l, 4)
-        if (l + 1) < nl
-          tmp = ts_layer_madvise(l + 1, 3)
-        end
       end
       l = l + 1
     end
     off = off + bs
     if off >= n_tok
+      # Phase 3 (P3.1): mode ts_st[39]==2 keeps all hidden states in ts_bx for speculative verify
+      if ts_st[39] == 2
+        return 0
+      end
       # Run final RMSNorm + lm_head ONCE on the very last prompt token
       bo = (bs - 1) * d
       i = 0
@@ -5033,11 +5872,670 @@ fn ts_prefill_batch(n_tok, start_pos)
       end
     end
   end
+  i = 0
+  while i < n_tok
+    kp = start_pos + i
+    if kp >= 0
+      if kp < 2048
+        ts_kv_toks[kp] = ts_ptoks[i]
+      end
+    end
+    i = i + 1
+  end
+  if (start_pos + n_tok) <= 2048
+    ts_st[58] = start_pos + n_tok
+  end
   rc = ts_rmsnorm_abs(ts_g_off[1], ts_g_typ[1], d)
   if rc < 0
     return rc
   end
   return ts_stream_lm_head(vocab, d, 0 - 1)
+end
+
+# Phase 3 (P3.3): push token into 128-entry repetition penalty ring buffer
+fn ts_rep_push(tid)
+  if tid < 0
+    return 0
+  end
+  cnt = ts_st[59]
+  ts_rep_win[cnt & 127] = tid
+  ts_st[59] = cnt + 1
+  return 0
+end
+
+# Phase 3 (P3.1): Prompt Lookup Decoding (PLD) self-speculative draft proposer
+fn ts_spec_propose(pos, cur_tok, k_max)
+  if k_max <= 0
+    return 0
+  end
+  if k_max > 6
+    k_max = 6
+  end
+  if pos < 3
+    return 0
+  end
+  if pos >= 2047
+    return 0
+  end
+  if ts_st[31] == 0
+    rem = ts_st[20] - pos - 2
+    if rem <= 0
+      return 0
+    end
+    if k_max > rem
+      k_max = rem
+    end
+  end
+  # Try exact 3-gram match first, then 2-gram, scanning backwards for most recent context
+  match_p = 0 - 1
+  if pos >= 3
+    t1 = ts_kv_toks[pos - 2]
+    t2 = ts_kv_toks[pos - 1]
+    s = pos - 2
+    while s >= 2
+      if ts_kv_toks[s] == cur_tok
+        if ts_kv_toks[s - 1] == t2
+          if ts_kv_toks[s - 2] == t1
+            match_p = s
+            s = 0
+          end
+        end
+      end
+      s = s - 1
+    end
+  end
+  if match_p < 0
+    t2 = ts_kv_toks[pos - 1]
+    s = pos - 2
+    while s >= 1
+      if ts_kv_toks[s] == cur_tok
+        if ts_kv_toks[s - 1] == t2
+          match_p = s
+          s = 0
+        end
+      end
+      s = s - 1
+    end
+  end
+  if match_p < 0
+    return 0
+  end
+  nd = 0
+  while nd < k_max
+    src_i = match_p + 1 + nd
+    if src_i >= pos
+      return nd
+    end
+    ts_spec_draft[nd] = ts_kv_toks[src_i]
+    nd = nd + 1
+  end
+  return nd
+end
+
+# Phase 3 (P3.1): Exact lossless M=1+n_draft speculative verify reusing P2.1 gemm_mmap batching
+# Outputs 1..n_draft+1 tokens in ts_spec_out[0..n_emit-1]; returns n_emit (or <0 on error).
+fn ts_spec_verify(cur_tok, start_pos, n_draft)
+  if n_draft <= 0
+    rc = ts_forward_token(cur_tok, start_pos, 0 - 1)
+    if rc < 0
+      return rc
+    end
+    ts_spec_out[0] = rc
+    return 1
+  end
+  if n_draft > 6
+    n_draft = 6
+  end
+  m = 1 + n_draft
+  d = ts_st[9]
+  vocab = ts_st[15]
+  ts_ptoks[0] = cur_tok
+  i = 0
+  while i < n_draft
+    ts_ptoks[1 + i] = ts_spec_draft[i]
+    i = i + 1
+  end
+  sav_bs = ts_st[38]
+  sav_skip = ts_st[39]
+  ts_st[38] = m
+  ts_st[39] = 2
+  rc = ts_prefill_batch(m, start_pos)
+  ts_st[38] = sav_bs
+  ts_st[39] = sav_skip
+  if rc < 0
+    return rc
+  end
+  ts_st[55] = ts_st[55] + n_draft
+  ts_st[57] = ts_st[57] + 1
+  # Phase 4 (P4.1): Batch RMSNorm + single-stream lm_head across all m = 1 + n_draft positions
+  b_ok = 0
+  if ts_st[25] == 1
+    if (m * d) <= 65536
+      j = 0
+      while j < m
+        bo = j * d
+        i = 0
+        while i < d
+          ts_x[i] = ts_bx_get(bo + i)
+          i = i + 1
+        end
+        rc = ts_rmsnorm_abs(ts_g_off[1], ts_g_typ[1], d)
+        if rc < 0
+          return rc
+        end
+        i = 0
+        while i < d
+          ts_bx_n[bo + i] = ts_xb[i]
+          i = i + 1
+        end
+        j = j + 1
+      end
+      b_ok = ts_stream_lm_head_batch(vocab, d, m)
+    end
+  end
+  n_emit = 0
+  j = 0
+  done = 0
+  while done == 0
+    pred = 0 - 1
+    need_single = 0
+    if b_ok == 1
+      pred = ts_bh_id[j]
+      if pred < 0
+        return pred
+      end
+      # Exact rep_pen guard: penalizing newly accepted ts_spec_out[0..j-1] can only change
+      # argmax if the current winner itself is in ts_spec_out[0..j-1].
+      if ts_fcfg[6] > 1.0
+        if j > 0
+          si = 0
+          while si < j
+            if ts_spec_out[si] == pred
+              need_single = 1
+              si = j
+            else
+              si = si + 1
+            end
+          end
+        end
+      end
+      if need_single == 0
+        if j == 0
+          ts_st[21] = pred
+          ts_fcfg[3] = ts_bh_mx[0]
+          ts_fcfg[4] = 0.0
+          ts_fcfg[2] = 0.0
+        end
+      end
+    else
+      need_single = 1
+    end
+    if need_single == 1
+      bo = j * d
+      i = 0
+      while i < d
+        ts_x[i] = ts_bx_get(bo + i)
+        i = i + 1
+      end
+      rc = ts_rmsnorm_abs(ts_g_off[1], ts_g_typ[1], d)
+      if rc < 0
+        return rc
+      end
+      sav_rcnt = ts_st[59]
+      pushed = 0
+      if ts_fcfg[6] > 1.0
+        if j > 0
+          si = 0
+          while si < j
+            idx_r = (sav_rcnt + si) & 127
+            ts_rep_sav[si] = ts_rep_win[idx_r]
+            ts_rep_win[idx_r] = ts_spec_out[si]
+            si = si + 1
+          end
+          ts_st[59] = sav_rcnt + j
+          pushed = j
+        end
+      end
+      pred = ts_stream_lm_head(vocab, d, 0 - 1)
+      if pushed > 0
+        si = 0
+        while si < pushed
+          idx_r = (sav_rcnt + si) & 127
+          ts_rep_win[idx_r] = ts_rep_sav[si]
+          si = si + 1
+        end
+        ts_st[59] = sav_rcnt
+      end
+      if pred < 0
+        return pred
+      end
+    end
+    # Record the fed input token at start_pos + j as valid in KV history
+    kp = start_pos + j
+    if kp >= 0
+      if kp < 2048
+        ts_kv_toks[kp] = ts_ptoks[j]
+      end
+    end
+    ts_spec_out[n_emit] = pred
+    n_emit = n_emit + 1
+    if j < n_draft
+      if pred == ts_spec_draft[j]
+        ts_st[56] = ts_st[56] + 1
+        j = j + 1
+      else
+        done = 1
+      end
+    else
+      done = 1
+    end
+  end
+  if (start_pos + n_emit) <= 2048
+    ts_st[58] = start_pos + n_emit
+  end
+  return n_emit
+end
+
+# Phase 3 (P3.2): Prefix KV reuse match (returns longest p <= min(kv_prefix_len, n_tok-1))
+fn ts_kv_prefix_match(n_tok)
+  if ts_st[31] != 0
+    return 0
+  end
+  if n_tok <= 1
+    return 0
+  end
+  lim = ts_st[58]
+  if lim > (n_tok - 1)
+    lim = n_tok - 1
+  end
+  if lim > 2048
+    lim = 2048
+  end
+  p = 0
+  while p < lim
+    if ts_kv_toks[p] != ts_ptoks[p]
+      return p
+    end
+    p = p + 1
+  end
+  return p
+end
+
+fn ts_chunk_put_u64(off, val)
+  i = 0
+  while i < 8
+    u8_write(ts_chunk, off + i, (val >> (i * 8)) & 255)
+    i = i + 1
+  end
+  return off + 8
+end
+
+fn ts_chunk_get_u64(off)
+  v = 0
+  i = 7
+  while i >= 0
+    v = (v << 8) | u8_read(ts_chunk, off + i)
+    i = i - 1
+  end
+  return v
+end
+
+# Phase 3 (P3.2): Save active KV cache prefix [0..kv_len-1] to file at ts_pat[0..plen)
+fn ts_kv_save(plen, kv_len)
+  if plen <= 0
+    return 0 - 1
+  end
+  if kv_len <= 0
+    return 0 - 2
+  end
+  if kv_len > 2048
+    return 0 - 3
+  end
+  if ts_st[31] != 0
+    return 0 - 4
+  end
+  nl = ts_st[13]
+  ms = ts_st[20]
+  d = ts_st[9]
+  nh = ts_st[11]
+  nkv = ts_st[12]
+  if kv_len > ms
+    return 0 - 5
+  end
+  kv_dim = (d * nkv) / nh
+  kmode = ts_st[30]
+  ngrp = ts_st[53]
+  if ngrp < 1
+    ngrp = (kv_dim + 31) / 32
+  end
+  bps = kv_dim * 2
+  if kmode == 1
+    bps = kv_dim
+  end
+  if kmode == 2
+    bps = (kv_dim + 1) / 2
+  end
+  fd = file_open_wr(ts_pat, plen)
+  if fd < 0
+    return 0 - 6
+  end
+  # Invalidate ts_chunk window cache since ts_chunk is reused as I/O staging buffer
+  ts_st[2] = 0
+  ts_st[3] = 0
+  # Header: "JYKV" + 11 x u64 (96 bytes)
+  u8_write(ts_chunk, 0, 74)
+  u8_write(ts_chunk, 1, 89)
+  u8_write(ts_chunk, 2, 75)
+  u8_write(ts_chunk, 3, 86)
+  u8_write(ts_chunk, 4, 1)
+  u8_write(ts_chunk, 5, 0)
+  u8_write(ts_chunk, 6, 0)
+  u8_write(ts_chunk, 7, 0)
+  hp = 8
+  hp = ts_chunk_put_u64(hp, ts_st[1])
+  hp = ts_chunk_put_u64(hp, nl)
+  hp = ts_chunk_put_u64(hp, d)
+  hp = ts_chunk_put_u64(hp, nh)
+  hp = ts_chunk_put_u64(hp, nkv)
+  hp = ts_chunk_put_u64(hp, kv_dim)
+  hp = ts_chunk_put_u64(hp, kmode)
+  hp = ts_chunk_put_u64(hp, ngrp)
+  hp = ts_chunk_put_u64(hp, kv_len)
+  hp = ts_chunk_put_u64(hp, bps)
+  hp = ts_chunk_put_u64(hp, ms)
+  if file_write_at(ts_chunk, fd, 0, hp) != hp
+    ts_st[2] = 0
+    ts_st[3] = 0
+    tmp = file_close(fd)
+    return 0 - 7
+  end
+  foff = hp
+  cpos = 0
+  # Write kv_toks[0..kv_len-1]
+  t = 0
+  while t < kv_len
+    cpos = ts_chunk_put_u64(cpos, ts_kv_toks[t])
+    if cpos >= 130000
+      if file_write_at(ts_chunk, fd, foff, cpos) != cpos
+        tmp = file_close(fd)
+        return 0 - 7
+      end
+      foff = foff + cpos
+      cpos = 0
+    end
+    t = t + 1
+  end
+  if cpos > 0
+    if file_write_at(ts_chunk, fd, foff, cpos) != cpos
+      tmp = file_close(fd)
+      return 0 - 7
+    end
+    foff = foff + cpos
+    cpos = 0
+  end
+  # Write active K bytes, V bytes, and optional grouped scales (exact f64 bits) per layer
+  l = 0
+  while l < nl
+    row_b = kv_len * bps
+    base_b = (l * ms) * bps
+    i = 0
+    while i < row_b
+      u8_write(ts_chunk, cpos, ts_kv_u8_get_k(base_b + i))
+      cpos = cpos + 1
+      if cpos >= 130000
+        if file_write_at(ts_chunk, fd, foff, cpos) != cpos
+          tmp = file_close(fd)
+          return 0 - 7
+        end
+        foff = foff + cpos
+        cpos = 0
+      end
+      i = i + 1
+    end
+    i = 0
+    while i < row_b
+      u8_write(ts_chunk, cpos, ts_kv_u8_get_v(base_b + i))
+      cpos = cpos + 1
+      if cpos >= 130000
+        if file_write_at(ts_chunk, fd, foff, cpos) != cpos
+          tmp = file_close(fd)
+          return 0 - 7
+        end
+        foff = foff + cpos
+        cpos = 0
+      end
+      i = i + 1
+    end
+    if kmode > 0
+      sc_n = kv_len * ngrp
+      base_s = (l * ms) * ngrp
+      i = 0
+      while i < sc_n
+        cpos = ts_chunk_put_u64(cpos, f64_bits(ts_kv_sc_get_k(base_s + i)))
+        cpos = ts_chunk_put_u64(cpos, f64_bits(ts_kv_sc_get_v(base_s + i)))
+        if cpos >= 130000
+          if file_write_at(ts_chunk, fd, foff, cpos) != cpos
+            tmp = file_close(fd)
+            return 0 - 7
+          end
+          foff = foff + cpos
+          cpos = 0
+        end
+        i = i + 1
+      end
+    end
+    l = l + 1
+  end
+  if cpos > 0
+    if file_write_at(ts_chunk, fd, foff, cpos) != cpos
+      tmp = file_close(fd)
+      return 0 - 7
+    end
+    foff = foff + cpos
+  end
+  tmp = file_close(fd)
+  ts_st[2] = 0
+  ts_st[3] = 0
+  return foff
+end
+
+# Phase 3 (P3.2): Load & verify active KV cache prefix from file at ts_pat[0..plen)
+fn ts_kv_load(plen)
+  if plen <= 0
+    return 0 - 1
+  end
+  if ts_st[31] != 0
+    return 0 - 4
+  end
+  fd = file_open(ts_pat, plen)
+  if fd < 0
+    return 0 - 6
+  end
+  # Invalidate ts_chunk window cache since ts_chunk is reused as I/O staging buffer
+  ts_st[2] = 0
+  ts_st[3] = 0
+  if file_read_at(ts_chunk, fd, 0, 96) != 96
+    ts_st[2] = 0
+    ts_st[3] = 0
+    tmp = file_close(fd)
+    return 0 - 7
+  end
+  if u8_read(ts_chunk, 0) != 74
+    ts_st[2] = 0
+    ts_st[3] = 0
+    tmp = file_close(fd)
+    return 0 - 8
+  end
+  if u8_read(ts_chunk, 1) != 89
+    tmp = file_close(fd)
+    return 0 - 8
+  end
+  if u8_read(ts_chunk, 2) != 75
+    tmp = file_close(fd)
+    return 0 - 8
+  end
+  if u8_read(ts_chunk, 3) != 86
+    tmp = file_close(fd)
+    return 0 - 8
+  end
+  if u8_read(ts_chunk, 4) != 1
+    tmp = file_close(fd)
+    return 0 - 8
+  end
+  f_sz = ts_chunk_get_u64(8)
+  f_nl = ts_chunk_get_u64(16)
+  f_d = ts_chunk_get_u64(24)
+  f_nh = ts_chunk_get_u64(32)
+  f_nkv = ts_chunk_get_u64(40)
+  f_kvd = ts_chunk_get_u64(48)
+  f_km = ts_chunk_get_u64(56)
+  f_ng = ts_chunk_get_u64(64)
+  f_len = ts_chunk_get_u64(72)
+  f_bps = ts_chunk_get_u64(80)
+  nl = ts_st[13]
+  ms = ts_st[20]
+  d = ts_st[9]
+  nh = ts_st[11]
+  nkv = ts_st[12]
+  kv_dim = (d * nkv) / nh
+  kmode = ts_st[30]
+  ngrp = ts_st[53]
+  if ngrp < 1
+    ngrp = (kv_dim + 31) / 32
+  end
+  if f_sz != ts_st[1]
+    tmp = file_close(fd)
+    return 0 - 9
+  end
+  if f_nl != nl
+    tmp = file_close(fd)
+    return 0 - 9
+  end
+  if f_d != d
+    tmp = file_close(fd)
+    return 0 - 9
+  end
+  if f_nh != nh
+    tmp = file_close(fd)
+    return 0 - 9
+  end
+  if f_nkv != nkv
+    tmp = file_close(fd)
+    return 0 - 9
+  end
+  if f_kvd != kv_dim
+    tmp = file_close(fd)
+    return 0 - 9
+  end
+  if f_km != kmode
+    tmp = file_close(fd)
+    return 0 - 9
+  end
+  if f_ng != ngrp
+    tmp = file_close(fd)
+    return 0 - 9
+  end
+  if f_len <= 0
+    tmp = file_close(fd)
+    return 0 - 9
+  end
+  if f_len > ms
+    tmp = file_close(fd)
+    return 0 - 9
+  end
+  if f_len > 2048
+    tmp = file_close(fd)
+    return 0 - 9
+  end
+  foff = 96
+  # Read kv_toks[0..f_len-1]
+  tk_b = f_len * 8
+  if file_read_at(ts_chunk, fd, foff, tk_b) != tk_b
+    tmp = file_close(fd)
+    return 0 - 7
+  end
+  t = 0
+  while t < f_len
+    ts_kv_toks[t] = ts_chunk_get_u64(t * 8)
+    t = t + 1
+  end
+  foff = foff + tk_b
+  # Read active K, V, scales per layer
+  l = 0
+  while l < nl
+    row_b = f_len * f_bps
+    base_b = (l * ms) * f_bps
+    rem = row_b
+    dst = 0
+    while rem > 0
+      ch = rem
+      if ch > 130000
+        ch = 130000
+      end
+      if file_read_at(ts_chunk, fd, foff, ch) != ch
+        tmp = file_close(fd)
+        return 0 - 7
+      end
+      i = 0
+      while i < ch
+        tmp = ts_kv_u8_set_k(base_b + dst + i, u8_read(ts_chunk, i))
+        i = i + 1
+      end
+      dst = dst + ch
+      foff = foff + ch
+      rem = rem - ch
+    end
+    rem = row_b
+    dst = 0
+    while rem > 0
+      ch = rem
+      if ch > 130000
+        ch = 130000
+      end
+      if file_read_at(ts_chunk, fd, foff, ch) != ch
+        tmp = file_close(fd)
+        return 0 - 7
+      end
+      i = 0
+      while i < ch
+        tmp = ts_kv_u8_set_v(base_b + dst + i, u8_read(ts_chunk, i))
+        i = i + 1
+      end
+      dst = dst + ch
+      foff = foff + ch
+      rem = rem - ch
+    end
+    if kmode > 0
+      sc_n = f_len * ngrp
+      base_s = (l * ms) * ngrp
+      s_done = 0
+      while s_done < sc_n
+        sn_ch = sc_n - s_done
+        if sn_ch > 8000
+          sn_ch = 8000
+        end
+        nb = sn_ch * 16
+        if file_read_at(ts_chunk, fd, foff, nb) != nb
+          tmp = file_close(fd)
+          return 0 - 7
+        end
+        i = 0
+        while i < sn_ch
+          tmp = ts_kv_sc_set_k(base_s + s_done + i, bits_f64(ts_chunk_get_u64(i * 16)))
+          tmp = ts_kv_sc_set_v(base_s + s_done + i, bits_f64(ts_chunk_get_u64(i * 16 + 8)))
+          i = i + 1
+        end
+        s_done = s_done + sn_ch
+        foff = foff + nb
+      end
+    end
+    l = l + 1
+  end
+  tmp = file_close(fd)
+  ts_st[2] = 0
+  ts_st[3] = 0
+  ts_st[58] = f_len
+  return f_len
 end
 
 # Wave 9: Deterministic xorshift64* PRNG + top-K/top-P/temperature sampler over ts_top_id/val[0..tk-1]
@@ -5130,8 +6628,64 @@ fn ts_sample_top(temp, top_k, top_p)
   return ts_top_id[keep - 1]
 end
 
-# Wave 9: Zero-copy GGUF tokenizer.ggml.tokens loader + greedy longest-match encoder + UTF-8 decoder
+# Wave 9: Zero-copy GGUF tokenizer.ggml.tokens loader + O(1) (b0,b1) bucket index + GPT-2 bytes_to_unicode()
+# Bucket head/next and vb1 store (tid + 1) so zero-initialized BSS means empty (0-cost init!).
 pack8 ts_tok_c0[262144]
+array ts_vb_head[65536]
+array ts_vb_next[262144]
+array ts_vb1_id[256]
+pack8 ts_gpt2_len[256]
+pack8 ts_gpt2_b0[256]
+pack8 ts_gpt2_b1[256]
+array ts_inv_gpt2[256]
+pack8 ts_enc_g[2048]
+
+fn ts_gpt2_init()
+  n = 0
+  b = 0
+  while b < 256
+    direct = 0
+    if b >= 33
+      if b <= 126
+        direct = 1
+      end
+    end
+    if b >= 161
+      if b <= 172
+        direct = 1
+      end
+    end
+    if b >= 174
+      direct = 1
+    end
+    if direct == 1
+      cp = b
+    else
+      cp = 256 + n
+      n = n + 1
+    end
+    if cp < 128
+      u8_write(ts_gpt2_len, b, 1)
+      u8_write(ts_gpt2_b0, b, cp)
+      u8_write(ts_gpt2_b1, b, 0)
+    else
+      c0 = 0xC0 | (cp >> 6)
+      c1 = 0x80 | (cp & 63)
+      u8_write(ts_gpt2_len, b, 2)
+      u8_write(ts_gpt2_b0, b, c0)
+      u8_write(ts_gpt2_b1, b, c1)
+      idx = ((c0 - 0xC2) << 6) | (c1 - 128)
+      if idx >= 0
+        if idx < 256
+          ts_inv_gpt2[idx] = b + 1
+        end
+      end
+    end
+    b = b + 1
+  end
+  return 0
+end
+
 fn ts_load_vocab()
   if ts_st[35] == 1
     return ts_st[37]
@@ -5147,6 +6701,9 @@ fn ts_load_vocab()
   if cnt > 262144
     cnt = 262144
   end
+  tmp = ts_gpt2_init()
+  has_g_sp = 0
+  has_g_c4 = 0
   i = 0
   while i < cnt
     if pos + 8 > ts_st[1]
@@ -5163,9 +6720,37 @@ fn ts_load_vocab()
           ts_tok_off[i] = pos
           ts_tok_len[i] = sl
           if sl > 0
-            u8_write(ts_tok_c0, i, ts_u8(pos))
+            c0 = ts_u8(pos)
+            u8_write(ts_tok_c0, i, c0)
+            if sl == 1
+              if ts_vb1_id[c0] == 0
+                ts_vb1_id[c0] = i + 1
+              end
+              ts_vb_next[i] = 0
+            else
+              c1 = ts_u8(pos + 1)
+              bk = (c0 << 8) | c1
+              ts_vb_next[i] = ts_vb_head[bk]
+              ts_vb_head[bk] = i + 1
+              if c0 == 0xC4
+                if c1 == 0xA0
+                  has_g_sp = 1
+                end
+              end
+              if sl == 2
+                if c0 == 0xC3
+                  if c1 == 0x84
+                    has_g_c4 = 1
+                  end
+                  if c1 == 0x83
+                    has_g_c4 = 1
+                  end
+                end
+              end
+            end
           else
             u8_write(ts_tok_c0, i, 0)
+            ts_vb_next[i] = 0
           end
           pos = pos + sl
           i = i + 1
@@ -5175,13 +6760,25 @@ fn ts_load_vocab()
   end
   ts_st[37] = cnt
   ts_st[35] = 1
-  # Auto-detect chat template from special tokens: 1=ChatML, 2=Llama3, 3=OLMoE, 0=plain
+  if has_g_sp == 1
+    if has_g_c4 == 1
+      ts_st[52] = 1
+    else
+      ts_st[52] = 0
+    end
+  else
+    ts_st[52] = 0
+  end
+  # Auto-detect chat template from special tokens: 1=ChatML, 2=Llama3, 3=OLMoE, 4=DeepSeek-R1, 5=Mistral, 0=plain
   has_im = 0
   has_lh = 0
   has_ou = 0
+  has_ds = 0
+  has_mi = 0
   i = 0
   while i < cnt
-    if u8_read(ts_tok_c0, i) == 60
+    c0 = u8_read(ts_tok_c0, i)
+    if c0 == 60
       tl = ts_tok_len[i]
       if tl == 12
         to = ts_tok_off[i]
@@ -5198,6 +6795,31 @@ fn ts_load_vocab()
         end
         if ok == 1
           has_im = 1
+        end
+        # Check DeepSeek-R1 <｜User｜> (UTF-8: 60 239 189 156 U s e r 239 189 156 62)
+        if ok == 0
+          u8_write(ts_pat, 0, 60)
+          u8_write(ts_pat, 1, 239)
+          u8_write(ts_pat, 2, 189)
+          u8_write(ts_pat, 3, 156)
+          str_put(ts_pat, 4, "User")
+          u8_write(ts_pat, 8, 239)
+          u8_write(ts_pat, 9, 189)
+          u8_write(ts_pat, 10, 156)
+          u8_write(ts_pat, 11, 62)
+          ok2 = 1
+          j = 0
+          while j < 12
+            if ts_u8(to + j) != u8_read(ts_pat, j)
+              ok2 = 0
+              j = 12
+            else
+              j = j + 1
+            end
+          end
+          if ok2 == 1
+            has_ds = 1
+          end
         end
       end
       if tl == 19
@@ -5235,6 +6857,25 @@ fn ts_load_vocab()
         end
       end
     end
+    if c0 == 91
+      if ts_tok_len[i] == 6
+        to = ts_tok_off[i]
+        str_put(ts_pat, 0, "[INST]")
+        ok = 1
+        j = 0
+        while j < 6
+          if ts_u8(to + j) != u8_read(ts_pat, j)
+            ok = 0
+            j = 6
+          else
+            j = j + 1
+          end
+        end
+        if ok == 1
+          has_mi = 1
+        end
+      end
+    end
     i = i + 1
   end
   if has_im == 1
@@ -5243,13 +6884,21 @@ fn ts_load_vocab()
     if has_lh == 1
       ts_st[46] = 2
     else
-      if has_ou == 1
-        ts_st[46] = 3
+      if has_ds == 1
+        ts_st[46] = 4
       else
-        if ts_st[51] == 1
+        if has_ou == 1
           ts_st[46] = 3
         else
-          ts_st[46] = 0
+          if ts_st[51] == 1
+            ts_st[46] = 3
+          else
+            if has_mi == 1
+              ts_st[46] = 5
+            else
+              ts_st[46] = 0
+            end
+          end
         end
       end
     end
@@ -5257,9 +6906,30 @@ fn ts_load_vocab()
   return cnt
 end
 
-# Encode prompt bytes from ts_enc_in[0..plen) -> ts_ptoks[0..n) using greedy longest-match over GGUF vocab
-# Also handles GPT-2/Qwen 'Ġ' (0xC4 0xA0) and SentencePiece '▁' (0xE2 0x96 0x81) for ASCII space!
+# Encode prompt bytes from ts_enc_in[0..plen) -> ts_ptoks[0..n) using O(1) bucket greedy longest-match
 pack8 ts_enc_in[1024]
+fn ts_match_raw_at(tid, src_off, glen)
+  tl = ts_tok_len[tid]
+  if tl <= 0
+    return 0
+  end
+  if tl > 64
+    return 0
+  end
+  if src_off + tl > glen
+    return 0
+  end
+  to = ts_tok_off[tid]
+  ti = 0
+  while ti < tl
+    if ts_u8(to + ti) != u8_read(ts_enc_g, src_off + ti)
+      return 0
+    end
+    ti = ti + 1
+  end
+  return tl
+end
+
 fn ts_match_tok_at(tid, src_off, plen)
   tl = ts_tok_len[tid]
   if tl <= 0
@@ -5355,12 +7025,21 @@ fn ts_find_pat_tok(plen)
   if nv <= 0
     return 0 - 1
   end
-  tid = 0
-  while tid < nv
+  if plen <= 0
+    return 0 - 1
+  end
+  b0 = u8_read(ts_pat, 0)
+  if plen == 1
+    return ts_vb1_id[b0] - 1
+  end
+  b1 = u8_read(ts_pat, 1)
+  h = ts_vb_head[(b0 << 8) | b1]
+  while h > 0
+    tid = h - 1
     if ts_tok_len[tid] == plen
       to = ts_tok_off[tid]
       ok = 1
-      j = 0
+      j = 2
       while j < plen
         if ts_u8(to + j) != u8_read(ts_pat, j)
           ok = 0
@@ -5373,7 +7052,7 @@ fn ts_find_pat_tok(plen)
         return tid
       end
     end
-    tid = tid + 1
+    h = ts_vb_next[tid]
   end
   return 0 - 1
 end
@@ -5384,6 +7063,68 @@ fn ts_encode_append(out_nt, src_off, src_len)
     return out_nt
   end
   nt = out_nt
+  if ts_st[52] == 1
+    # GPT-2 byte-level BPE: map all raw UTF-8 bytes via bytes_to_unicode(), then O(1) bucket match
+    glen = 0
+    si = 0
+    while si < src_len
+      rb = u8_read(ts_enc_in, src_off + si)
+      bl = u8_read(ts_gpt2_len, rb)
+      if glen + bl > 2048
+        si = src_len
+      else
+        u8_write(ts_enc_g, glen, u8_read(ts_gpt2_b0, rb))
+        if bl == 2
+          u8_write(ts_enc_g, glen + 1, u8_read(ts_gpt2_b1, rb))
+        end
+        glen = glen + bl
+        si = si + 1
+      end
+    end
+    pos = 0
+    while pos < glen
+      if nt >= 2048
+        return nt
+      end
+      best_id = 0 - 1
+      best_len = 0
+      b0 = u8_read(ts_enc_g, pos)
+      if (pos + 1) < glen
+        b1 = u8_read(ts_enc_g, pos + 1)
+        h = ts_vb_head[(b0 << 8) | b1]
+        while h > 0
+          tid = h - 1
+          tl = ts_tok_len[tid]
+          if tl > best_len
+            if tl <= 64
+              ml = ts_match_raw_at(tid, pos, glen)
+              if ml > best_len
+                best_len = ml
+                best_id = tid
+              end
+            end
+          end
+          h = ts_vb_next[tid]
+        end
+      end
+      if best_len == 0
+        id1 = ts_vb1_id[b0] - 1
+        if id1 >= 0
+          best_id = id1
+          best_len = 1
+        end
+      end
+      if best_len > 0
+        ts_ptoks[nt] = best_id
+        nt = nt + 1
+        pos = pos + best_len
+      else
+        pos = pos + 1
+      end
+    end
+    return nt
+  end
+  # Legacy/mixed vocab (e.g. SentencePiece '▁' + optional 'Ġ'/'Ċ') with O(1) bucket scan
   pos = src_off
   end_p = src_off + src_len
   while pos < end_p
@@ -5393,40 +7134,71 @@ fn ts_encode_append(out_nt, src_off, src_len)
     best_id = 0 - 1
     best_len = 0
     b0 = u8_read(ts_enc_in, pos)
-    tid = 0
-    while tid < nv
-      tl = ts_tok_len[tid]
-      if tl > 0
-        if tl <= 48
-          c0 = u8_read(ts_tok_c0, tid)
-          ok0 = 0
-          if c0 == b0
-            ok0 = 1
-          else
-            if b0 == 32
-              if c0 == 0xC4
-                ok0 = 1
-              end
-              if c0 == 0xE2
-                ok0 = 1
-              end
-            end
-            if b0 == 10
-              if c0 == 0xC4
-                ok0 = 1
-              end
-            end
-          end
-          if ok0 == 1
-            ml = ts_match_tok_at(tid, pos, end_p)
-            if ml > best_len
-              best_len = ml
-              best_id = tid
-            end
+    if (pos + 1) < end_p
+      b1 = u8_read(ts_enc_in, pos + 1)
+      h = ts_vb_head[(b0 << 8) | b1]
+      while h > 0
+        tid = h - 1
+        tl = ts_tok_len[tid]
+        if tl <= 64
+          ml = ts_match_tok_at(tid, pos, end_p)
+          if ml > best_len
+            best_len = ml
+            best_id = tid
           end
         end
+        h = ts_vb_next[tid]
       end
-      tid = tid + 1
+    end
+    if b0 == 32
+      h = ts_vb_head[(0xC4 << 8) | 0xA0]
+      while h > 0
+        tid = h - 1
+        tl = ts_tok_len[tid]
+        if tl <= 64
+          ml = ts_match_tok_at(tid, pos, end_p)
+          if ml > best_len
+            best_len = ml
+            best_id = tid
+          end
+        end
+        h = ts_vb_next[tid]
+      end
+      h = ts_vb_head[(0xE2 << 8) | 0x96]
+      while h > 0
+        tid = h - 1
+        tl = ts_tok_len[tid]
+        if tl <= 64
+          ml = ts_match_tok_at(tid, pos, end_p)
+          if ml > best_len
+            best_len = ml
+            best_id = tid
+          end
+        end
+        h = ts_vb_next[tid]
+      end
+    end
+    if b0 == 10
+      h = ts_vb_head[(0xC4 << 8) | 0x8A]
+      while h > 0
+        tid = h - 1
+        tl = ts_tok_len[tid]
+        if tl <= 64
+          ml = ts_match_tok_at(tid, pos, end_p)
+          if ml > best_len
+            best_len = ml
+            best_id = tid
+          end
+        end
+        h = ts_vb_next[tid]
+      end
+    end
+    if best_len == 0
+      id1 = ts_vb1_id[b0] - 1
+      if id1 >= 0
+        best_id = id1
+        best_len = 1
+      end
     end
     if best_len > 0
       ts_ptoks[nt] = best_id
@@ -5450,7 +7222,7 @@ fn ts_encode_prompt(plen, add_bos)
   return ts_encode_append(nt, 0, plen)
 end
 
-# Write decoded token bytes to ts_tok_tmp (converting GPT-2 'Ġ', 'Ċ', and SP '▁'); returns byte len
+# Write decoded token bytes to ts_tok_tmp (full GPT-2 inverse byte map + legacy 'Ġ'/'Ċ'/'▁'); returns byte len
 fn ts_decode_tok_bytes(tid)
   if ts_st[35] != 1
     tmp = ts_load_vocab()
@@ -5471,6 +7243,37 @@ fn ts_decode_tok_bytes(tid)
   end
   i = 0
   ol = 0
+  if ts_st[52] == 1
+    while i < tl
+      cb = ts_u8(to + i)
+      mapped = 0
+      if cb >= 0xC2
+        if cb <= 0xC5
+          if (i + 1) < tl
+            cb2 = ts_u8(to + i + 1)
+            if cb2 >= 0x80
+              if cb2 <= 0xBF
+                idx = ((cb - 0xC2) << 6) | (cb2 - 128)
+                ob = ts_inv_gpt2[idx] - 1
+                if ob >= 0
+                  u8_write(ts_tok_tmp, ol, ob)
+                  ol = ol + 1
+                  i = i + 2
+                  mapped = 1
+                end
+              end
+            end
+          end
+        end
+      end
+      if mapped == 0
+        u8_write(ts_tok_tmp, ol, cb)
+        ol = ol + 1
+        i = i + 1
+      end
+    end
+    return ol
+  end
   while i < tl
     cb = ts_u8(to + i)
     if cb == 0xC4
@@ -5540,6 +7343,7 @@ fn ts_close()
   tmp = mm_free(ts_bx_mm)
   ts_st[45] = 0
   ts_st[47] = 0
+  tmp = file_prefetch_sync()
   if ts_st[25] == 1
     rc = file_mmap_close(ts_mmap_meta)
     ts_st[25] = 0
