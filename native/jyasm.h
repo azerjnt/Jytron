@@ -334,7 +334,9 @@ static inline uint32_t ja_add4s(int d, int n, int m) { return 0x4EA08400U | ((ui
 static inline uint32_t ja_addv_4s(int d, int n) { return 0x4EB1B800U | ((uint32_t)n << 5) | (uint32_t)d; }
 static inline uint32_t ja_smull_8h(int d, int n, int m) { return 0x0E20C000U | ((uint32_t)m << 16) | ((uint32_t)n << 5) | (uint32_t)d; }
 static inline uint32_t ja_smull2_8h(int d, int n, int m) { return 0x4E20C000U | ((uint32_t)m << 16) | ((uint32_t)n << 5) | (uint32_t)d; }
+static inline uint32_t ja_saddlp_8h(int d, int n) { return 0x4E202800U | ((uint32_t)n << 5) | (uint32_t)d; }
 static inline uint32_t ja_saddlp_4s(int d, int n) { return 0x4E602800U | ((uint32_t)n << 5) | (uint32_t)d; }
+static inline uint32_t ja_tbl_16b(int d, int n, int m) { return 0x4E000000U | ((uint32_t)m << 16) | ((uint32_t)n << 5) | (uint32_t)d; }
 static inline uint32_t ja_and_16b(int d, int n, int m) { return 0x4E201C00U | ((uint32_t)m << 16) | ((uint32_t)n << 5) | (uint32_t)d; }
 static inline uint32_t ja_orr_16b(int d, int n, int m) { return 0x4EA01C00U | ((uint32_t)m << 16) | ((uint32_t)n << 5) | (uint32_t)d; }
 static inline uint32_t ja_sub_16b(int d, int n, int m) { return 0x6E208400U | ((uint32_t)m << 16) | ((uint32_t)n << 5) | (uint32_t)d; }

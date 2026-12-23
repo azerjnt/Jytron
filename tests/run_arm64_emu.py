@@ -31,10 +31,12 @@ class LinuxAArch64Emu(arm64_emu.AArch64Emu):
         max_steps: int = 200_000_000,
     ):
         super().__init__(path, cwd=cwd, max_steps=max_steps)
-        args = argv if argv is not None else [path]
-        # Write NUL-terminated argv strings near the top of stack, then build
-        # 16-byte-aligned [argc, ptr0, ptr1, ..., 0, 0] frame below them.
-        sp = self.x[31]
+        self._base_sp = self.x[31]
+        self._args = list(argv) if argv is not None else [path]
+        self._build_linux_stack(self._args, None)
+
+    def _build_linux_stack(self, args: list[str], hwcap: int | None):
+        sp = self._base_sp
         ptrs: list[int] = []
         for s in reversed(args):
             raw = s.encode("utf-8") + b"\x00"
@@ -43,12 +45,19 @@ class LinuxAArch64Emu(arm64_emu.AArch64Emu):
             ptrs.append(sp)
         ptrs.reverse()
         sp &= ~0xF
-        words = [len(args)] + ptrs + [0, 0]
+        if hwcap is None:
+            words = [len(args)] + ptrs + [0, 0]
+        else:
+            words = [len(args)] + ptrs + [0, 0, 16, hwcap & MASK64, 0, 0]
         frame_sz = len(words) * 8
         sp -= frame_sz
         sp &= ~0xF
         self.mem.write_bytes(sp, struct.pack(f"<{len(words)}Q", *words))
         self.x[31] = sp
+
+    def set_auxv_hwcap(self, hwcap: int, forbid_sdot: bool = False):
+        self.forbid_sdot = forbid_sdot
+        self._build_linux_stack(self._args, hwcap)
 
     def _syscall(self) -> bool:
         nr = arm64_emu.s64(self._gx(8))

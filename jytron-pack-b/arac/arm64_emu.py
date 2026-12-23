@@ -1323,15 +1323,17 @@ class AArch64Emu:
             pass
         if (w & 0xFFE00000) == 0x4E809400:  # handled earlier
             pass
-        if (w & 0xFFC00000) == 0xB9400000:  # LDR W [Xn, #uimm*4]
+        if (w & 0xFFC00000) == 0xB9400000:  # LDR W [Xn|SP, #uimm*4]
             rt, rn = w & 0x1F, (w >> 5) & 0x1F
             off = ((w >> 10) & 0xFFF) * 4
-            self._sx(rt, self.mem.read_u32(self._gx(rn) + off))
+            base = (self.x[31] & MASK64) if rn == 31 else self._gx(rn)
+            self._sx(rt, self.mem.read_u32(base + off))
             return
-        if (w & 0xFFC00000) == 0xB9000000:  # STR W [Xn, #uimm*4]
+        if (w & 0xFFC00000) == 0xB9000000:  # STR W [Xn|SP, #uimm*4]
             rt, rn = w & 0x1F, (w >> 5) & 0x1F
             off = ((w >> 10) & 0xFFF) * 4
-            self.mem.write_u32(self._gx(rn) + off, self._gx(rt) & MASK32)
+            base = (self.x[31] & MASK64) if rn == 31 else self._gx(rn)
+            self.mem.write_u32(base + off, self._gx(rt) & MASK32)
             return
         if (w & 0xFFE0FC00) == 0x1E201800:  # fdiv sd, sn, sm
             rd, rn, rm = w & 0x1F, (w >> 5) & 0x1F, (w >> 16) & 0x1F

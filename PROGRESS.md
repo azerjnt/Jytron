@@ -188,6 +188,55 @@
   - **Self-hosted Wave 8 `jytronc_s1.elf` on real phone (job `e92c86fb`, `S1_PHONE_OK`):** `611,452 B` (`sha256=f6a677b1...`) compiled `w8_smoke.jy` -> `12,289 B` in `22.2 ms`, output **`[3, 64, 0, 512, 262144, 0, 0, 0, 0]`**; also compiled `w7/jytronc.jy` in `270.7 ms` -> `459,868 B`.
 - **Verification:** `make -C native && make -C kutup` (0 warnings, `-Werror`), `jytron 2.1.0` / `jytronc 2.1.0`, `python3 -m unittest discover -s tests -v` -> **`37/37 OK` (`52.865 s`)**.
 
+## Wave 9 / 9b / 9c — All 14 GGUF Quant Types, Real HF `Q4_0`/`Q2_K`/`Q3_K_M`/`IQ4_XS`/`Qwen2.5-0.5B` Phone Benchmarks, Batch Prefill & INT8 KV
+- **14 GGUF quant types (`native/{jytron.c,jytronc.h,jyasm.h}`, `lib/transformer_stream.jy`, `examples/jytron_llm.jy`):**
+  - Added vectorized `quality("fast")` mmap matvec modes `7..14`: `Q4_0(2)`, `Q2_K(10)`, `Q3_K(11)`, `IQ4_XS(23)`, `IQ4_NL(20)`, `Q4_1(3)`, `Q5_1(7)`, `Q5_K(13)` (with ARMv8.0 `SMULL` fallback alongside `SDOT.4s`, `v8_vs_sdot=0` local parity).
+  - Hardened `ts_open_gguf`: fail-fast `-11` on unsupported weight types (including `output_norm`), removed unused `vkvd` div-by-zero, guarded `vd>0`/`vcols>0`, fixed GPT-2 newline decoding (`Ċ` UTF-8 `0xC4 0x8A`, previously mistyped as `0xC5 0x8A` — fixed locally after phone run).
+  - Added batched prefill (`--batch`), INT8 KV cache (`--kv-mode int8`), raw/chat prompting (`--prompt`, `--chat`, `--text`, `--temp`), MoE GGUF support (`tests/test_wave9.py`).
+- **Real 8-core `aarch64` phone (`bq-uni-termux`, `jytron_llm_w9c.elf`, `651,757 B`, `sha256=16f67de297fad911405a529bfdbc98af35b907276859dc6532bc463f711fd7df`, `4T ev=1`):**
+  - Note: 5/15 base64 chunks (`2,4,9,10,12`) had transcription errors on upload (`09cfbf85`), pinpointed to 6 × 300B slices (`chk5.py`), patched (`fix6.py` `9bbadd35`, `15/15 OK`), then assembled & verified (`929ac979`, `exit_code=0`).
+  - **8/8 real HF models, 4-step positional (`929ac979`, `rss=8.3–9.4 MB`):**
+    | Model | `wall_ms` | `fwd_ms` | `rss_mb` | `top5` |
+    |---|---|---|---|---|
+    | `SmolLM2-135M-Q4_K_M` (`105.45 MB`) | `2641.3` | `2499.31` | `8.4` | `[588,253,441,2385,18948]` |
+    | `SmolLM2-135M-f16` (`270.89 MB`) | `3007.5` | `2852.97` | `8.5` | `[550,1532,2240,701,1679]` |
+    | `SmolLM2-135M-Q4_0` (`91.9 MB`) | `2465.9` | `2350.88` | `8.4` | `[768,550,805,582,701]` |
+    | `SmolLM2-135M-Q2_K` (`88.2 MB`) | `2403.6` | `2286.14` | `8.3` | `[506,314,416,523,553]` |
+    | `SmolLM2-135M-Q3_K_M` (`93.5 MB`) | `2558.0` | `2443.01` | `8.3` | `[768,701,1450,550,805]` |
+    | `SmolLM2-135M-IQ4_XS` (`90.9 MB`) | `2398.3` | `2299.38` | `8.3` | `[253,588,18948,441,1535]` |
+    | `SmolLM2-360M-Q8_0` (`386.41 MB`) | `3819.2` | `3724.29` | `9.4` | `[2,9690,4093,199,4]` |
+    | `Qwen2.5-0.5B-Instruct-Q4_0` (`353.0 MB`, `151936` vocab, `24L`) | `5238.9` | `4989.41` | `8.3` | `[374,15946,481,323,10236]` |
+  - **Batch prefill, INT8 KV & Chat (`e0940be4`, `exit_code=0`, `6.1–11.7 MB` RSS):**
+    - `135M-Q4_K_M`: `B1_FP16` `2934.8 ms` (`tok=7042`) -> `B8_FP16` `2310.6 ms` (`1.27×`, `tok=7042`); `B8_INT8` (`max_seq=2048`, `rss=6.1 MB`) `"Paris.\n\nParis is the capital"`; `CHAT` (`"User: ... Assistant:"` wrapper vs ChatML) returned `<|im_end|>`.
+    - `Qwen2.5-0.5B-Instruct-Q4_0`: `B1_FP16` `5629.2 ms` (`tok=12095`, `10.0 MB`) -> `B8_FP16` `4645.9 ms` (`1.21×`, `tok=12095`, `8.9 MB`); `B8_INT8` (`10.3 MB`) `"Paris. The capital of the"`; **`CHATRAW` (ChatML `<|im_start|>`, 21 prompt tok, `11.7 MB` RSS, `wall=27,119.9 ms`, `prefill=16,847.90 ms`, `decode=10,040.61 ms`) -> `"The capital of France is Paris.<|im_end|>"`**.
+  - **7/7 SmolLM2 `"The capital of France is"` (`--batch 8 --kv-mode int8 --temp 0.0`, `8b5b1fa7`, `FREQS=1.54–1.61 GHz`, `5.8–11.6 MB` RSS):** ALL 7 produced `"Paris"`: `f16` (`8.2 MB`, `Paris.\n\nParis is`), `Q4_K_M` (`6.0 MB`, `Paris.\n\nParis is`), `Q4_0` (`6.0 MB`, `Paris.\n\nParis is`), `Q2_K` (`6.0 MB`, `Paris.\n\nParis.`), `Q3_K_M` (`6.0 MB`, `Paris.\n\nThe capital`), `IQ4_XS` (`5.8 MB`, `Paris.\n\nParis is`), `360M_Q8_0` (`11.6 MB`, `Paris.\nThe capital of`).
+  - **Back-to-back `w9` vs `w9c` A/B (`df758928`, zero regression):** `135M_Q4_K_M` `22,204.3 -> 21,632.8 ms` (`fwd 22,097.2 -> 21,548.9 ms`), `360M_Q8_0` `1,620.0 -> 988.6 ms` (`fwd 1,491.1 -> 887.2 ms`), identical token outputs — the earlier `929ac979` spread vs pre-fix `w9` was thermal/DVFS variation.
+  - **Known gap (at W9c):** `selfhost/jytronc.jy` did not yet mirror modes `7..14` / `ja_tbl`; `--chat` wrapped `"User: ... Assistant:"` rather than ChatML `<|im_start|>`; phone binary `16f67de2...` predated the local `Ċ` (`0xC4 0x8A`) decode fix. *(Resolved in Wave 10 below.)*
+
+## Wave 10 / 10b — `IQ3_XXS`, Dynamic `SYS_mmap` Scratch, `INT4` KV, Fused Q8, Model-Aware `--chat`, `0.5B–3B` Phone Runs & Self-Hosted W10.1 Fixed Point
+- **Key Wave 10 changes (`native/{jy_iq3_tables.h,jytron.c,jytronc.h}`, `lib/transformer_stream.jy`, `examples/jytron_llm.jy`, `selfhost/jytronc.jy`, `tests/test_wave10.py`):**
+  - **W10.1 (`IQ3_XXS` + self-host mirror):** Added GGUF type `19` (`IQ3_XXS`, `98 B/256` elems, mode `15`) across C11 VM, AArch64 AOT (`SDOT`+`ARMv8.0` fallback), `lib/transformer_stream.jy`, and `selfhost/jytronc.jy` (`186,794 B`, `sha256=23c8fc0caecf5909d4a1b0bdaea5163ba9b9a53121630905c6cd94aa990f9418`, `st[48..65]`, modes `56..64` = `q4_0..iq3_xxs`, `mm_*`). Fixed unbound `l_215` (`mvr_empty`) by slicing `native/jytronc.h` `[4224:6457]`.
+  - **W10.2 / W10.4 / W10.7 (scaling):** `--batch 1..32`, `--kv-mode int4|2`, `--max-ctx N` with dynamic `SYS_mmap` KV/scores/`ts_bx_mm` buffers (`ts_st[52]`).
+  - **W10.5 (model-aware `--chat` + `Ċ` fix):** Fixed `lib/transformer_stream.jy` (`amax`, `ts_find_pat_tok`, `ts_encode_append`) and `examples/jytron_llm.jy` (`--chat`, cap `980`) including exact special-token handling and `0xC4 0x8A` (`Ċ`→`\n`) decode fix.
+  - **W10.6 (kernel fusion):** `RMSNorm+Q8` / fused Q8 activation path (`--no-fuse` A/B flag) + real `0.5B–3B` phone validation.
+- **Self-hosted W10.1 real-silicon bit-exact fixed point (`bq-uni-termux`, `run_sh_fp.py`, job `2f1efbe8`, `exit_code=0`):**
+  - Unpacked & SHA-256 verified `jytronc_s1.elf` (`642,544 B`, `43bbe53f44144e544c19535e8be0396c5da75078a9c689fc35120a9294fa67e1`) and `jytronc_w10.jy` (`186,794 B`, `23c8fc0caecf5909d4a1b0bdaea5163ba9b9a53121630905c6cd94aa990f9418`).
+  - `S1 -> S2`: `rc=0`, **`0.189 s`**, `515,568 B`; `S2 -> S3`: `rc=0`, **`0.174 s`**, `515,568 B`.
+  - **`S2_SHA == S3_SHA = c2d4115dbcc762e26c4dfb991e5951406abb7d175f369f8bcc5e8fad7abe4ab2` (`FIXED_POINT= True`)**.
+  - Local `LinuxAArch64Emu` (`all9.jy`, `33.92 s`, `24,598 B`): `iq3_xxs` `SDOT`+`ARMv8.0` `maxerr=0.1795`, other 8 quant modes compile-checked, `mm_*` `0,0,0,211,0`. Real-phone 9-mode numerical check (`run_s3_all9.py`, job `1b75d8b1`) passed local C11 VM (`MAXERR=2e-05`) and is queued on phone.
+- **Real 8-core `aarch64` phone (`bq-uni-termux`, `jytron_llm_w10b.elf`, `815,809 B`, `sha256=bc9b51a6212ddc5deefb87cc509336977a51d26b4cbaef5efc895679092ec2fd`, `4T`, `--chat --prompt "What is the capital of France?"`, zero Python/C/libc):**
+  | Model | Result | Timing | Output snippet |
+  |---|---|---|---|
+  | `SmolLM2-135M-Q4_K_M` (`6b914ebe`) | `FUSED` / `NOFUSE` identical | `17.9 s` (`8391.3/9043.0 ms`) / `16.9 s` (`7567.7/8890.3 ms`) | `'The answer is a question...'` (135M + BPE split) |
+  | `SmolLM2-135M-Q5_K_M` | OK | `14.68 s` (`8298.6/5901.1 ms`) | — |
+  | `Qwen2.5-0.5B-Instruct-Q4_0` (`e1bba547`) | `rc=0`, `ctx=2048` | `22.68 s` (`11860.5/9765.3 ms`) | **`'The capital of France is Paris.'`** |
+  | `Qwen2.5-1.5B-Instruct-Q2_K` (`b9edc695`) | `rc=0`, `ctx=1170` | `46.52 s` (`26757.2/18655.4 ms`) | **`'The capital of France is Paris.'`** |
+  | `Qwen2.5-3B-Instruct-Q2_K` (`4a6bd3f6`) | `rc=0`, `ctx=910` (`L=36,d=2048,ffn=11008,V=151936`) | `46297.5 / 36238.6 ms` | **`'The capital of France is Paris.'`** |
+  | `DeepSeek-R1-Distill-Qwen-1.5B-IQ4_NL` (`cf35b192`) | `rc=0`, `ctx=1170` (`1.07 GB`, `GGUF v3`, `L=28,d=1536,ffn=8960`) | `45.29 s` (`18532.8/26241.8 ms`, 12 tok) | **`' The capital of France is Paris.\n\nAlright, so I just'`** |
+  - Earlier `bench_w10.py c` (`1.5B-Q2_K`): `B1/B16` `22.37/21.35 s`, `FUSED/NOFUSE` `15.43/15.82 s`, `KV_FP16/INT4/CTX2560` 4/4 match.
+- **Pending phone item (bridge idle `417s` at closeout):** `OLMoE-1B-7B-0924-Instruct-Q2_K.gguf` (`2,562,763,584 B` target) reached **`1,163.9 MB`** via 4-stream `dl_olmoe_par.py` (`9c896cf6`, `175.1 MB / 82.3 s`, `errs=[]`); queued jobs `93cd754b` (`dl_olmoe_par` #2, `running`), `4f752ea5` (`inspect_olmoe.py`, `approved`), and `1b75d8b1` (`run_s3_all9.py`, `approved`) remain pending until `bq-uni-termux` resumes.
+- **Local verification (clean, zero warnings):** `make -C kutup` (`-Wall -Wextra -Wshadow -Werror`) OK; `ASan+UBSan` `/tmp/jytron_asan` clean; `test_jytron`/`test_kutup`/`test_mini_llm_gguf`/`test_wayland_mock` **`22/22 OK` (`19.248 s`)**, `test_wave5..8` **`15/15 OK` (`61.210 s`)**, `test_wave10` **`5/5 OK` (`143.392 s`, `ResourceWarning` fixed at `tests/test_wave10.py:20`)**, `test_wave9` **`6/6 OK` (`229.781 s`, prior run in same W10 state)** -> **`48/48` tests OK**.
+
 ## Honest Out-of-Environment Matrix (Cannot Execute Here)
 | Item | Status | Reason |
 |---|---|---|

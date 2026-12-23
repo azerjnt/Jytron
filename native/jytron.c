@@ -31,6 +31,7 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#include "jy_iq3_tables.h"
 #if defined(__linux__) && defined(__aarch64__)
 #include <sys/auxv.h>
 #elif defined(__APPLE__) && defined(__aarch64__)
@@ -299,6 +300,21 @@ static const TrSpec TR_EXPRS[] = {
     {"f16_matvec_mmap",  0, 3, 4},
     {"q5_0_matvec_mmap", 0, 3, 4},
     {"q6_k_matvec_mmap", 0, 3, 4},
+    {"q4_0_matvec_mmap", 0, 3, 4},
+    {"q2_k_matvec_mmap", 0, 3, 4},
+    {"q3_k_matvec_mmap", 0, 3, 4},
+    {"iq4_xs_matvec_mmap", 0, 3, 4},
+    {"iq4_nl_matvec_mmap", 0, 3, 4},
+    {"q4_1_matvec_mmap", 0, 3, 4},
+    {"q5_1_matvec_mmap", 0, 3, 4},
+    {"q5_k_matvec_mmap", 0, 3, 4},
+    {"iq3_xxs_matvec_mmap", 0, 3, 4},
+    {"mm_alloc_rw",      0, 1, 1},
+    {"mm_free",          0, 1, 0},
+    {"mm_u8_read",       0, 1, 1},
+    {"mm_u8_write",      0, 1, 2},
+    {"mm_f32_read",      0, 1, 1},
+    {"mm_f32_write",     0, 1, 2},
     {"file_madvise",     0, 1, 3},
     {"cpu_caps",         0, 0, 0},
     {"set_cpu_mode",     0, 0, 1},
@@ -2890,6 +2906,22 @@ static void vm_run_from(VM *vm, size_t start_pc) {
                     vm_push(vm, val_int(bits));
                     break;
                 }
+                if (strcmp(op, "mm_f32_write") == 0) {
+                    Val vv = vm_pop(vm);
+                    Val vi = vm_pop(vm);
+                    double fv_d = val_as_dbl(vv);
+                    int64_t idx = val_as_i64(vi);
+                    val_release(vv);
+                    val_release(vi);
+                    ArrayBuf *ma = vm_req_arr(vm, ins->names[0], ARR_I64, "mm_f32_write");
+                    if (ma->len < 3) die(2, "mm_f32_write: bad meta");
+                    int64_t sz = ((int64_t *)ma->data)[1];
+                    int64_t ad = ((int64_t *)ma->data)[2];
+                    if (ad == 0 || idx < 0 || (idx + 1) > sz / 4) die(2, "mm_f32_write: out of bounds");
+                    ((float *)(uintptr_t)ad)[idx] = (float)fv_d;
+                    vm_push(vm, val_int(0));
+                    break;
+                }
                 int64_t vals[8] = {0};
                 for (int i = (int)ins->n_arg - 1; i >= 0; i--) vals[i] = val_as_i64(vm_pop(vm));
                 if (strcmp(op, "argmax_f") == 0) {
@@ -3444,6 +3476,509 @@ static void vm_run_from(VM *vm, size_t start_pc) {
                         outp[r] = acc;
                     }
                     vm_push(vm, val_int(rows));
+                } else if (strcmp(op, "q4_0_matvec_mmap") == 0) {
+                    ArrayBuf *outa = vm_req_arr(vm, ins->names[0], ARR_F32, "q4_0_matvec_mmap");
+                    ArrayBuf *ma = vm_req_arr(vm, ins->names[1], ARR_I64, "q4_0_matvec_mmap");
+                    ArrayBuf *xa = vm_req_arr(vm, ins->names[2], ARR_F32, "q4_0_matvec_mmap");
+                    int64_t aoff = vals[0], rows = vals[1], cols = vals[2];
+                    (void)vals[3];
+                    if (ma->len < 3) die(2, "q4_0_matvec_mmap: bad meta");
+                    int64_t sz = ((int64_t *)ma->data)[1];
+                    int64_t addr = ((int64_t *)ma->data)[2];
+                    if (rows < 0 || cols <= 0 || (cols & 31) != 0 || aoff < 0 || rows > outa->len || cols > xa->len) {
+                        die(2, "q4_0_matvec_mmap: out of bounds");
+                    }
+                    int64_t nb = cols / 32;
+                    int64_t rb = nb * 18;
+                    if (addr == 0 || aoff > sz || (rows > 0 && rb > (sz - aoff) / rows)) {
+                        die(2, "q4_0_matvec_mmap: mmap range out of bounds");
+                    }
+                    const uint8_t *base = (const uint8_t *)(uintptr_t)addr + aoff;
+                    const float *xp = (const float *)xa->data;
+                    float *outp = (float *)outa->data;
+                    for (int64_t r = 0; r < rows; r++) {
+                        const uint8_t *rp = base + r * rb;
+                        float acc = 0.0f;
+                        for (int64_t b = 0; b < nb; b++) {
+                            const uint8_t *bp = rp + b * 18;
+                            float d = jy_f16_to_f32((uint16_t)bp[0] | ((uint16_t)bp[1] << 8));
+                            float bsum = 0.0f;
+                            const float *xb = xp + b * 32;
+                            for (int j = 0; j < 16; j++) {
+                                uint8_t bv = bp[2 + j];
+                                bsum += (float)((int)(bv & 15U) - 8) * xb[j];
+                                bsum += (float)((int)(bv >> 4) - 8) * xb[j + 16];
+                            }
+                            acc += d * bsum;
+                        }
+                        outp[r] = acc;
+                    }
+                    vm_push(vm, val_int(rows));
+                } else if (strcmp(op, "q2_k_matvec_mmap") == 0) {
+                    ArrayBuf *outa = vm_req_arr(vm, ins->names[0], ARR_F32, "q2_k_matvec_mmap");
+                    ArrayBuf *ma = vm_req_arr(vm, ins->names[1], ARR_I64, "q2_k_matvec_mmap");
+                    ArrayBuf *xa = vm_req_arr(vm, ins->names[2], ARR_F32, "q2_k_matvec_mmap");
+                    int64_t aoff = vals[0], rows = vals[1], cols = vals[2];
+                    (void)vals[3];
+                    if (ma->len < 3) die(2, "q2_k_matvec_mmap: bad meta");
+                    int64_t sz = ((int64_t *)ma->data)[1];
+                    int64_t addr = ((int64_t *)ma->data)[2];
+                    if (rows < 0 || cols <= 0 || (cols & 255) != 0 || aoff < 0 || rows > outa->len || cols > xa->len) {
+                        die(2, "q2_k_matvec_mmap: out of bounds");
+                    }
+                    int64_t nb = cols / 256;
+                    int64_t rb = nb * 84;
+                    if (addr == 0 || aoff > sz || (rows > 0 && rb > (sz - aoff) / rows)) {
+                        die(2, "q2_k_matvec_mmap: mmap range out of bounds");
+                    }
+                    const uint8_t *base = (const uint8_t *)(uintptr_t)addr + aoff;
+                    const float *xp = (const float *)xa->data;
+                    float *outp = (float *)outa->data;
+                    for (int64_t r = 0; r < rows; r++) {
+                        const uint8_t *rp = base + r * rb;
+                        float acc = 0.0f;
+                        for (int64_t b = 0; b < nb; b++) {
+                            const uint8_t *bp = rp + b * 84;
+                            const uint8_t *scales = bp;
+                            const uint8_t *qs = bp + 16;
+                            float d = jy_f16_to_f32((uint16_t)bp[80] | ((uint16_t)bp[81] << 8));
+                            float dmin = jy_f16_to_f32((uint16_t)bp[82] | ((uint16_t)bp[83] << 8));
+                            int is = 0;
+                            const float *xb = xp + b * 256;
+                            for (int n = 0; n < 2; n++) {
+                                const uint8_t *qp = qs + n * 32;
+                                for (int shift = 0; shift < 8; shift += 2) {
+                                    uint8_t sc = scales[is++];
+                                    float dl = d * (float)(sc & 15U);
+                                    float ml = dmin * (float)(sc >> 4);
+                                    for (int l = 0; l < 16; l++) {
+                                        acc += (dl * (float)((qp[l] >> shift) & 3U) - ml) * xb[l];
+                                    }
+                                    sc = scales[is++];
+                                    dl = d * (float)(sc & 15U);
+                                    ml = dmin * (float)(sc >> 4);
+                                    for (int l = 0; l < 16; l++) {
+                                        acc += (dl * (float)((qp[16 + l] >> shift) & 3U) - ml) * xb[16 + l];
+                                    }
+                                    xb += 32;
+                                }
+                            }
+                        }
+                        outp[r] = acc;
+                    }
+                    vm_push(vm, val_int(rows));
+                } else if (strcmp(op, "q3_k_matvec_mmap") == 0) {
+                    ArrayBuf *outa = vm_req_arr(vm, ins->names[0], ARR_F32, "q3_k_matvec_mmap");
+                    ArrayBuf *ma = vm_req_arr(vm, ins->names[1], ARR_I64, "q3_k_matvec_mmap");
+                    ArrayBuf *xa = vm_req_arr(vm, ins->names[2], ARR_F32, "q3_k_matvec_mmap");
+                    int64_t aoff = vals[0], rows = vals[1], cols = vals[2];
+                    (void)vals[3];
+                    if (ma->len < 3) die(2, "q3_k_matvec_mmap: bad meta");
+                    int64_t sz = ((int64_t *)ma->data)[1];
+                    int64_t addr = ((int64_t *)ma->data)[2];
+                    if (rows < 0 || cols <= 0 || (cols & 255) != 0 || aoff < 0 || rows > outa->len || cols > xa->len) {
+                        die(2, "q3_k_matvec_mmap: out of bounds");
+                    }
+                    int64_t nb = cols / 256;
+                    int64_t rb = nb * 110;
+                    if (addr == 0 || aoff > sz || (rows > 0 && rb > (sz - aoff) / rows)) {
+                        die(2, "q3_k_matvec_mmap: mmap range out of bounds");
+                    }
+                    const uint8_t *base = (const uint8_t *)(uintptr_t)addr + aoff;
+                    const float *xp = (const float *)xa->data;
+                    float *outp = (float *)outa->data;
+                    for (int64_t r = 0; r < rows; r++) {
+                        const uint8_t *rp = base + r * rb;
+                        float acc = 0.0f;
+                        for (int64_t b = 0; b < nb; b++) {
+                            const uint8_t *bp = rp + b * 110;
+                            const uint8_t *hm = bp;
+                            const uint8_t *qs = bp + 32;
+                            uint32_t a0 = (uint32_t)bp[96]  | ((uint32_t)bp[97]  << 8) | ((uint32_t)bp[98]  << 16) | ((uint32_t)bp[99]  << 24);
+                            uint32_t a1 = (uint32_t)bp[100] | ((uint32_t)bp[101] << 8) | ((uint32_t)bp[102] << 16) | ((uint32_t)bp[103] << 24);
+                            uint32_t a2 = (uint32_t)bp[104] | ((uint32_t)bp[105] << 8) | ((uint32_t)bp[106] << 16) | ((uint32_t)bp[107] << 24);
+                            const uint32_t km1 = 0x03030303U, km2 = 0x0F0F0F0FU;
+                            uint32_t aux[4];
+                            aux[0] = (a0 & km2) | (((a2 >> 0) & km1) << 4);
+                            aux[1] = (a1 & km2) | (((a2 >> 2) & km1) << 4);
+                            aux[2] = ((a0 >> 4) & km2) | (((a2 >> 4) & km1) << 4);
+                            aux[3] = ((a1 >> 4) & km2) | (((a2 >> 6) & km1) << 4);
+                            int sc_i[16];
+                            for (int k = 0; k < 16; k++) sc_i[k] = (int)((aux[k >> 2] >> ((k & 3) * 8)) & 0xFFU) - 32;
+                            float d = jy_f16_to_f32((uint16_t)bp[108] | ((uint16_t)bp[109] << 8));
+                            int is = 0;
+                            uint8_t m = 1;
+                            const float *xb = xp + b * 256;
+                            for (int n = 0; n < 2; n++) {
+                                const uint8_t *qp = qs + n * 32;
+                                for (int shift = 0; shift < 8; shift += 2) {
+                                    float dl = d * (float)sc_i[is++];
+                                    for (int l = 0; l < 16; l++) {
+                                        int qv = (int)((qp[l] >> shift) & 3U) - ((hm[l] & m) ? 0 : 4);
+                                        acc += dl * (float)qv * xb[l];
+                                    }
+                                    dl = d * (float)sc_i[is++];
+                                    for (int l = 0; l < 16; l++) {
+                                        int qv = (int)((qp[16 + l] >> shift) & 3U) - ((hm[16 + l] & m) ? 0 : 4);
+                                        acc += dl * (float)qv * xb[16 + l];
+                                    }
+                                    m = (uint8_t)(m << 1);
+                                    xb += 32;
+                                }
+                            }
+                        }
+                        outp[r] = acc;
+                    }
+                    vm_push(vm, val_int(rows));
+                } else if (strcmp(op, "iq4_xs_matvec_mmap") == 0) {
+                    static const int8_t kv_iq4nl[16] = {
+                        -127, -104, -83, -65, -49, -35, -22, -10,
+                           1,   13,  25,  38,  53,  69,  89, 113
+                    };
+                    ArrayBuf *outa = vm_req_arr(vm, ins->names[0], ARR_F32, "iq4_xs_matvec_mmap");
+                    ArrayBuf *ma = vm_req_arr(vm, ins->names[1], ARR_I64, "iq4_xs_matvec_mmap");
+                    ArrayBuf *xa = vm_req_arr(vm, ins->names[2], ARR_F32, "iq4_xs_matvec_mmap");
+                    int64_t aoff = vals[0], rows = vals[1], cols = vals[2];
+                    (void)vals[3];
+                    if (ma->len < 3) die(2, "iq4_xs_matvec_mmap: bad meta");
+                    int64_t sz = ((int64_t *)ma->data)[1];
+                    int64_t addr = ((int64_t *)ma->data)[2];
+                    if (rows < 0 || cols <= 0 || (cols & 255) != 0 || aoff < 0 || rows > outa->len || cols > xa->len) {
+                        die(2, "iq4_xs_matvec_mmap: out of bounds");
+                    }
+                    int64_t nb = cols / 256;
+                    int64_t rb = nb * 136;
+                    if (addr == 0 || aoff > sz || (rows > 0 && rb > (sz - aoff) / rows)) {
+                        die(2, "iq4_xs_matvec_mmap: mmap range out of bounds");
+                    }
+                    const uint8_t *base = (const uint8_t *)(uintptr_t)addr + aoff;
+                    const float *xp = (const float *)xa->data;
+                    float *outp = (float *)outa->data;
+                    for (int64_t r = 0; r < rows; r++) {
+                        const uint8_t *rp = base + r * rb;
+                        float acc = 0.0f;
+                        for (int64_t b = 0; b < nb; b++) {
+                            const uint8_t *bp = rp + b * 136;
+                            float d = jy_f16_to_f32((uint16_t)bp[0] | ((uint16_t)bp[1] << 8));
+                            uint16_t sc_h = (uint16_t)bp[2] | ((uint16_t)bp[3] << 8);
+                            const uint8_t *sc_l = bp + 4;
+                            const uint8_t *qs = bp + 8;
+                            for (int ib = 0; ib < 8; ib++) {
+                                int ls = (int)((sc_l[ib >> 1] >> (4 * (ib & 1))) & 15U) | (int)(((sc_h >> (2 * ib)) & 3U) << 4);
+                                float dl = d * (float)(ls - 32);
+                                const uint8_t *qp = qs + ib * 16;
+                                const float *xb = xp + b * 256 + ib * 32;
+                                float bsum = 0.0f;
+                                for (int j = 0; j < 16; j++) {
+                                    uint8_t bv = qp[j];
+                                    bsum += (float)kv_iq4nl[bv & 15U] * xb[j];
+                                    bsum += (float)kv_iq4nl[bv >> 4] * xb[j + 16];
+                                }
+                                acc += dl * bsum;
+                            }
+                        }
+                        outp[r] = acc;
+                    }
+                    vm_push(vm, val_int(rows));
+                } else if (strcmp(op, "iq4_nl_matvec_mmap") == 0) {
+                    static const int8_t kv_iq4nl[16] = {
+                        -127, -104, -83, -65, -49, -35, -22, -10,
+                           1,   13,  25,  38,  53,  69,  89, 113
+                    };
+                    ArrayBuf *outa = vm_req_arr(vm, ins->names[0], ARR_F32, "iq4_nl_matvec_mmap");
+                    ArrayBuf *ma = vm_req_arr(vm, ins->names[1], ARR_I64, "iq4_nl_matvec_mmap");
+                    ArrayBuf *xa = vm_req_arr(vm, ins->names[2], ARR_F32, "iq4_nl_matvec_mmap");
+                    int64_t aoff = vals[0], rows = vals[1], cols = vals[2];
+                    (void)vals[3];
+                    if (ma->len < 3) die(2, "iq4_nl_matvec_mmap: bad meta");
+                    int64_t sz = ((int64_t *)ma->data)[1];
+                    int64_t addr = ((int64_t *)ma->data)[2];
+                    if (rows < 0 || cols <= 0 || (cols & 31) != 0 || aoff < 0 || rows > outa->len || cols > xa->len) {
+                        die(2, "iq4_nl_matvec_mmap: out of bounds");
+                    }
+                    int64_t nb = cols / 32;
+                    int64_t rb = nb * 18;
+                    if (addr == 0 || aoff > sz || (rows > 0 && rb > (sz - aoff) / rows)) {
+                        die(2, "iq4_nl_matvec_mmap: mmap range out of bounds");
+                    }
+                    const uint8_t *base = (const uint8_t *)(uintptr_t)addr + aoff;
+                    const float *xp = (const float *)xa->data;
+                    float *outp = (float *)outa->data;
+                    for (int64_t r = 0; r < rows; r++) {
+                        const uint8_t *rp = base + r * rb;
+                        float acc = 0.0f;
+                        for (int64_t b = 0; b < nb; b++) {
+                            const uint8_t *bp = rp + b * 18;
+                            float d = jy_f16_to_f32((uint16_t)bp[0] | ((uint16_t)bp[1] << 8));
+                            const float *xb = xp + b * 32;
+                            float bsum = 0.0f;
+                            for (int j = 0; j < 16; j++) {
+                                uint8_t bv = bp[2 + j];
+                                bsum += (float)kv_iq4nl[bv & 15U] * xb[j];
+                                bsum += (float)kv_iq4nl[bv >> 4] * xb[j + 16];
+                            }
+                            acc += d * bsum;
+                        }
+                        outp[r] = acc;
+                    }
+                    vm_push(vm, val_int(rows));
+                } else if (strcmp(op, "q4_1_matvec_mmap") == 0) {
+                    ArrayBuf *outa = vm_req_arr(vm, ins->names[0], ARR_F32, "q4_1_matvec_mmap");
+                    ArrayBuf *ma = vm_req_arr(vm, ins->names[1], ARR_I64, "q4_1_matvec_mmap");
+                    ArrayBuf *xa = vm_req_arr(vm, ins->names[2], ARR_F32, "q4_1_matvec_mmap");
+                    int64_t aoff = vals[0], rows = vals[1], cols = vals[2];
+                    (void)vals[3];
+                    if (ma->len < 3) die(2, "q4_1_matvec_mmap: bad meta");
+                    int64_t sz = ((int64_t *)ma->data)[1];
+                    int64_t addr = ((int64_t *)ma->data)[2];
+                    if (rows < 0 || cols <= 0 || (cols & 31) != 0 || aoff < 0 || rows > outa->len || cols > xa->len) {
+                        die(2, "q4_1_matvec_mmap: out of bounds");
+                    }
+                    int64_t nb = cols / 32;
+                    int64_t rb = nb * 20;
+                    if (addr == 0 || aoff > sz || (rows > 0 && rb > (sz - aoff) / rows)) {
+                        die(2, "q4_1_matvec_mmap: mmap range out of bounds");
+                    }
+                    const uint8_t *base = (const uint8_t *)(uintptr_t)addr + aoff;
+                    const float *xp = (const float *)xa->data;
+                    float *outp = (float *)outa->data;
+                    for (int64_t r = 0; r < rows; r++) {
+                        const uint8_t *rp = base + r * rb;
+                        float acc = 0.0f;
+                        for (int64_t b = 0; b < nb; b++) {
+                            const uint8_t *bp = rp + b * 20;
+                            float d = jy_f16_to_f32((uint16_t)bp[0] | ((uint16_t)bp[1] << 8));
+                            float m = jy_f16_to_f32((uint16_t)bp[2] | ((uint16_t)bp[3] << 8));
+                            const float *xb = xp + b * 32;
+                            float bsum = 0.0f, xsum = 0.0f;
+                            for (int j = 0; j < 16; j++) {
+                                uint8_t bv = bp[4 + j];
+                                bsum += (float)(bv & 15U) * xb[j];
+                                bsum += (float)(bv >> 4) * xb[j + 16];
+                                xsum += xb[j] + xb[j + 16];
+                            }
+                            acc += d * bsum + m * xsum;
+                        }
+                        outp[r] = acc;
+                    }
+                    vm_push(vm, val_int(rows));
+                } else if (strcmp(op, "q5_1_matvec_mmap") == 0) {
+                    ArrayBuf *outa = vm_req_arr(vm, ins->names[0], ARR_F32, "q5_1_matvec_mmap");
+                    ArrayBuf *ma = vm_req_arr(vm, ins->names[1], ARR_I64, "q5_1_matvec_mmap");
+                    ArrayBuf *xa = vm_req_arr(vm, ins->names[2], ARR_F32, "q5_1_matvec_mmap");
+                    int64_t aoff = vals[0], rows = vals[1], cols = vals[2];
+                    (void)vals[3];
+                    if (ma->len < 3) die(2, "q5_1_matvec_mmap: bad meta");
+                    int64_t sz = ((int64_t *)ma->data)[1];
+                    int64_t addr = ((int64_t *)ma->data)[2];
+                    if (rows < 0 || cols <= 0 || (cols & 31) != 0 || aoff < 0 || rows > outa->len || cols > xa->len) {
+                        die(2, "q5_1_matvec_mmap: out of bounds");
+                    }
+                    int64_t nb = cols / 32;
+                    int64_t rb = nb * 24;
+                    if (addr == 0 || aoff > sz || (rows > 0 && rb > (sz - aoff) / rows)) {
+                        die(2, "q5_1_matvec_mmap: mmap range out of bounds");
+                    }
+                    const uint8_t *base = (const uint8_t *)(uintptr_t)addr + aoff;
+                    const float *xp = (const float *)xa->data;
+                    float *outp = (float *)outa->data;
+                    for (int64_t r = 0; r < rows; r++) {
+                        const uint8_t *rp = base + r * rb;
+                        float acc = 0.0f;
+                        for (int64_t b = 0; b < nb; b++) {
+                            const uint8_t *bp = rp + b * 24;
+                            float d = jy_f16_to_f32((uint16_t)bp[0] | ((uint16_t)bp[1] << 8));
+                            float m = jy_f16_to_f32((uint16_t)bp[2] | ((uint16_t)bp[3] << 8));
+                            uint32_t qh = (uint32_t)bp[4] | ((uint32_t)bp[5] << 8) | ((uint32_t)bp[6] << 16) | ((uint32_t)bp[7] << 24);
+                            const float *xb = xp + b * 32;
+                            float bsum = 0.0f, xsum = 0.0f;
+                            for (int j = 0; j < 16; j++) {
+                                uint8_t bv = bp[8 + j];
+                                int q0 = (int)(bv & 15U) | (int)(((qh >> j) & 1U) << 4);
+                                int q1 = (int)(bv >> 4) | (int)(((qh >> (j + 16)) & 1U) << 4);
+                                bsum += (float)q0 * xb[j];
+                                bsum += (float)q1 * xb[j + 16];
+                                xsum += xb[j] + xb[j + 16];
+                            }
+                            acc += d * bsum + m * xsum;
+                        }
+                        outp[r] = acc;
+                    }
+                    vm_push(vm, val_int(rows));
+                } else if (strcmp(op, "q5_k_matvec_mmap") == 0) {
+                    ArrayBuf *outa = vm_req_arr(vm, ins->names[0], ARR_F32, "q5_k_matvec_mmap");
+                    ArrayBuf *ma = vm_req_arr(vm, ins->names[1], ARR_I64, "q5_k_matvec_mmap");
+                    ArrayBuf *xa = vm_req_arr(vm, ins->names[2], ARR_F32, "q5_k_matvec_mmap");
+                    int64_t aoff = vals[0], rows = vals[1], cols = vals[2];
+                    (void)vals[3];
+                    if (ma->len < 3) die(2, "q5_k_matvec_mmap: bad meta");
+                    int64_t sz = ((int64_t *)ma->data)[1];
+                    int64_t addr = ((int64_t *)ma->data)[2];
+                    if (rows < 0 || cols <= 0 || (cols & 255) != 0 || aoff < 0 || rows > outa->len || cols > xa->len) {
+                        die(2, "q5_k_matvec_mmap: out of bounds");
+                    }
+                    int64_t nb = cols / 256;
+                    int64_t rb = nb * 176;
+                    if (addr == 0 || aoff > sz || (rows > 0 && rb > (sz - aoff) / rows)) {
+                        die(2, "q5_k_matvec_mmap: mmap range out of bounds");
+                    }
+                    const uint8_t *base = (const uint8_t *)(uintptr_t)addr + aoff;
+                    const float *xp = (const float *)xa->data;
+                    float *outp = (float *)outa->data;
+                    for (int64_t r = 0; r < rows; r++) {
+                        const uint8_t *rp = base + r * rb;
+                        float acc = 0.0f;
+                        for (int64_t b = 0; b < nb; b++) {
+                            const uint8_t *bp = rp + b * 176;
+                            float d = jy_f16_to_f32((uint16_t)bp[0] | ((uint16_t)bp[1] << 8));
+                            float dmin = jy_f16_to_f32((uint16_t)bp[2] | ((uint16_t)bp[3] << 8));
+                            const uint8_t *scales = bp + 4;
+                            const uint8_t *qh = bp + 16;
+                            const uint8_t *ql = bp + 48;
+                            uint8_t u1 = 1, u2 = 2;
+                            int isb = 0;
+                            for (int j = 0; j < 256; j += 64) {
+                                uint8_t s1, m1, s2, m2;
+                                if (isb < 4) {
+                                    s1 = scales[isb] & 63; m1 = scales[isb + 4] & 63;
+                                    s2 = scales[isb + 1] & 63; m2 = scales[isb + 5] & 63;
+                                } else {
+                                    s1 = (uint8_t)((scales[isb + 4] & 0xF) | ((scales[isb - 4] >> 6) << 4));
+                                    m1 = (uint8_t)((scales[isb + 4] >> 4) | ((scales[isb] >> 6) << 4));
+                                    s2 = (uint8_t)((scales[isb + 5] & 0xF) | ((scales[isb - 3] >> 6) << 4));
+                                    m2 = (uint8_t)((scales[isb + 5] >> 4) | ((scales[isb + 1] >> 6) << 4));
+                                }
+                                float d1 = d * (float)s1, mn1 = dmin * (float)m1;
+                                float d2 = d * (float)s2, mn2 = dmin * (float)m2;
+                                const float *xb = xp + b * 256 + j;
+                                for (int l = 0; l < 32; l++) {
+                                    int q0 = (int)(ql[l] & 0x0F) + ((qh[l] & u1) ? 16 : 0);
+                                    int q1 = (int)(ql[l] >> 4) + ((qh[l] & u2) ? 16 : 0);
+                                    acc += (d1 * (float)q0 - mn1) * xb[l];
+                                    acc += (d2 * (float)q1 - mn2) * xb[l + 32];
+                                }
+                                ql += 32;
+                                isb += 2;
+                                u1 = (uint8_t)(u1 << 2);
+                                u2 = (uint8_t)(u2 << 2);
+                            }
+                        }
+                        outp[r] = acc;
+                    }
+                    vm_push(vm, val_int(rows));
+                } else if (strcmp(op, "iq3_xxs_matvec_mmap") == 0) {
+                    ArrayBuf *outa = vm_req_arr(vm, ins->names[0], ARR_F32, "iq3_xxs_matvec_mmap");
+                    ArrayBuf *ma = vm_req_arr(vm, ins->names[1], ARR_I64, "iq3_xxs_matvec_mmap");
+                    ArrayBuf *xa = vm_req_arr(vm, ins->names[2], ARR_F32, "iq3_xxs_matvec_mmap");
+                    int64_t aoff = vals[0], rows = vals[1], cols = vals[2];
+                    (void)vals[3];
+                    if (ma->len < 3) die(2, "iq3_xxs_matvec_mmap: bad meta");
+                    int64_t sz = ((int64_t *)ma->data)[1];
+                    int64_t addr = ((int64_t *)ma->data)[2];
+                    if (rows < 0 || cols <= 0 || (cols & 255) != 0 || aoff < 0 || rows > outa->len || cols > xa->len) {
+                        die(2, "iq3_xxs_matvec_mmap: out of bounds");
+                    }
+                    int64_t nb = cols / 256;
+                    int64_t rb = nb * 98;
+                    if (addr == 0 || aoff > sz || (rows > 0 && rb > (sz - aoff) / rows)) {
+                        die(2, "iq3_xxs_matvec_mmap: mmap range out of bounds");
+                    }
+                    const uint8_t *base = (const uint8_t *)(uintptr_t)addr + aoff;
+                    const float *xp = (const float *)xa->data;
+                    float *outp = (float *)outa->data;
+                    for (int64_t r = 0; r < rows; r++) {
+                        const uint8_t *rp = base + r * rb;
+                        float acc = 0.0f;
+                        for (int64_t b = 0; b < nb; b++) {
+                            const uint8_t *bp = rp + b * 98;
+                            float d = jy_f16_to_f32((uint16_t)bp[0] | ((uint16_t)bp[1] << 8));
+                            const uint8_t *qs = bp + 2;
+                            const uint8_t *scs = qs + 64;
+                            for (int ib32 = 0; ib32 < 8; ib32++) {
+                                uint32_t aux32 = 0;
+                                memcpy(&aux32, scs + 4 * ib32, 4);
+                                float db = d * (0.5f + (float)(aux32 >> 28)) * 0.5f;
+                                const float *xb = xp + b * 256 + ib32 * 32;
+                                float bsum = 0.0f;
+                                for (int l = 0; l < 4; l++) {
+                                    uint8_t signs = jy_ksigns_iq2xs[(aux32 >> (7 * l)) & 127U];
+                                    uint32_t g1 = jy_iq3xxs_grid[qs[ib32 * 8 + 2 * l + 0]];
+                                    uint32_t g2 = jy_iq3xxs_grid[qs[ib32 * 8 + 2 * l + 1]];
+                                    for (int j = 0; j < 4; j++) {
+                                        float w0 = (float)((g1 >> (8 * j)) & 0xFFU);
+                                        float w1 = (float)((g2 >> (8 * j)) & 0xFFU);
+                                        if (signs & (1U << j)) w0 = -w0;
+                                        if (signs & (1U << (j + 4))) w1 = -w1;
+                                        bsum += w0 * xb[l * 8 + j];
+                                        bsum += w1 * xb[l * 8 + j + 4];
+                                    }
+                                }
+                                acc += db * bsum;
+                            }
+                        }
+                        outp[r] = acc;
+                    }
+                    vm_push(vm, val_int(rows));
+                } else if (strcmp(op, "mm_alloc_rw") == 0) {
+                    ArrayBuf *ma = vm_req_arr(vm, ins->names[0], ARR_I64, "mm_alloc_rw");
+                    if (ma->len < 3) die(2, "mm_alloc_rw: meta array needs >= 3 elements");
+                    int64_t nbytes = vals[0];
+                    int64_t old_sz = ((int64_t *)ma->data)[1];
+                    int64_t old_ad = ((int64_t *)ma->data)[2];
+                    if (old_ad != 0 && old_sz > 0) munmap((void *)(uintptr_t)old_ad, (size_t)old_sz);
+                    ((int64_t *)ma->data)[0] = -1;
+                    ((int64_t *)ma->data)[1] = 0;
+                    ((int64_t *)ma->data)[2] = 0;
+                    if (nbytes <= 0) {
+                        vm_push(vm, val_int(-1));
+                    } else {
+                        size_t pg = 4096U;
+                        size_t al = ((size_t)nbytes + pg - 1U) & ~(pg - 1U);
+                        void *mm = mmap(NULL, al, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                        if (mm == MAP_FAILED) {
+                            vm_push(vm, val_int(-1));
+                        } else {
+                            ((int64_t *)ma->data)[0] = 0;
+                            ((int64_t *)ma->data)[1] = (int64_t)al;
+                            ((int64_t *)ma->data)[2] = (int64_t)(uintptr_t)mm;
+                            vm_push(vm, val_int(0));
+                        }
+                    }
+                } else if (strcmp(op, "mm_free") == 0) {
+                    ArrayBuf *ma = vm_req_arr(vm, ins->names[0], ARR_I64, "mm_free");
+                    if (ma->len < 3) die(2, "mm_free: meta array needs >= 3 elements");
+                    int64_t sz = ((int64_t *)ma->data)[1];
+                    int64_t ad = ((int64_t *)ma->data)[2];
+                    if (ad != 0 && sz > 0) munmap((void *)(uintptr_t)ad, (size_t)sz);
+                    ((int64_t *)ma->data)[0] = -1;
+                    ((int64_t *)ma->data)[1] = 0;
+                    ((int64_t *)ma->data)[2] = 0;
+                    vm_push(vm, val_int(0));
+                } else if (strcmp(op, "mm_u8_read") == 0) {
+                    ArrayBuf *ma = vm_req_arr(vm, ins->names[0], ARR_I64, "mm_u8_read");
+                    if (ma->len < 3) die(2, "mm_u8_read: bad meta");
+                    int64_t sz = ((int64_t *)ma->data)[1];
+                    int64_t ad = ((int64_t *)ma->data)[2];
+                    int64_t idx = vals[0];
+                    if (ad == 0 || idx < 0 || idx >= sz) die(2, "mm_u8_read: out of bounds");
+                    vm_push(vm, val_int((int64_t)((const uint8_t *)(uintptr_t)ad)[idx]));
+                } else if (strcmp(op, "mm_u8_write") == 0) {
+                    ArrayBuf *ma = vm_req_arr(vm, ins->names[0], ARR_I64, "mm_u8_write");
+                    if (ma->len < 3) die(2, "mm_u8_write: bad meta");
+                    int64_t sz = ((int64_t *)ma->data)[1];
+                    int64_t ad = ((int64_t *)ma->data)[2];
+                    int64_t idx = vals[0], bv = vals[1];
+                    if (ad == 0 || idx < 0 || idx >= sz) die(2, "mm_u8_write: out of bounds");
+                    ((uint8_t *)(uintptr_t)ad)[idx] = (uint8_t)(bv & 255);
+                    vm_push(vm, val_int(0));
+                } else if (strcmp(op, "mm_f32_read") == 0) {
+                    ArrayBuf *ma = vm_req_arr(vm, ins->names[0], ARR_I64, "mm_f32_read");
+                    if (ma->len < 3) die(2, "mm_f32_read: bad meta");
+                    int64_t sz = ((int64_t *)ma->data)[1];
+                    int64_t ad = ((int64_t *)ma->data)[2];
+                    int64_t idx = vals[0];
+                    if (ad == 0 || idx < 0 || (idx + 1) > sz / 4) die(2, "mm_f32_read: out of bounds");
+                    vm_push(vm, val_flt((double)((const float *)(uintptr_t)ad)[idx]));
                 } else {
                     die(2, "unknown TR_EXPR: %s", op);
                 }
