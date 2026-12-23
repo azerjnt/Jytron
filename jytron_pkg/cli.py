@@ -17,6 +17,8 @@ def _exec_native(argv0: str) -> None:
             file=sys.stderr,
         )
         raise SystemExit(1)
+    # Let the native binary locate bundled lib/ and examples/ next to bin/jytron.
+    os.environ.setdefault("JYTRON_HOME", str(exe.parent.parent))
     # Replace the Python process completely with the standalone native C11 binary.
     os.execv(str(exe), [argv0] + sys.argv[1:])
 

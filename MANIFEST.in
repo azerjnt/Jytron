@@ -5,6 +5,8 @@ include setup.py
 include native/Makefile
 include native/jytron.c
 include native/jytronc.h
+include native/jytron_models.h
+include native/jy_iq3_tables.h
 include native/jyasm.h
 include native/sha256.h
 include examples/*.jy

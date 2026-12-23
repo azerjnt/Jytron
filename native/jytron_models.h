@@ -636,13 +636,24 @@ static bool jm_find_llm_source(const char *argv0, char *out_jy, size_t cap) {
         snprintf(cand, sizeof(cand), "%s/examples/jytron_llm.jy", env);
         if (access(cand, R_OK) == 0) { snprintf(out_jy, cap, "%s", cand); return true; }
     }
-    if (argv0) {
-        const char *sl = strrchr(argv0, '/');
+    const char *exe_paths[2] = {argv0, NULL};
+#ifdef __linux__
+    char self_exe[920];
+    ssize_t rl = readlink("/proc/self/exe", self_exe, sizeof(self_exe) - 1);
+    if (rl > 0) {
+        self_exe[rl] = '\0';
+        exe_paths[1] = self_exe;
+    }
+#endif
+    for (int p = 0; p < 2; p++) {
+        const char *ep = exe_paths[p];
+        if (!ep) continue;
+        const char *sl = strrchr(ep, '/');
         if (sl) {
-            size_t dl = (size_t)(sl - argv0);
+            size_t dl = (size_t)(sl - ep);
             if (dl < 900) {
                 char dir[920];
-                memcpy(dir, argv0, dl);
+                memcpy(dir, ep, dl);
                 dir[dl] = '\0';
                 snprintf(cand, sizeof(cand), "%s/../share/jytron/examples/jytron_llm.jy", dir);
                 if (access(cand, R_OK) == 0) { snprintf(out_jy, cap, "%s", cand); return true; }
@@ -677,6 +688,9 @@ static bool jm_find_or_build_arm64_engine(const char *argv0, const char *llm_src
         struct stat bst;
         unsigned long long b_sz = 0, b_mt = 0;
         if (argv0 && stat(argv0, &bst) == 0) {
+            b_sz = (unsigned long long)bst.st_size;
+            b_mt = (unsigned long long)bst.st_mtime;
+        } else if (stat("/proc/self/exe", &bst) == 0) {
             b_sz = (unsigned long long)bst.st_size;
             b_mt = (unsigned long long)bst.st_mtime;
         }
