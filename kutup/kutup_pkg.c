@@ -169,7 +169,7 @@ static int cmd_cap_diff(const char *oldp, const char *newp) {
 
 int main(int argc, char **argv) {
     if (argc < 2 || strcmp(argv[1], "--version") == 0) {
-        if (argc >= 2 && strcmp(argv[1], "--version") == 0) { puts("kutup-pkg 2.1.0"); return 0; }
+        if (argc >= 2 && strcmp(argv[1], "--version") == 0) { puts("kutup-pkg 2.2.0"); return 0; }
         fprintf(stderr, "usage: kutup-pkg <init|add|verify|cap-diff> ...\n");
         return 1;
     }

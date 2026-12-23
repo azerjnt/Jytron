@@ -8,7 +8,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#define KUTUP_VERSION "2.1.0"
+#define KUTUP_VERSION "2.2.0"
 #define K_MAX_VEC (16 * 1024 * 1024)
 #define K_MAX_VEC_LIT 65536
 #define K_MAX_CANVAS_DIM 1024

@@ -185,6 +185,170 @@ fn cli_emit_tok(tid)
   return ol
 end
 
+fn cli_emit_str_lit_prompt()
+  putb(62)
+  putb(32)
+  return 0
+end
+
+fn cli_pat_eq(ln, kwlen)
+  if ln != kwlen
+    return 0
+  end
+  i = 0
+  while i < kwlen
+    if u8_read(ts_enc_in, i) != u8_read(ts_pat, i)
+      return 0
+    end
+    i = i + 1
+  end
+  return 1
+end
+
+fn cli_encode_chat_turn(plen_in, is_first, close_tok)
+  n_out = 0
+  cf = ts_st[46]
+  if close_tok >= 0
+    if is_first == 0
+      ts_ptoks[n_out] = close_tok
+      n_out = n_out + 1
+    end
+  end
+  if cf == 1
+    str_put(ts_pat, 0, "<|im_start|>")
+    id_im_s = ts_find_pat_tok(12)
+    str_put(ts_pat, 0, "<|im_end|>")
+    id_im_e = ts_find_pat_tok(10)
+    if id_im_s >= 0
+      if id_im_e >= 0
+        if is_first == 1
+          if ts_st[42] == 1
+            if ts_st[17] >= 0
+              ts_ptoks[n_out] = ts_st[17]
+              n_out = n_out + 1
+            end
+          end
+        else
+          u8_write(ts_enc_in, 990, 10)
+          n_out = ts_encode_append(n_out, 990, 1)
+        end
+        ts_ptoks[n_out] = id_im_s
+        n_out = n_out + 1
+        str_put(ts_enc_in, 990, "user")
+        u8_write(ts_enc_in, 994, 10)
+        n_out = ts_encode_append(n_out, 990, 5)
+        n_out = ts_encode_append(n_out, 0, plen_in)
+        ts_ptoks[n_out] = id_im_e
+        n_out = n_out + 1
+        u8_write(ts_enc_in, 990, 10)
+        n_out = ts_encode_append(n_out, 990, 1)
+        ts_ptoks[n_out] = id_im_s
+        n_out = n_out + 1
+        str_put(ts_enc_in, 990, "assistant")
+        u8_write(ts_enc_in, 999, 10)
+        n_out = ts_encode_append(n_out, 990, 10)
+        return n_out
+      end
+    end
+  else
+    if cf == 2
+      str_put(ts_pat, 0, "<|start_header_id|>")
+      id_sh = ts_find_pat_tok(19)
+      str_put(ts_pat, 0, "<|end_header_id|>")
+      id_eh = ts_find_pat_tok(17)
+      str_put(ts_pat, 0, "<|eot_id|>")
+      id_eo = ts_find_pat_tok(10)
+      if id_sh >= 0
+        if id_eh >= 0
+          if id_eo >= 0
+            if is_first == 1
+              if ts_st[17] >= 0
+                ts_ptoks[n_out] = ts_st[17]
+                n_out = n_out + 1
+              end
+            end
+            ts_ptoks[n_out] = id_sh
+            n_out = n_out + 1
+            str_put(ts_enc_in, 990, "user")
+            n_out = ts_encode_append(n_out, 990, 4)
+            ts_ptoks[n_out] = id_eh
+            n_out = n_out + 1
+            u8_write(ts_enc_in, 990, 10)
+            u8_write(ts_enc_in, 991, 10)
+            n_out = ts_encode_append(n_out, 990, 2)
+            n_out = ts_encode_append(n_out, 0, plen_in)
+            ts_ptoks[n_out] = id_eo
+            n_out = n_out + 1
+            ts_ptoks[n_out] = id_sh
+            n_out = n_out + 1
+            str_put(ts_enc_in, 990, "assistant")
+            n_out = ts_encode_append(n_out, 990, 9)
+            ts_ptoks[n_out] = id_eh
+            n_out = n_out + 1
+            u8_write(ts_enc_in, 990, 10)
+            u8_write(ts_enc_in, 991, 10)
+            n_out = ts_encode_append(n_out, 990, 2)
+            return n_out
+          end
+        end
+      end
+    else
+      if cf == 3
+        str_put(ts_pat, 0, "<|user|>")
+        id_ou = ts_find_pat_tok(8)
+        str_put(ts_pat, 0, "<|assistant|>")
+        id_oa = ts_find_pat_tok(13)
+        if is_first == 1
+          if ts_st[17] >= 0
+            ts_ptoks[n_out] = ts_st[17]
+            n_out = n_out + 1
+          end
+        else
+          u8_write(ts_enc_in, 990, 10)
+          n_out = ts_encode_append(n_out, 990, 1)
+        end
+        if id_ou >= 0
+          if id_oa >= 0
+            ts_ptoks[n_out] = id_ou
+            n_out = n_out + 1
+            u8_write(ts_enc_in, 990, 10)
+            n_out = ts_encode_append(n_out, 990, 1)
+            n_out = ts_encode_append(n_out, 0, plen_in)
+            u8_write(ts_enc_in, 990, 10)
+            n_out = ts_encode_append(n_out, 990, 1)
+            ts_ptoks[n_out] = id_oa
+            n_out = n_out + 1
+            u8_write(ts_enc_in, 990, 10)
+            n_out = ts_encode_append(n_out, 990, 1)
+            return n_out
+          end
+        end
+        # OLMoE-1B-7B-0924-Instruct stores <|user|> and <|assistant|> as literal text tokens
+        str_put(ts_enc_in, 990, "<|user|>")
+        u8_write(ts_enc_in, 998, 10)
+        n_out = ts_encode_append(n_out, 990, 9)
+        n_out = ts_encode_append(n_out, 0, plen_in)
+        u8_write(ts_enc_in, 990, 10)
+        str_put(ts_enc_in, 991, "<|assistant|>")
+        u8_write(ts_enc_in, 1004, 10)
+        n_out = ts_encode_append(n_out, 990, 15)
+        return n_out
+      end
+    end
+  end
+  # Plain fallback
+  if is_first == 0
+    u8_write(ts_enc_in, 990, 10)
+    n_out = ts_encode_append(n_out, 990, 1)
+  end
+  str_put(ts_enc_in, 990, "User: ")
+  n_out = ts_encode_append(n_out, 990, 6)
+  n_out = ts_encode_append(n_out, 0, plen_in)
+  str_put(ts_enc_in, 990, " Assistant:")
+  n_out = ts_encode_append(n_out, 990, 11)
+  return n_out
+end
+
 fn cli_append_str(pos, ln)
   i = 0
   while i < ln
@@ -226,6 +390,9 @@ else
     chat_mode = 0
     text_mode = 0
     show_tokens = 0
+    quiet_mode = 0
+    repl_mode = 0
+    max_tok_set = 0
     temp = 0.0
     top_k = 40
     top_p = 0.95
@@ -291,6 +458,15 @@ else
         if str_eq(cli_arg, 0, al, "--chat") == 1
           chat_mode = 1
           text_mode = 1
+        end
+        if str_eq(cli_arg, 0, al, "--quiet") == 1
+          quiet_mode = 1
+        end
+        if str_eq(cli_arg, 0, al, "--repl") == 1
+          repl_mode = 1
+          chat_mode = 1
+          text_mode = 1
+          quiet_mode = 1
         end
         if str_eq(cli_arg, 0, al, "--text") == 1
           text_mode = 1
@@ -367,6 +543,7 @@ else
             ai = ai + 1
             vl = argv(cli_arg, ai)
             n_steps = cli_parse_int(vl)
+            max_tok_set = 1
           end
         end
         if str_eq(cli_arg, 0, al, "--batch") == 1
@@ -492,6 +669,111 @@ else
         print(ts_top_id[3])
         print(ts_top_id[4])
       else
+        if repl_mode == 1
+          if max_tok_set == 0
+            n_steps = 128
+            if kv_win == 0
+              if n_steps > ts_st[20]
+                n_steps = ts_st[20]
+              end
+            end
+          end
+          tmp = ts_load_vocab()
+          pos = 0
+          close_tok = 0 - 1
+          running = 1
+          while running == 1
+            tmp = cli_emit_str_lit_prompt()
+            ln = stdin_line(ts_enc_in, 980)
+            if ln < 0
+              running = 0
+            else
+              if ln > 0
+                is_cmd = 0
+                str_put(ts_pat, 0, "/exit")
+                if cli_pat_eq(ln, 5) == 1
+                  running = 0
+                  is_cmd = 1
+                end
+                if is_cmd == 0
+                  str_put(ts_pat, 0, "/quit")
+                  if cli_pat_eq(ln, 5) == 1
+                    running = 0
+                    is_cmd = 1
+                  end
+                end
+                if is_cmd == 0
+                  str_put(ts_pat, 0, "/reset")
+                  if cli_pat_eq(ln, 6) == 1
+                    pos = 0
+                    close_tok = 0 - 1
+                    is_cmd = 1
+                    putb(10)
+                  end
+                end
+                if is_cmd == 0
+                  is_first = 0
+                  if pos == 0
+                    is_first = 1
+                  end
+                  n_pt = cli_encode_chat_turn(ln, is_first, close_tok)
+                  close_tok = 0 - 1
+                  if kv_win == 0
+                    if (pos + n_pt + n_steps + 4) >= ts_st[20]
+                      pos = 0
+                      n_pt = cli_encode_chat_turn(ln, 1, 0 - 1)
+                    end
+                  end
+                  if n_pt <= 0
+                    ts_ptoks[0] = tok
+                    n_pt = 1
+                  end
+                  rc_p = ts_prefill_batch(n_pt, pos)
+                  if rc_p < 0
+                    putb(10)
+                    pos = 0
+                  else
+                    if temp > 0.0
+                      nxt = ts_sample_top(temp, top_k, top_p)
+                    else
+                      nxt = rc_p
+                    end
+                    pos = pos + n_pt
+                    gen = 0
+                    if cli_is_stop_tok(nxt) == 1
+                      close_tok = nxt
+                      gen = n_steps
+                    else
+                      tmp = cli_emit_tok(nxt)
+                      gen = 1
+                    end
+                    while gen < n_steps
+                      rc_g = ts_forward_token(nxt, pos, 0 - 1)
+                      if rc_g < 0
+                        gen = n_steps
+                      else
+                        pos = pos + 1
+                        if temp > 0.0
+                          nxt = ts_sample_top(temp, top_k, top_p)
+                        else
+                          nxt = rc_g
+                        end
+                        if cli_is_stop_tok(nxt) == 1
+                          close_tok = nxt
+                          gen = n_steps
+                        else
+                          tmp = cli_emit_tok(nxt)
+                          gen = gen + 1
+                        end
+                      end
+                    end
+                    putb(10)
+                  end
+                end
+              end
+            end
+          end
+        else
         # Wave 9/10 flag mode (batched prefill + sampling + exact special-token chat template)
         chat_done = 0
         n_pt = 0
@@ -575,11 +857,15 @@ else
                 end
               else
                 if cf == 3
-                  # OLMoE / Tulu instruct template with exact special token IDs
+                  # OLMoE / Tulu instruct template (<|endoftext|><|user|>\n{prompt}\n<|assistant|>\n)
                   str_put(ts_pat, 0, "<|user|>")
                   id_ou = ts_find_pat_tok(8)
                   str_put(ts_pat, 0, "<|assistant|>")
                   id_oa = ts_find_pat_tok(13)
+                  if ts_st[17] >= 0
+                    ts_ptoks[n_pt] = ts_st[17]
+                    n_pt = n_pt + 1
+                  end
                   if id_ou >= 0
                     if id_oa >= 0
                       ts_ptoks[n_pt] = id_ou
@@ -595,6 +881,17 @@ else
                       n_pt = ts_encode_append(n_pt, 990, 1)
                       chat_done = 1
                     end
+                  end
+                  if chat_done == 0
+                    str_put(ts_enc_in, 990, "<|user|>")
+                    u8_write(ts_enc_in, 998, 10)
+                    n_pt = ts_encode_append(n_pt, 990, 9)
+                    n_pt = ts_encode_append(n_pt, 0, prompt_len)
+                    u8_write(ts_enc_in, 990, 10)
+                    str_put(ts_enc_in, 991, "<|assistant|>")
+                    u8_write(ts_enc_in, 1004, 10)
+                    n_pt = ts_encode_append(n_pt, 990, 15)
+                    chat_done = 1
                   end
                 end
               end
@@ -703,16 +1000,19 @@ else
         if text_mode == 1
           putb(10)
         end
-        print(caps)
-        print(ts_st[24])
-        print(ts_st[26])
-        print(ts_st[20])
-        print(ts_st[30])
-        print(ts_st[31])
-        print(ts_st[32])
-        print(n_pt)
-        print(t_pref)
-        print(t_dec)
+        if quiet_mode == 0
+          print(caps)
+          print(ts_st[24])
+          print(ts_st[26])
+          print(ts_st[20])
+          print(ts_st[30])
+          print(ts_st[31])
+          print(ts_st[32])
+          print(n_pt)
+          print(t_pref)
+          print(t_dec)
+        end
+        end
       end
       tmp = ts_close()
     else

@@ -606,14 +606,14 @@ class TestKutupV2(unittest.TestCase):
                 self.assertNotEqual(rbw.returncode, 0)
                 self.assertIn("non-exhaustive", rbw.stderr)
 
-            # 7) Companion toolchain (kutup-fmt, kutup-pkg, kutup-lsp) v2.1.0 smoke
+            # 7) Companion toolchain (kutup-fmt, kutup-pkg, kutup-lsp) v2.2.0 smoke
             import json
             fmt_bin = str(ROOT / "kutup" / "kutup-fmt")
             pkg_bin = str(ROOT / "kutup" / "kutup-pkg")
             lsp_bin = str(ROOT / "kutup" / "kutup-lsp")
-            self.assertIn("2.1.0", subprocess.run([fmt_bin, "--version"], capture_output=True, text=True).stdout)
-            self.assertIn("2.1.0", subprocess.run([pkg_bin, "--version"], capture_output=True, text=True).stdout)
-            self.assertIn("2.1.0", subprocess.run([lsp_bin, "--version"], capture_output=True, text=True).stdout)
+            self.assertIn("2.2.0", subprocess.run([fmt_bin, "--version"], capture_output=True, text=True).stdout)
+            self.assertIn("2.2.0", subprocess.run([pkg_bin, "--version"], capture_output=True, text=True).stdout)
+            self.assertIn("2.2.0", subprocess.run([lsp_bin, "--version"], capture_output=True, text=True).stdout)
             self.assertEqual(subprocess.run([fmt_bin, str(ex / "v21_shape_match.ktp")], capture_output=True).returncode, 0)
             pkg_dir = os.path.join(td, "pkg")
             os.makedirs(pkg_dir)
@@ -640,7 +640,7 @@ class TestKutupV2(unittest.TestCase):
             )
             self.assertEqual(lp.returncode, 0)
             ls_out = lp.stdout.decode()
-            for tok in ('"version":"2.1.0"', '"diagnostics":[]', '"label":"shape"', '"label":"find_byte"', '"label":"json_int"', '"label":"nproc"'):
+            for tok in ('"version":"2.2.0"', '"diagnostics":[]', '"label":"shape"', '"label":"find_byte"', '"label":"json_int"', '"label":"nproc"'):
                 self.assertIn(tok, ls_out)
 
 

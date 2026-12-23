@@ -99,7 +99,7 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--check") == 0) mode_check = 1;
         else if (strcmp(argv[i], "-w") == 0 || strcmp(argv[i], "--write") == 0) mode_write = 1;
-        else if (strcmp(argv[i], "--version") == 0) { puts("kutup-fmt 2.1.0"); return 0; }
+        else if (strcmp(argv[i], "--version") == 0) { puts("kutup-fmt 2.2.0"); return 0; }
         else if (!path) path = argv[i];
         else { fprintf(stderr, "kutup-fmt: unexpected arg '%s'\n", argv[i]); return 1; }
     }

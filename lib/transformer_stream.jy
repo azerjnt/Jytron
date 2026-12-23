@@ -5246,7 +5246,11 @@ fn ts_load_vocab()
       if has_ou == 1
         ts_st[46] = 3
       else
-        ts_st[46] = 0
+        if ts_st[51] == 1
+          ts_st[46] = 3
+        else
+          ts_st[46] = 0
+        end
       end
     end
   end

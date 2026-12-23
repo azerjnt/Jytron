@@ -41,7 +41,7 @@
 
 #include "sha256.h"
 
-#define JYTRON_VERSION "2.1.0"
+#define JYTRON_VERSION "2.2.0"
 
 static int g_prog_argc = 0;
 static int g_cpu_spin_budget = 64;
@@ -279,6 +279,7 @@ static const TrSpec TR_EXPRS[] = {
     {"file_read_at", 0, 1, 3},
     {"file_size",    0, 0, 1},
     {"file_close",   0, 0, 1},
+    {"stdin_line",   0, 1, 1},
     {"dot_i8",       0, 2, 3},
     {"dot_i8_mt",    0, 2, 4},
     {"dot_i8_mt_rep", 0, 2, 5},
@@ -3050,6 +3051,35 @@ static void vm_run_from(VM *vm, size_t start_pc) {
                     int64_t fd = vals[0];
                     if (fd < 0) { vm_push(vm, val_int(-1)); break; }
                     vm_push(vm, val_int(close((int)fd) == 0 ? 0 : -1));
+                } else if (strcmp(op, "stdin_line") == 0) {
+                    ArrayBuf *dst = vm_req_arr(vm, ins->names[0], ARR_PAK8, "stdin_line");
+                    int64_t max_n = vals[0];
+                    if (max_n < 0 || (size_t)max_n > dst->nbytes) die(2, "stdin_line: out of bounds");
+                    int64_t n = 0;
+                    int eof = 0;
+                    while (n < max_n) {
+                        unsigned char ch = 0;
+                        ssize_t r = read(STDIN_FILENO, &ch, 1);
+                        if (r < 0) {
+                            if (errno == EINTR) continue;
+                            eof = 1;
+                            break;
+                        }
+                        if (r == 0) { eof = 1; break; }
+                        if (ch == '\n') break;
+                        ((uint8_t *)dst->data)[n++] = ch;
+                    }
+                    if (n == max_n) {
+                        /* Discard rest of overlong line up to '\n' or EOF so next turn stays aligned */
+                        unsigned char ch = 0;
+                        for (;;) {
+                            ssize_t r = read(STDIN_FILENO, &ch, 1);
+                            if (r < 0) { if (errno == EINTR) continue; break; }
+                            if (r == 0 || ch == '\n') break;
+                        }
+                    }
+                    while (n > 0 && ((uint8_t *)dst->data)[n - 1] == '\r') n--;
+                    vm_push(vm, val_int((n == 0 && eof) ? -1 : n));
                 } else if (strcmp(op, "dot_i8") == 0) {
                     ArrayBuf *a = vm_req_arr(vm, ins->names[0], ARR_PAK8, "dot_i8");
                     ArrayBuf *b = vm_req_arr(vm, ins->names[1], ARR_PAK8, "dot_i8");
@@ -4111,6 +4141,11 @@ static void print_usage(void) {
     puts("  (run with no arguments to start the interactive REPL)");
     puts("commands:");
     puts("  build <file.jy> [-o <out>]   compile to a zero-libc ARM64 Linux ELF64 binary");
+    puts("  run <model> [question...]    auto-download & run LLM chat (or 1-shot answer)");
+    puts("  ask <model> <question...>    single-shot LLM answer (auto-download + auto-tune)");
+    puts("  pull <model|hf://...|url>    download & verify a GGUF model into the local cache");
+    puts("  models | list                show available aliases, cached models & RAM fit");
+    puts("  rm <alias|filename>          remove a model from the local cache");
     puts("  check <file.jy>              parse/validate syntax and includes without running");
     puts("  fmt [--check | -w] <file.jy> canonical 2-space Jytron formatter");
     puts("  test [path]                  run test_*.jy files (checks exit code 0)");
@@ -4479,10 +4514,27 @@ static int run_test_cli(int argc, char **argv) {
     return failed ? 1 : 0;
 }
 
+#include "jytron_models.h"
+
 int main(int argc, char **argv) {
     fesetround(FE_TONEAREST);
     if (invoked_as_jytronc(argv[0])) {
         return run_compiler_cli(argc - 1, argv + 1);
+    }
+    if (argc >= 2 && strcmp(argv[1], "run") == 0) {
+        return run_models_run_cli(argv[0], argc - 2, argv + 2, false);
+    }
+    if (argc >= 2 && strcmp(argv[1], "ask") == 0) {
+        return run_models_run_cli(argv[0], argc - 2, argv + 2, true);
+    }
+    if (argc >= 2 && strcmp(argv[1], "pull") == 0) {
+        return run_models_pull_cli(argc - 2, argv + 2);
+    }
+    if (argc >= 2 && (strcmp(argv[1], "models") == 0 || strcmp(argv[1], "list") == 0)) {
+        return run_models_list_cli();
+    }
+    if (argc >= 2 && strcmp(argv[1], "rm") == 0) {
+        return run_models_rm_cli(argc - 2, argv + 2);
     }
     if (argc >= 2 && strcmp(argv[1], "build") == 0) {
         return run_compiler_cli(argc - 2, argv + 2);

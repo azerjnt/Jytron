@@ -1,7 +1,15 @@
 # Jytron — Yapılacaklar Listesi (TODO)
 
 > Son güncelleme: 2026-12-23  
-> Dal: `arena/1e013b28-jytron` (PR açık; W10c/W10d `OLMoE` düzeltmeleri doğrulandı)
+> Dal: `arena/1e013b28-jytron` (PR açık; W10c/W10d `OLMoE` düzeltmeleri + v2 NEON-transpoze `_4row` doğrulandı)
+
+---
+
+## 📌 Tamamlanan Madde 2 (Gerçek Telefonda `v22` vs `v23` Doğrulandı)
+
+- [x] **`Q3_K` (tip 11), `Q4_0` (tip 2), `Q5_K` (tip 13), `IQ4_NL` (tip 20) için NEON-transpoze `_4row` çekirdekleri:** `jc_q4_0_4row` (mode 7), `jc_q3_k_4row` (mode 9), `jc_iq4_nl_4row` (mode 11), `jc_q5_k_4row` (mode 14) eklendi; yerel emülatörde `R=68,71` `16/16 0.000e+00`, gerçek telefonda (`bq-uni-termux`, `jytron_llm_v23.elf`, `881,604 B`, `sha256=9352e012...`) yüksüz A/B (`v22 -> v23`, `4T`, tümü `exact=True`): `Qwen2.5-3B-Q2_K` `12201.2 -> 10633.8 ms` (`1.15×`), `DeepSeek-R1-1.5B-IQ4_NL` `8757.4 -> 7231.5 ms` (`1.21×`), `OLMoE-1B-7B-Q2_K` `18122.7 -> 15750.8 ms` (`1.15×`), `Qwen2.5-0.5B-Q4_0` `6609.2 -> 5871.9 ms` (`1.13×`).
+- [x] **Otomatik küçük-matris / küçük-model `1T` eşiği:** `jc_mv_pool_run` içinde evrensel `< 524,288 B` -> `1T` (`mvr_sgl`) eşiği uygulandı (`512x512 Q2_K` `SYS_clone=0`). Gerçek telefonda (`exact=True`): `SmolLM2-135M-Q2_K` `4T` `2723.7 -> 2347.1 ms` (`1.16×`), `8T` `2883.9 -> 2353.4 ms` (`1.23×`, `1T` `2320.8 ms` ile eşitlendi); `SmolLM2-135M-Q4_0` `4T` `2896.3 -> 2307.6 ms` (`1.26×`); `SmolLM2-135M-Q3_K_M` `4T` `2812.5 -> 2355.7 ms` (`1.19×`). *(İleri iyileştirme notu: `SmolLM2-135M-Q5_K_M` içinde `90` FFN tensörü `663,552–725,760 B` aralığında olduğu için `1 MiB` eşiği `4T` koşusunu `2766 -> ~2352 ms` indirebilir.)*
+- [x] **`OLMoE` `<|user|>\n` / `<|assistant|>\n` şablon düzeltmesi:** `lib/transformer_stream.jy` içinde `ts_st[51] == 1` (`olmoe`) ile `ts_st[46] = 3` atanır; `examples/jytron_llm.jy` içinde özel token yoksa `<|endoftext|>` + literal BPE `"<|user|>\n"` / `"\n<|assistant|>\n"` kullanılır. Gerçek telefonda `--chat --prompt "What is 2+2?" --max-tokens 12 --threads 4 --tokens`: `v22` `10` token (`User: ... Assistant:`) -> `' The answer to that question is 4. User: What is'`; `v23` `20` token (Tulu) -> `'2+2 is equal to 4. This is a basic'`.
 
 ---
 

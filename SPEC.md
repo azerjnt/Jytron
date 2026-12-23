@@ -1,6 +1,6 @@
 # Jytron v20 Language Specification (`.jyt` Unified Streaming Core + Legacy `.jy` Compatibility)
 
-> Version: `jytronc 20.0.0` (core toolchain `2.1.0`) · Status: Unified release (2026-12-23)
+> Version: `jytronc 20.0.0` (core toolchain `2.2.0`) · Status: Unified release (2026-12-23)
 
 Jytron v20 unifies Kütüp's capability-sealed streaming syntax (`.jyt`) and zero-libc W^X compiler into **Jytron**. Kütüp no longer continues as a separate language. Legacy `.jy` programs and `jytron-pack-b/jyc2.py` remain preserved unchanged for backwards compatibility until `.jyt` reaches parity across all legacy workloads.
 

@@ -5,7 +5,7 @@
 #   - jytron-jyt  : unified Jytron v20 (.jyt / .ktp) streaming W^X compiler
 #   - jytronc     : unified dispatcher (.jyt/.ktp -> jytron-jyt, .jy -> jytron)
 #   - kutupc      : compatibility symlink -> jytron-jyt
-#   - kutup-fmt, kutup-lsp, kutup-pkg : companion zero-libc C11 tools (core 2.1.0)
+#   - kutup-fmt, kutup-lsp, kutup-pkg : companion zero-libc C11 tools (core 2.2.0)
 set -eu
 
 HERE="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
@@ -52,6 +52,12 @@ for tool in fmt lsp pkg; do
     -I"$HERE/native" -o "$BINDIR/kutup-$tool" "$HERE/kutup/kutup_${tool}.c"
   chmod 755 "$BINDIR/kutup-$tool"
 done
+
+# 5. Built-in LLM engine sources (so `jytron run/ask` works from any directory)
+SHAREDIR="${SHAREDIR:-$PREFIX/share/jytron}"
+mkdir -p "$SHAREDIR/examples" "$SHAREDIR/lib"
+cp -f "$HERE/examples/jytron_llm.jy" "$SHAREDIR/examples/"
+cp -f "$HERE/lib/"*.jy "$SHAREDIR/lib/"
 
 echo "Verifying (no Python invoked):"
 "$BINDIR/jytron" --version

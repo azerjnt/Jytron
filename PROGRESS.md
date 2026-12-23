@@ -1,6 +1,13 @@
 # Jytron v20 Progress (≤35 lines · measured vs estimated · honest limits)
 
-> Date: 2026-12-23 · Branch: `arena/1e013b28-jytron` · Tag: `v20` (local, **no push**) · Spec: `SPEC.md`
+> Date: 2026-12-23 · Branch: `arena/1e013b28-jytron` · Core version: **`2.2.0`** (`jytronc 20.0.0`) · Spec: `SPEC.md`
+
+## v2.2.0 Release (Unified Model Manager + `_4row` Kernels + Small-Matrix `1T` + `OLMoE` Tulu Chat)
+- **Zero-Python model manager (`native/jytron_models.h`):** `jytron run/ask/pull/models/rm`, global cache (`$JYTRON_MODEL_DIR` -> `$XDG_CACHE_HOME/jytron/models` -> `$HOME/.cache/jytron/models`, reuses `models_w{9,10}/`), HTTPS resume (HTTP 206/416 exit 22/33), GGUF v2/v3 + SHA-256 verify, atomic rename, auto-profiler (`<=150 MiB -> 1T` else `min(nproc,4)`, KV auto `fp16/int8/int4`), cached ARM64 engine (`~/.cache/jytron/bin/jytron_llm.elf` keyed on version + binary size/mtime + source sha256).
+- **NEON-transposed `_4row` kernels (`native/jytronc.h`):** Added `q4_0`, `q3_k`, `iq4_nl`, `q5_k` alongside `q4_k`/`q5_0`/`q6_k`/`q2_k`; emulator `R=68,71` `16/16 0.000e+00`; universal `< 524,288 B -> 1T` threshold in `jc_mv_pool_run` (`512x512 Q2_K` `SYS_clone=0`).
+- **`OLMoE` Tulu chat template (`lib/transformer_stream.jy`, `examples/jytron_llm.jy`):** Detects `ts_st[51] == 1` (`olmoe`) and BPE-encodes `"<|user|>\n"` / `"\n<|assistant|>\n"` when vocab lacks special tokens.
+- **Phone E2E A/B (`bq-uni-termux`, `jytron_llm_v23.elf` `881,604 B`, `9352e012...`, all `exact=True`):** Uncontended `4T`: `Qwen2.5-3B-Q2_K` `12201.2 -> 10633.8 ms` (`1.15×`), `DS-R1-1.5B-IQ4_NL` `8757.4 -> 7231.5 ms` (`1.21×`), `OLMoE-1B-7B-Q2_K` `18122.7 -> 15750.8 ms` (`1.15×`); `SmolLM2-135M-Q2_K` `4T` `2723.7 -> 2347.1 ms` (`1.16×`), `8T` `2883.9 -> 2353.4 ms` (`1.23×`, matches `1T` `2320.8 ms`); `SmolLM2-135M-Q4_0` `1.26×`; `SmolLM2-135M-Q3_K_M` `1.19×`; `Qwen2.5-0.5B-Q4_0` `1.13×`; `OLMoE --chat` `"What is 2+2?"` -> `'2+2 is equal to 4. This is a basic'` (was `' The answer to that question is 4. User: What is'`).
+- **Caveats:** Live `huggingface.co` pull and phone E2E `jytron run qwen` are not yet tested from this sandbox; `SmolLM2-135M-Q5_K_M` has `90` FFN tensors in `663–725 KiB` (candidate `1 MiB` threshold follow-up); `.jyt` GGUF LLM parity remains deferred.
 
 ## Measured (local x86-64 + real ARM64 phone `bq-uni-termux`, `HWCAP=0x119fff`, `ASIMDDP=1`)
 - **Unification & zero-Python install:** `install.sh` builds/installs `jytron`, `jytron-jyt`, `jytronc` (`20.0.0`), `kutupc -> jytron-jyt`, `kutup-{fmt,lsp,pkg}` (`2.1.0`). Verified with failing decoy `python3`/`python` on `PATH`: `--version`, `-c`, `.jy`, `.jyt` AArch64 (`4110 B` ELF64) — `ZERO_PYTHON_PROVEN=OK`.
