@@ -1,6 +1,59 @@
-# Jytron
+# Jytron (v20 Unified `.jyt` + Legacy `.jy`)
 
-**Jytron** is a standalone, English-only programming language and runtime written in pure C11 — with **zero Python runtime dependencies** and an integrated **zero-libc ARM64 Linux ELF64 ahead-of-time compiler** (`jytronc` / `jytron build`).
+**Jytron** unifies Kütüp's capability-sealed streaming syntax (`.jyt`) and zero-libc W^X compiler with the standalone C11 **Jytron** runtime and legacy `.jy` compiler. Kütüp does not continue as a separate language. See [`SPEC.md`](SPEC.md) for the v20 specification.
+
+One unified command (**`./install.sh`**) builds and installs with **zero Python dependency** (verified in a clean environment with a failing decoy `python3`/`python` on `PATH`):
+- **`jytronc`** (`jytronc 20.0.0`): unified dispatcher — routes `.jyt`/`.ktp` to **`jytron-jyt`** and legacy `.jy` / `-c` to **`jytron`**.
+- **`jytron-jyt`** (also symlinked as `kutupc`): zero-libc W^X compiler for `.jyt` (`arm64`, `x86_64`, `wasm32`, `wgsl`, `macho-arm64`, `spirv`), featuring `-> ekran` (or `-> @1`), default-OFF file/network capabilities (`--allow-file`, `--allow-out-file`, `--allow-net`, `--require-sha`), strict runtime bounds (`rc=2`, opt-out `--clamp-bounds`), float `±0.0` div0 traps (`rc=5`), and ported v19 NEON `SDOT.4s` / batched `lin_p8_g64` kernels (`kutup/kutup_v19_sdot.h`).
+- **`jytron`**: legacy standalone C11 runtime/VM + embedded AOT compiler (`jytron-pack-b/jyc2.py` and legacy `.jy` programs remain preserved unchanged until `.jyt` matches all legacy workloads and speed).
+- **`kutup-fmt`, `kutup-lsp`, `kutup-pkg`**: companion zero-libc C11 tools (core `2.2.0`).
+
+### Zero-Python Model Manager (`jytron` v2.2.0)
+
+```bash
+jytron run qwen                              # Auto-download from Hugging Face, auto-profile RAM/threads/KV, open chat
+jytron ask qwen "What is the capital of France?"
+jytron pull hf://owner/repo/model.gguf       # HTTP 206 resume + GGUF v2/v3 + SHA-256 verification
+jytron models                                # Catalog, cache & RAM fit
+jytron rm qwen:0.5b
+```
+
+No per-architecture or quantization wizard is needed: one unified ARM64 engine (auto-built and cached at `~/.cache/jytron/bin/jytron_llm.elf`) handles `F32/F16/Q8_0/Q4_0/Q4_1/Q5_0/Q5_1/Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/IQ4_XS/IQ4_NL/IQ3_XXS`, MoE (`OLMoE` Tulu template), runtime `AT_HWCAP_ASIMDDP` (`SDOT.4s` vs ARMv8.0 fallback), NEON-transposed `_4row` kernels (`q4_k`/`q5_0`/`q6_k`/`q2_k`/`q4_0`/`q3_k`/`iq4_nl`/`q5_k`), and automatic `< 512 KiB -> 1T` dispatch.
+
+### Jytron v20 Quick Start (`.jyt`)
+
+```bash
+./install.sh                                          # Zero-Python install into ~/.local/bin
+jytronc --version                                     # jytronc 20.0.0 (...)
+jytronc app.jyt -o app --target arm64                 # Strict default-OFF caps & bounds checks
+jytronc net_app.jyt -o net_app --allow-net            # Explicit CLI grant for network
+jytronc io_app.jyt -o io_app --allow-file --require-sha  # Explicit read + mandatory SHA-256
+jytronc examples/hello.jy -o hello                    # Legacy .jy preserved unchanged
+```
+
+Example (`.jyt`):
+
+```text
+[cap: ekran 64B]
+"merhaba jytron v20\n" -> ekran
+s: s4 = +5
+s ?
+  + : "pozitif\n" -> ekran
+  0 : "notr\n" -> ekran
+  - : "negatif\n" -> ekran
+```
+
+Release checks:
+```bash
+python3 tests_v20/run_v20_suite.py   # 10 pos + 18 neg + 9 sec/dispatch = 37/37
+python3 tests/test_kutup.py -v       # Full cross-backend test suite = 9/9
+```
+
+---
+
+## Legacy Jytron Overview (`.jy`, preserved unchanged)
+
+**Jytron** (legacy `.jy`) is a standalone, English-only programming language and runtime written in pure C11 — with **zero Python runtime dependencies** and an integrated **zero-libc ARM64 Linux ELF64 ahead-of-time compiler** (`jytronc` / `jytron build`).
 
 One ~160 KB native binary provides both:
 - **`jytron`**: Interactive REPL, bytecode VM, binary I/O with SHA-256 verification, and built-in Transformer inference ops (`embed8`, `rmsnorm`, `quant8`, `lin8`, `rope`, `kv_write`, `gqa`, `silu_mul`, `softmax`, `topk_f`, `argmax_f`).
@@ -128,9 +181,9 @@ When `jytron-pack-b/arac/arm64_emu.py` is available, `tests/run_arm64_emu.py` ex
   - **Kutup v8 dynamic `RO_BASE` (`kutup/selfhost/kutupc_self.ktp`, `116,153 B`, `238c5293...`, Kutup-Core subset, job `a1f6a3dc`):** fixed `lxi` loop cap `131072 -> 262144` (previously truncated the trailing `out[0..]` dump on full self-compile); **`S2 == S3` `233,511 B`** (`d69fd578...`, `PH0 flags=5` `0x39000`, `PH1 flags=4` `0x27`, `S1->S2` `149.40 ms`, `S2->S3` `263.87 ms`, `-10.9%` vs v7, `-77.7%` vs v5); child ELFs shrank **`63.6×–63.9×`** vs v7 (`HELLO`: `4,119 B` / `4.16 ms`, `CALC`: `4,108 B` / `3.99 ms` `[42]`, `COND_BRK`: `4,106 B` / `5.95 ms` `[28, 30]`).
   - **Local tests:** `ASan+UBSan` clean (`/tmp/jytron_w7_asan`, `kutup/kutupc_asan`); `unittest discover -s tests -v` **`31/31 OK`**.
 
-## Kutup Language (`kutup/`, v2.1.0)
+## Kutup Language (`kutup/`, v2.2.0)
 
-This repository also contains **Kutup** (`.ktp`), a standalone zero-libc compiled language built on `native/jyasm.h` and `native/sha256.h` with progressive capability seals (`[cap: ...]`), `seccomp-bpf`/`Landlock` sandboxing, embedded RFC 2083 PNG/WAV/CRC-32, HTTP/1.1 TCP server/client, tagged-union `shape` types with exhaustive matching, zero-libc `find_byte()`/`json_int()`, v2.1.0 companion tools (`kutup-lsp`, `kutup-fmt`, `kutup-pkg`), zero-lib Linux Wayland client (`kutup-wayland`), and 8 targets (`aarch64`, `x86_64`, `wasm32`/`web` v2.1.0 parity with zero JS imports, `wgsl`, plus structurally validated `macho`, `win64`, and `spirv` with `runtime_verified=no`).
+This repository also contains **Kutup** (`.ktp`), a standalone zero-libc compiled language built on `native/jyasm.h` and `native/sha256.h` with progressive capability seals (`[cap: ...]`), `seccomp-bpf`/`Landlock` sandboxing, embedded RFC 2083 PNG/WAV/CRC-32, HTTP/1.1 TCP server/client, tagged-union `shape` types with exhaustive matching, zero-libc `find_byte()`/`json_int()`, v2.2.0 companion tools (`kutup-lsp`, `kutup-fmt`, `kutup-pkg`), zero-lib Linux Wayland client (`kutup-wayland`), and 8 targets (`aarch64`, `x86_64`, `wasm32`/`web` v2.1.0 parity with zero JS imports, `wgsl`, plus structurally validated `macho`, `win64`, and `spirv` with `runtime_verified=no`).
 
 | Benchmark (`N=262,144 × 1,000`, `acc=4631209000`) | v2.0.0 | **v2.1.0 (Wave 1)** | Speedup |
 |---|---|---|---|

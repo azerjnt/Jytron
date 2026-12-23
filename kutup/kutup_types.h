@@ -8,7 +8,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#define KUTUP_VERSION "2.1.0"
+#define KUTUP_VERSION "2.2.0"
 #define K_MAX_VEC (16 * 1024 * 1024)
 #define K_MAX_VEC_LIT 65536
 #define K_MAX_CANVAS_DIM 1024
@@ -68,7 +68,9 @@ typedef enum {
     KBI_CLOCK_NS,
     KBI_NPROC,
     KBI_FIND_BYTE,
-    KBI_JSON_INT
+    KBI_JSON_INT,
+    KBI_SDOT_I8,
+    KBI_B_GET32
 } KBuiltinKind;
 
 typedef struct {
@@ -208,7 +210,10 @@ typedef enum {
     STMT_BIND_SHAPE,
     STMT_SHAPE_MATCH,
     STMT_WHEN,
-    STMT_BREAK
+    STMT_BREAK,
+    STMT_B_SET32,
+    STMT_QUANT_G64,
+    STMT_LIN_P8_G64
 } StmtKind;
 
 typedef struct Stmt Stmt;
@@ -292,6 +297,7 @@ struct Stmt {
     Expr *expr;
     Expr *idx_expr;
     Expr *plot_args[8]; /* up to 7 args for line(x0,y0,x1,y1,r,g,b) */
+    char arg_names[6][64]; /* buffer args for quant_g64 / lin_p8_g64 */
     char *str;
     size_t str_len;
     int is_html_esc;

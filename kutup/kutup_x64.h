@@ -44,7 +44,7 @@ typedef struct {
     int lbl_seq;
     int loop_depth;
     char loop_end_stack[32][48];
-    int need_div0, need_file_err, need_s4_err, need_sha_err, need_range_err, need_stdin_err, need_net_err;
+    int need_div0, need_file_err, need_s4_err, need_sha_err, need_range_err, need_stdin_err, need_net_err, need_oob_err;
     int need_sha_fn, need_png_fn, need_print_i64, need_print_f64, need_read_i64;
     int need_trig_fn, need_clock_fn, need_nproc_fn, need_dot_fn, need_pool_fn, need_line_fn, need_text_fn;
     int need_find_byte_fn, need_json_int_fn;
@@ -645,6 +645,14 @@ static inline void xcg_emit_expr(X64CG *cg, const Expr *e, int want_float) {
                     xa_pop(&cg->a, X_RAX); xa_movq_xmm_r64(&cg->a, 0, X_RAX);
                 }
                 uint8_t op = (e->op=='+') ? 0x58 : (e->op=='-') ? 0x5C : (e->op=='*') ? 0x59 : 0x5E;
+                if (op == 0x5E) {
+                    cg->need_div0 = 1;
+                    xa_movq_r64_xmm(&cg->a, X_RCX, 1);
+                    xa_mov_r64_imm(&cg->a, X_RDX, 0x7FFFFFFFFFFFFFFFULL);
+                    xa_and_r64_r64(&cg->a, X_RCX, X_RDX);
+                    xa_test_r64(&cg->a, X_RCX);
+                    xa_jcc(&cg->a, XC_E, ".err_div0");
+                }
                 xa_sd_op(&cg->a, op, 0, 1);
                 if (!want_float) xa_cvttsd2si(&cg->a, X_RAX, 0);
             } else {
@@ -937,10 +945,16 @@ static inline void xcg_emit_expr(X64CG *cg, const Expr *e, int want_float) {
                 if (strcmp(cg->vars[vi].table_cols[c].name, e->name2) == 0) ci = c;
             if (ci < 0) return;
             xcg_emit_expr(cg, e->lhs, 0);
-            /* clamp index 0..rows-1 */
-            xa_mov_r64_imm(&cg->a, X_RCX, 0); xa_test_r64(&cg->a, X_RAX); xa_cmov(&cg->a, XC_L, X_RAX, X_RCX);
-            xa_mov_r64_imm(&cg->a, X_RCX, (uint64_t)(cg->vars[vi].table_rows - 1));
-            xa_cmp_r64_r64(&cg->a, X_RAX, X_RCX); xa_cmov(&cg->a, XC_G, X_RAX, X_RCX);
+            if (g_strict_bounds) {
+                cg->need_oob_err = 1;
+                xa_cmp_r64_imm(&cg->a, X_RAX, (int32_t)cg->vars[vi].table_rows);
+                xa_jcc(&cg->a, XC_AE, ".err_oob");
+            } else {
+                /* clamp index 0..rows-1 */
+                xa_mov_r64_imm(&cg->a, X_RCX, 0); xa_test_r64(&cg->a, X_RAX); xa_cmov(&cg->a, XC_L, X_RAX, X_RCX);
+                xa_mov_r64_imm(&cg->a, X_RCX, (uint64_t)(cg->vars[vi].table_rows - 1));
+                xa_cmp_r64_r64(&cg->a, X_RAX, X_RCX); xa_cmov(&cg->a, XC_G, X_RAX, X_RCX);
+            }
             xa_shl_r64_imm(&cg->a, X_RAX, 3);
             xa_lea(&cg->a, X_RSI, X_R15, (int32_t)cg->vars[vi].table_col_off[ci]);
             xa_add_r64_r64(&cg->a, X_RSI, X_RAX);
@@ -955,9 +969,15 @@ static inline void xcg_emit_expr(X64CG *cg, const Expr *e, int want_float) {
             int vi = xcg_find_var(cg, e->name);
             if (vi < 0) return;
             xcg_emit_expr(cg, e->lhs, 0);
-            xa_mov_r64_imm(&cg->a, X_RCX, 0); xa_test_r64(&cg->a, X_RAX); xa_cmov(&cg->a, XC_L, X_RAX, X_RCX);
-            xa_mov_r64_imm(&cg->a, X_RCX, (uint64_t)(cg->vars[vi].bytes_len - 1));
-            xa_cmp_r64_r64(&cg->a, X_RAX, X_RCX); xa_cmov(&cg->a, XC_G, X_RAX, X_RCX);
+            if (g_strict_bounds) {
+                cg->need_oob_err = 1;
+                xa_cmp_r64_imm(&cg->a, X_RAX, (int32_t)cg->vars[vi].bytes_len);
+                xa_jcc(&cg->a, XC_AE, ".err_oob");
+            } else {
+                xa_mov_r64_imm(&cg->a, X_RCX, 0); xa_test_r64(&cg->a, X_RAX); xa_cmov(&cg->a, XC_L, X_RAX, X_RCX);
+                xa_mov_r64_imm(&cg->a, X_RCX, (uint64_t)(cg->vars[vi].bytes_len - 1));
+                xa_cmp_r64_r64(&cg->a, X_RAX, X_RCX); xa_cmov(&cg->a, XC_G, X_RAX, X_RCX);
+            }
             xa_lea(&cg->a, X_RSI, X_R15, (int32_t)cg->vars[vi].slot_off);
             xa_add_r64_r64(&cg->a, X_RSI, X_RAX);
             xa_load8u(&cg->a, X_RAX, X_RSI, 0);
@@ -1435,8 +1455,13 @@ static inline void xcg_emit_stmts(X64CG *cg, const Stmt *arr, int n) {
                     xcg_emit_expr(cg, s->plot_args[1], 0);
                     xa_pop(&cg->a, X_RDX);
                     char lsk[48]; snprintf(lsk, sizeof(lsk), ".xbs2_sk_%d", cg->lbl_seq++);
-                    xa_test_r64(&cg->a, X_RDX); xa_jcc(&cg->a, XC_L, lsk);
-                    xa_cmp_r64_imm(&cg->a, X_RDX, cg->vars[vi].bytes_len); xa_jcc(&cg->a, XC_GE, lsk);
+                    if (g_strict_bounds) {
+                        cg->need_oob_err = 1;
+                        xa_cmp_r64_imm(&cg->a, X_RDX, cg->vars[vi].bytes_len); xa_jcc(&cg->a, XC_AE, ".err_oob");
+                    } else {
+                        xa_test_r64(&cg->a, X_RDX); xa_jcc(&cg->a, XC_L, lsk);
+                        xa_cmp_r64_imm(&cg->a, X_RDX, cg->vars[vi].bytes_len); xa_jcc(&cg->a, XC_GE, lsk);
+                    }
                     xa_lea(&cg->a, X_RSI, X_R15, (int32_t)cg->vars[vi].slot_off);
                     xa_add_r64_r64(&cg->a, X_RSI, X_RDX);
                     xa_store8(&cg->a, X_RSI, 0, X_RAX);
@@ -1519,10 +1544,16 @@ static inline void xcg_emit_stmts(X64CG *cg, const Stmt *arr, int n) {
                 xa_push(&cg->a, X_RAX); /* file offset */
                 if (s->expr) xcg_emit_expr(cg, s->expr, 0);
                 else xa_mov_r64_imm(&cg->a, X_RAX, (uint64_t)cg->vars[vi].bytes_len);
-                xa_mov_r64_imm(&cg->a, X_RCX, (uint64_t)cg->vars[vi].bytes_len);
-                xa_cmp_r64_r64(&cg->a, X_RAX, X_RCX); xa_cmov(&cg->a, XC_G, X_RAX, X_RCX);
-                xa_mov_r64_imm(&cg->a, X_RCX, 0); xa_test_r64(&cg->a, X_RAX); xa_cmov(&cg->a, XC_L, X_RAX, X_RCX);
-                xa_push(&cg->a, X_RAX); /* clamped len */
+                if (g_strict_bounds) {
+                    cg->need_oob_err = 1;
+                    xa_cmp_r64_imm(&cg->a, X_RAX, cg->vars[vi].bytes_len);
+                    xa_jcc(&cg->a, XC_A, ".err_oob");
+                } else {
+                    xa_mov_r64_imm(&cg->a, X_RCX, (uint64_t)cg->vars[vi].bytes_len);
+                    xa_cmp_r64_r64(&cg->a, X_RAX, X_RCX); xa_cmov(&cg->a, XC_G, X_RAX, X_RCX);
+                    xa_mov_r64_imm(&cg->a, X_RCX, 0); xa_test_r64(&cg->a, X_RAX); xa_cmov(&cg->a, XC_L, X_RAX, X_RCX);
+                }
+                xa_push(&cg->a, X_RAX); /* checked/clamped len */
                 xa_mov_r64_imm(&cg->a, X_RDI, (uint64_t)-100);
                 xa_mov_r64_ro(&cg->a, X_RSI, pro);
                 xa_mov_r64_imm(&cg->a, X_RDX, 0); xa_mov_r64_imm(&cg->a, X_R10, 0);
@@ -1629,8 +1660,13 @@ static inline void xcg_emit_stmts(X64CG *cg, const Stmt *arr, int n) {
                 xcg_emit_expr(cg, s->plot_args[1], 0);
                 xa_pop(&cg->a, X_RDX);
                 char lsk[48]; snprintf(lsk, sizeof(lsk), ".xby_sk_%d", cg->lbl_seq++);
-                xa_test_r64(&cg->a, X_RDX); xa_jcc(&cg->a, XC_L, lsk);
-                xa_cmp_r64_imm(&cg->a, X_RDX, cg->vars[vi].bytes_len); xa_jcc(&cg->a, XC_GE, lsk);
+                if (g_strict_bounds) {
+                    cg->need_oob_err = 1;
+                    xa_cmp_r64_imm(&cg->a, X_RDX, cg->vars[vi].bytes_len); xa_jcc(&cg->a, XC_AE, ".err_oob");
+                } else {
+                    xa_test_r64(&cg->a, X_RDX); xa_jcc(&cg->a, XC_L, lsk);
+                    xa_cmp_r64_imm(&cg->a, X_RDX, cg->vars[vi].bytes_len); xa_jcc(&cg->a, XC_GE, lsk);
+                }
                 xa_lea(&cg->a, X_RSI, X_R15, (int32_t)cg->vars[vi].slot_off);
                 xa_add_r64_r64(&cg->a, X_RSI, X_RDX);
                 xa_store8(&cg->a, X_RSI, 0, X_RAX);
@@ -1640,15 +1676,22 @@ static inline void xcg_emit_stmts(X64CG *cg, const Stmt *arr, int n) {
             case STMT_BYTES_DUMP: {
                 int vi = xcg_find_var(cg, s->name);
                 if (vi < 0) break;
-                xcg_emit_open_write(cg, s->out_path);
-                xa_mov_r64_r64(&cg->a, X_R12, X_RAX);
                 if (s->idx_expr) xcg_emit_expr(cg, s->idx_expr, 0);
                 else xa_mov_r64_imm(&cg->a, X_RAX, (uint64_t)cg->vars[vi].bytes_len);
-                xa_mov_r64_imm(&cg->a, X_RCX, 0);
-                xa_test_r64(&cg->a, X_RAX); xa_cmov(&cg->a, XC_L, X_RAX, X_RCX);
-                xa_mov_r64_imm(&cg->a, X_RCX, (uint64_t)cg->vars[vi].bytes_len);
-                xa_cmp_r64_r64(&cg->a, X_RAX, X_RCX); xa_cmov(&cg->a, XC_G, X_RAX, X_RCX);
-                xa_mov_r64_r64(&cg->a, X_RDX, X_RAX);
+                if (g_strict_bounds) {
+                    cg->need_oob_err = 1;
+                    xa_cmp_r64_imm(&cg->a, X_RAX, cg->vars[vi].bytes_len);
+                    xa_jcc(&cg->a, XC_A, ".err_oob");
+                } else {
+                    xa_mov_r64_imm(&cg->a, X_RCX, 0);
+                    xa_test_r64(&cg->a, X_RAX); xa_cmov(&cg->a, XC_L, X_RAX, X_RCX);
+                    xa_mov_r64_imm(&cg->a, X_RCX, (uint64_t)cg->vars[vi].bytes_len);
+                    xa_cmp_r64_r64(&cg->a, X_RAX, X_RCX); xa_cmov(&cg->a, XC_G, X_RAX, X_RCX);
+                }
+                xa_push(&cg->a, X_RAX);
+                xcg_emit_open_write(cg, s->out_path);
+                xa_mov_r64_r64(&cg->a, X_R12, X_RAX);
+                xa_pop(&cg->a, X_RDX);
                 xa_mov_r64_r64(&cg->a, X_RDI, X_R12);
                 xa_lea(&cg->a, X_RSI, X_R15, (int32_t)cg->vars[vi].slot_off);
                 xa_mov_r64_imm(&cg->a, X_RAX, 1); xa_syscall(&cg->a);
@@ -1678,8 +1721,13 @@ static inline void xcg_emit_stmts(X64CG *cg, const Stmt *arr, int n) {
                 if (isf) xa_movq_r64_xmm(&cg->a, X_RAX, 0);
                 xa_pop(&cg->a, X_RDX);
                 char lsk[48]; snprintf(lsk, sizeof(lsk), ".xtb_sk_%d", cg->lbl_seq++);
-                xa_test_r64(&cg->a, X_RDX); xa_jcc(&cg->a, XC_L, lsk);
-                xa_cmp_r64_imm(&cg->a, X_RDX, cg->vars[vi].table_rows); xa_jcc(&cg->a, XC_GE, lsk);
+                if (g_strict_bounds) {
+                    cg->need_oob_err = 1;
+                    xa_cmp_r64_imm(&cg->a, X_RDX, cg->vars[vi].table_rows); xa_jcc(&cg->a, XC_AE, ".err_oob");
+                } else {
+                    xa_test_r64(&cg->a, X_RDX); xa_jcc(&cg->a, XC_L, lsk);
+                    xa_cmp_r64_imm(&cg->a, X_RDX, cg->vars[vi].table_rows); xa_jcc(&cg->a, XC_GE, lsk);
+                }
                 xa_shl_r64_imm(&cg->a, X_RDX, 3);
                 xa_lea(&cg->a, X_RSI, X_R15, (int32_t)cg->vars[vi].table_col_off[ci]);
                 xa_add_r64_r64(&cg->a, X_RSI, X_RDX);
@@ -2234,6 +2282,7 @@ static inline int kx64_compile(const Program *prog, const char *out_path, int no
     if (cg.need_json_int_fn)  xa_emit_json_int_fn(&cg.a);
     if (prog->has_serve_net) cg.need_file_err = 1;
 
+    if (cg.need_oob_err)   { xa_label(&cg.a, ".err_oob");   xa_mov_r64_imm(&cg.a, X_RDI, 2); xa_mov_r64_imm(&cg.a, X_RAX, 231); xa_syscall(&cg.a); }
     if (cg.need_file_err)  { xa_label(&cg.a, ".err_file");  xa_mov_r64_imm(&cg.a, X_RDI, 4); xa_mov_r64_imm(&cg.a, X_RAX, 231); xa_syscall(&cg.a); }
     if (cg.need_div0)      { xa_label(&cg.a, ".err_div0");  xa_mov_r64_imm(&cg.a, X_RDI, 5); xa_mov_r64_imm(&cg.a, X_RAX, 231); xa_syscall(&cg.a); }
     if (cg.need_s4_err)    { xa_label(&cg.a, ".err_s4");    xa_mov_r64_imm(&cg.a, X_RDI, 6); xa_mov_r64_imm(&cg.a, X_RAX, 231); xa_syscall(&cg.a); }

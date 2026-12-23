@@ -178,7 +178,7 @@ class TestKutupV2(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             elf = Path(td) / "draw.elf"
             res = subprocess.run(
-                [str(self.compiler), str(EXAMPLES / "draw_scene.ktp"), "-o", str(elf), "--report"],
+                [str(self.compiler), str(EXAMPLES / "draw_scene.ktp"), "-o", str(elf), "--allow-out-file", "--report"],
                 capture_output=True, text=True,
             )
             self.assertEqual(res.returncode, 0, msg=res.stderr)
@@ -250,7 +250,7 @@ class TestKutupV2(unittest.TestCase):
                         "x: s4[16] <- file[8..16]\n"
                         "(w * x) -> sum -> @1\n"
                     )
-                    res, elf, _ = self._compile(src, extra=["--report"], cwd=td)
+                    res, elf, _ = self._compile(src, extra=["--allow-file", "--report"], cwd=td)
                     self.assertEqual(res.returncode, 0, msg=res.stderr)
                     self.assertIn("rt_sha256=yes", res.stderr)
                     self.assertEqual(self._run_elf(elf, cwd=td)[:2], (0, f"{exp}\n"))
@@ -274,14 +274,14 @@ class TestKutupV2(unittest.TestCase):
                 "x: s4[16] <- file[8..16]\n"
                 "(w * x) -> sum -> @1\n"
             )
-            res, elf, _ = self._compile(src, cwd=td)
+            res, elf, _ = self._compile(src, extra=["--allow-file"], cwd=td)
             self.assertEqual(res.returncode, 0, msg=res.stderr)
             self.assertEqual(self._run_elf(elf, cwd=td)[0], 6)
 
     def test_negative_security_and_syntax_rejections(self) -> None:
         bad_cases = [
-            ("print_rejected", 'print("hello world")\n', "not kutup syntax"),
-            ("if_else_rejected", "if 1\n", "not kutup syntax"),
+            ("print_rejected", 'print("hello world")\n', "not jytron (.jyt) syntax"),
+            ("if_else_rejected", "if 1\n", "not jytron (.jyt) syntax"),
             ("s4_neg8_scalar", "a: s4 = -8\n", "-7..+7"),
             ("s4_pos8_scalar", "a: s4 = +8\n", "-7..+7"),
             ("s4_neg8_vec", "w: s4[2] = [1, -8]\n", "-7..+7"),
@@ -290,7 +290,7 @@ class TestKutupV2(unittest.TestCase):
             ("partial_pole_plus7", 's: s4 = 7\ns ?\n  +7 : "hi" -> @1\n  0 : _\n  -7 : "lo" -> @1\n', "non-exhaustive"),
             ("cap_out1_exceeded", '[cap: @1 5B]\n"hello world\\n" -> @1\n', "cap violation"),
             ("cap_ops_exceeded", '[cap: ops 3]\n"hello world\\n" -> @1\n', "cap violation"),
-            ("cap_net_denied", '[cap: net]\n"hi" -> @1\n', "expected '(' after net"),
+            ("cap_net_denied", '[cap: net]\n"hi" -> @1\n', "denied by default"),
             ("cap_exec_denied", '[cap: exec]\n"hi" -> @1\n', "denied"),
             ("file_without_cap", "w: s4[2] <- file[0..1]\n", "denied"),
             ("out_file_without_cap", 'img: canvas[4, 4]\nimg -> @file("x.ppm")\n', "denied"),
@@ -367,7 +367,7 @@ class TestKutupV2(unittest.TestCase):
             Path(td, "v2_stream.bin").write_bytes(sdata)
             shutil.copy(ex / "v2_stream_pread.ktp", Path(td, "v2_stream_pread.ktp"))
             out_sp = os.path.join(td, "v2_stream_pread")
-            cr = subprocess.run([kutupc, os.path.join(td, "v2_stream_pread.ktp"), "-o", out_sp, "--target", "x86_64"], cwd=td, capture_output=True, text=True)
+            cr = subprocess.run([kutupc, os.path.join(td, "v2_stream_pread.ktp"), "-o", out_sp, "--target", "x86_64", "--allow-file"], cwd=td, capture_output=True, text=True)
             self.assertEqual(cr.returncode, 0, msg=cr.stderr)
             rsp = subprocess.run([out_sp], cwd=td, capture_output=True, text=True, timeout=10)
             self.assertEqual((rsp.returncode, "b0=160" in rsp.stdout, "b15=175" in rsp.stdout), (0, True, True))
@@ -404,7 +404,7 @@ class TestKutupV2(unittest.TestCase):
                 ("v2_big_canvas", "v2_big.png", (512, 512), "9c4d8614bafca448"),
             ):
                 exe = os.path.join(td, nm)
-                cr = subprocess.run([kutupc, str(ex / f"{nm}.ktp"), "-o", exe, "--target", "x86_64"], cwd=td, capture_output=True, text=True)
+                cr = subprocess.run([kutupc, str(ex / f"{nm}.ktp"), "-o", exe, "--target", "x86_64", "--allow-out-file"], cwd=td, capture_output=True, text=True)
                 self.assertEqual(cr.returncode, 0, msg=cr.stderr)
                 rr = subprocess.run([exe], cwd=td, capture_output=True, text=True, timeout=20)
                 self.assertEqual(rr.returncode, 0, msg=rr.stderr)
@@ -417,7 +417,7 @@ class TestKutupV2(unittest.TestCase):
             Path(td, "v2_bigvec.s4").write_bytes(packed)
             shutil.copy(ex / "v2_avx2_pool.ktp", Path(td, "v2_avx2_pool.ktp"))
             out_av = os.path.join(td, "v2_avx2_pool")
-            cr = subprocess.run([kutupc, os.path.join(td, "v2_avx2_pool.ktp"), "-o", out_av, "--target", "x86_64"], cwd=td, capture_output=True, text=True)
+            cr = subprocess.run([kutupc, os.path.join(td, "v2_avx2_pool.ktp"), "-o", out_av, "--target", "x86_64", "--allow-file"], cwd=td, capture_output=True, text=True)
             self.assertEqual(cr.returncode, 0, msg=cr.stderr)
             rav = subprocess.run([out_av], cwd=td, capture_output=True, text=True, timeout=20)
             self.assertEqual(rav.returncode, 0)
@@ -425,7 +425,7 @@ class TestKutupV2(unittest.TestCase):
 
             # 5) Live loopback HTTP/1.1 server + client
             for nm in ("v2_http_app", "v2_http_client"):
-                cr = subprocess.run([kutupc, str(ex / f"{nm}.ktp"), "-o", os.path.join(td, nm), "--target", "x86_64"], cwd=td, capture_output=True, text=True)
+                cr = subprocess.run([kutupc, str(ex / f"{nm}.ktp"), "-o", os.path.join(td, nm), "--target", "x86_64", "--allow-net"], cwd=td, capture_output=True, text=True)
                 self.assertEqual(cr.returncode, 0, msg=cr.stderr)
             srv = subprocess.Popen([os.path.join(td, "v2_http_app")], cwd=td, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             try:
@@ -457,7 +457,7 @@ class TestKutupV2(unittest.TestCase):
 
             # 6) WGSL shader output sanity
             wg = os.path.join(td, "png_scene.wgsl")
-            self.assertEqual(subprocess.run([kutupc, str(ex / "png_scene.ktp"), "-o", wg, "--target", "wgsl"], capture_output=True).returncode, 0)
+            self.assertEqual(subprocess.run([kutupc, str(ex / "png_scene.ktp"), "-o", wg, "--target", "wgsl", "--allow-out-file"], capture_output=True).returncode, 0)
             wg_txt = Path(wg).read_text()
             self.assertIn("KutupCanvasParams", wg_txt)
             self.assertIn("fn fs_main", wg_txt)
@@ -575,7 +575,7 @@ class TestKutupV2(unittest.TestCase):
                 kp = Path(td, f"p_{name}.ktp")
                 ep = Path(td, f"p_{name}.x64")
                 kp.write_text(src_txt, encoding="utf-8")
-                self.assertEqual(subprocess.run([kutupc, str(kp), "--target", "x86_64", "-o", str(ep)], cwd=td, capture_output=True).returncode, 0)
+                self.assertEqual(subprocess.run([kutupc, str(kp), "--target", "x86_64", "--allow-file", "-o", str(ep)], cwd=td, capture_output=True).returncode, 0)
                 os.chmod(ep, 0o755)
                 rp = subprocess.run([str(ep)], cwd=td, capture_output=True, text=True, timeout=10)
                 self.assertEqual(rp.returncode, 0, msg=rp.stderr)
@@ -606,14 +606,14 @@ class TestKutupV2(unittest.TestCase):
                 self.assertNotEqual(rbw.returncode, 0)
                 self.assertIn("non-exhaustive", rbw.stderr)
 
-            # 7) Companion toolchain (kutup-fmt, kutup-pkg, kutup-lsp) v2.1.0 smoke
+            # 7) Companion toolchain (kutup-fmt, kutup-pkg, kutup-lsp) v2.2.0 smoke
             import json
             fmt_bin = str(ROOT / "kutup" / "kutup-fmt")
             pkg_bin = str(ROOT / "kutup" / "kutup-pkg")
             lsp_bin = str(ROOT / "kutup" / "kutup-lsp")
-            self.assertIn("2.1.0", subprocess.run([fmt_bin, "--version"], capture_output=True, text=True).stdout)
-            self.assertIn("2.1.0", subprocess.run([pkg_bin, "--version"], capture_output=True, text=True).stdout)
-            self.assertIn("2.1.0", subprocess.run([lsp_bin, "--version"], capture_output=True, text=True).stdout)
+            self.assertIn("2.2.0", subprocess.run([fmt_bin, "--version"], capture_output=True, text=True).stdout)
+            self.assertIn("2.2.0", subprocess.run([pkg_bin, "--version"], capture_output=True, text=True).stdout)
+            self.assertIn("2.2.0", subprocess.run([lsp_bin, "--version"], capture_output=True, text=True).stdout)
             self.assertEqual(subprocess.run([fmt_bin, str(ex / "v21_shape_match.ktp")], capture_output=True).returncode, 0)
             pkg_dir = os.path.join(td, "pkg")
             os.makedirs(pkg_dir)
@@ -640,7 +640,7 @@ class TestKutupV2(unittest.TestCase):
             )
             self.assertEqual(lp.returncode, 0)
             ls_out = lp.stdout.decode()
-            for tok in ('"version":"2.1.0"', '"diagnostics":[]', '"label":"shape"', '"label":"find_byte"', '"label":"json_int"', '"label":"nproc"'):
+            for tok in ('"version":"2.2.0"', '"diagnostics":[]', '"label":"shape"', '"label":"find_byte"', '"label":"json_int"', '"label":"nproc"'):
                 self.assertIn(tok, ls_out)
 
 

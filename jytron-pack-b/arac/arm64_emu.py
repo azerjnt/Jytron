@@ -1069,6 +1069,16 @@ class AArch64Emu:
             d, a, b = self._vu32(rd), self._vu32(rn), self._vu32(rm)
             self._set_vu32(rd, [(d[i] + a[i] * b[i]) & MASK32 for i in range(4)])
             return
+        if (w & 0xFFE0FC00) == 0x4EA09C00:  # mul.4s
+            rd, rn, rm = w & 0x1F, (w >> 5) & 0x1F, (w >> 16) & 0x1F
+            a, b = self._vu32(rn), self._vu32(rm)
+            self._set_vu32(rd, [(a[i] * b[i]) & MASK32 for i in range(4)])
+            return
+        if (w & 0xFFE0FC00) == 0x4EA0BC00:  # addp.4s
+            rd, rn, rm = w & 0x1F, (w >> 5) & 0x1F, (w >> 16) & 0x1F
+            a, b = self._vu32(rn), self._vu32(rm)
+            self._set_vu32(rd, [(a[0] + a[1]) & MASK32, (a[2] + a[3]) & MASK32, (b[0] + b[1]) & MASK32, (b[2] + b[3]) & MASK32])
+            return
         if (w & 0xFFFFFC00) == 0x4E202800:  # saddlp vd.8h, vn.16b
             rd, rn = w & 0x1F, (w >> 5) & 0x1F
             bs = [b - 256 if b >= 128 else b for b in self.v[rn]]
@@ -1261,7 +1271,7 @@ class AArch64Emu:
             pass
         if (w & 0xFF9F0000) == 0x6E040000:  # dup/ins other variants
             pass
-        if (w & 0xFFE08400) == 0x6E040400:  # ins vd.s[dst], vn.s[src]
+        if (w & 0xFFE78400) == 0x6E040400:  # ins vd.s[dst], vn.s[src]
             rd, rn = w & 0x1F, (w >> 5) & 0x1F
             dst = (w >> 19) & 3
             src = (w >> 13) & 3
@@ -1323,15 +1333,17 @@ class AArch64Emu:
             pass
         if (w & 0xFFE00000) == 0x4E809400:  # handled earlier
             pass
-        if (w & 0xFFC00000) == 0xB9400000:  # LDR W [Xn, #uimm*4]
+        if (w & 0xFFC00000) == 0xB9400000:  # LDR W [Xn|SP, #uimm*4]
             rt, rn = w & 0x1F, (w >> 5) & 0x1F
             off = ((w >> 10) & 0xFFF) * 4
-            self._sx(rt, self.mem.read_u32(self._gx(rn) + off))
+            base = (self.x[31] & MASK64) if rn == 31 else self._gx(rn)
+            self._sx(rt, self.mem.read_u32(base + off))
             return
-        if (w & 0xFFC00000) == 0xB9000000:  # STR W [Xn, #uimm*4]
+        if (w & 0xFFC00000) == 0xB9000000:  # STR W [Xn|SP, #uimm*4]
             rt, rn = w & 0x1F, (w >> 5) & 0x1F
             off = ((w >> 10) & 0xFFF) * 4
-            self.mem.write_u32(self._gx(rn) + off, self._gx(rt) & MASK32)
+            base = (self.x[31] & MASK64) if rn == 31 else self._gx(rn)
+            self.mem.write_u32(base + off, self._gx(rt) & MASK32)
             return
         if (w & 0xFFE0FC00) == 0x1E201800:  # fdiv sd, sn, sm
             rd, rn, rm = w & 0x1F, (w >> 5) & 0x1F, (w >> 16) & 0x1F

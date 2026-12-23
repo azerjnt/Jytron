@@ -37,6 +37,14 @@
 #include <string.h>
 #include <sys/stat.h>
 
+/* v20 CLI capability grants — file & network access are DEFAULT OFF! */
+static int g_allow_file = 0;
+static int g_allow_out_file = 0;
+static int g_allow_net = 0;
+static int g_require_sha = 0;
+static int g_strict_bounds = 1;
+static int g_is_jytronc = 0;
+
 #include "jyasm.h"
 #include "sha256.h"
 #include "kutup_types.h"
@@ -49,6 +57,7 @@
 #include "kutup_wasm.h"
 #include "kutup_wgsl.h"
 #include "kutup_targets_extra.h"
+#include "kutup_v19_sdot.h"
 
 /* ARM64 CSEL Xd, Xn, Xm, cond (not in jyasm.h) */
 static inline uint32_t k_csel(int d, int n, int m, int cond) {
@@ -335,10 +344,35 @@ static char *read_string(Lexer *lx, size_t *out_len) {
     return buf;
 }
 
+static void k_check_safe_path(int line, const char *path) {
+    if (!path || path[0] == '\0') k_die(line, "security: empty path denied");
+    for (const char *p = path; *p; ) {
+        while (*p == '/') p++;
+        if (p[0] == '.' && p[1] == '.' && (p[2] == '/' || p[2] == '\0')) {
+            k_die(line, "security: path traversal '..' denied in '%s'", path);
+        }
+        while (*p && *p != '/') p++;
+    }
+}
+
+static int peek_is_ekran(const Lexer *lx) {
+    size_t p = lx->pos;
+    while (p < lx->len && (lx->src[p] == ' ' || lx->src[p] == '\t')) p++;
+    if (p + 5 <= lx->len && strncmp(lx->src + p, "ekran", 5) == 0) {
+        if (p + 5 >= lx->len || (!isalnum((unsigned char)lx->src[p + 5]) && lx->src[p + 5] != '_'))
+            return 1;
+    }
+    return 0;
+}
+
 static int read_channel_any(Lexer *lx, int allow_in) {
     skip_hws(lx);
+    if (!allow_in && peek_is_ekran(lx)) {
+        lx->pos += 5;
+        return 1;
+    }
     if (lx->pos >= lx->len || lx->src[lx->pos] != '@') {
-        k_die(lx->line, allow_in ? "expected @0/@in" : "expected channel (@1, @out, @2, @err)");
+        k_die(lx->line, allow_in ? "expected @0/@in" : "expected channel (ekran, @1, @out, @ekran, @2, @err)");
     }
     lx->pos++;
     if (lx->pos < lx->len && isdigit((unsigned char)lx->src[lx->pos])) {
@@ -350,7 +384,7 @@ static int read_channel_any(Lexer *lx, int allow_in) {
         }
         if (fd == 1) return 1;
         if (fd == 2) return 2;
-        k_die(lx->line, "unsupported output channel @%" PRIu64 " (use @1/@out or @2/@err)", fd);
+        k_die(lx->line, "unsupported output channel @%" PRIu64 " (use ekran, @1/@out, or @2/@err)", fd);
     }
     char alias[64];
     if (!read_ident(lx, alias)) k_die(lx->line, "expected channel name after '@'");
@@ -358,9 +392,9 @@ static int read_channel_any(Lexer *lx, int allow_in) {
         if (strcmp(alias, "in") == 0) return 0;
         k_die(lx->line, "expected @in/@0 for input, got '@%s'", alias);
     }
-    if (strcmp(alias, "out") == 0) return 1;
+    if (strcmp(alias, "out") == 0 || strcmp(alias, "ekran") == 0) return 1;
     if (strcmp(alias, "err") == 0) return 2;
-    k_die(lx->line, "unknown channel '@%s' (use @1/@out or @2/@err)", alias);
+    k_die(lx->line, "unknown channel '@%s' (use ekran, @1/@out/@ekran, or @2/@err)", alias);
     return 1;
 }
 
@@ -599,6 +633,8 @@ static Expr *parse_primary(Lexer *lx) {
             else if (strcmp(id, "nproc") == 0)   { bi = KBI_NPROC; need_args = 0; }
             else if (strcmp(id, "find_byte") == 0){ bi = KBI_FIND_BYTE; need_args = 2; }
             else if (strcmp(id, "json_int") == 0){ bi = KBI_JSON_INT; need_args = 2; }
+            else if (strcmp(id, "sdot_i8") == 0) { bi = KBI_SDOT_I8; need_args = 3; }
+            else if (strcmp(id, "b_get32") == 0) { bi = KBI_B_GET32; need_args = 2; }
             if (bi != KBI_NONE && match_ch(lx, '(')) {
                 Expr *e = new_expr(EXPR_BUILTIN, line);
                 e->builtin = bi;
@@ -775,17 +811,23 @@ static void parse_cap_header(Lexer *lx, CapSpec *cap) {
             if (strcmp(kw, "arena") == 0) {
                 if (cap->has_arena) k_die(line, "duplicate 'arena' capability");
                 cap->has_arena = 1; cap->max_arena = read_size_lit(lx);
+            } else if (strcmp(kw, "ekran") == 0) {
+                uint64_t sz = read_size_lit(lx);
+                if (cap->has_out1) k_die(line, "duplicate ekran/@1/@out capability");
+                cap->has_out1 = 1; cap->max_out1 = sz;
             } else if (strcmp(kw, "ops") == 0) {
                 if (cap->has_ops) k_die(line, "duplicate 'ops' capability");
                 cap->has_ops = 1; cap->max_ops = read_count_lit(lx);
             } else if (strcmp(kw, "file") == 0) {
-                if (cap->has_file) k_die(line, "only one sealed file capability supported in v0.2");
+                if (!g_allow_file) k_die(line, "security: file read access is denied by default; pass --allow-file");
+                if (cap->has_file) k_die(line, "only one sealed file capability supported in v20");
                 if (!match_ch(lx, '(')) k_die(line, "expected '(' after file");
                 size_t plen = 0;
                 char *path = read_string(lx, &plen);
                 if (!path || plen == 0 || plen >= sizeof(cap->file_path)) {
                     free(path); k_die(line, "invalid file path in [cap: file(...)]");
                 }
+                k_check_safe_path(line, path);
                 memcpy(cap->file_path, path, plen + 1);
                 free(path);
                 cap->has_file = 1;
@@ -806,6 +848,9 @@ static void parse_cap_header(Lexer *lx, CapSpec *cap) {
                     cap->has_sha256 = 1;
                 }
                 if (!match_ch(lx, ')')) k_die(line, "expected ')' closing file capability");
+                if (g_require_sha && !cap->has_sha256) {
+                    k_die(line, "security: --require-sha requires sha256:\"<64-hex>\" seal on file('%s')", cap->file_path);
+                }
                 cap->file_bytes = read_entire_file(cap->file_path, &cap->file_size, line);
                 jy_sha256_hex(cap->file_bytes, cap->file_size, cap->actual_sha256);
                 if (cap->has_sha256 && !hex_equal_ci(cap->file_sha256, cap->actual_sha256)) {
@@ -813,6 +858,7 @@ static void parse_cap_header(Lexer *lx, CapSpec *cap) {
                           cap->file_path, cap->file_sha256, cap->actual_sha256);
                 }
             } else if (strcmp(kw, "out_file") == 0) {
+                if (!g_allow_out_file) k_die(line, "security: file write access is denied by default; pass --allow-out-file");
                 if (cap->has_out_file) k_die(line, "only one out_file capability supported");
                 if (!match_ch(lx, '(')) k_die(line, "expected '(' after out_file");
                 size_t plen = 0;
@@ -820,6 +866,7 @@ static void parse_cap_header(Lexer *lx, CapSpec *cap) {
                 if (!path || plen == 0 || plen >= sizeof(cap->out_file_path)) {
                     free(path); k_die(line, "invalid path in [cap: out_file(...)]");
                 }
+                k_check_safe_path(line, path);
                 memcpy(cap->out_file_path, path, plen + 1);
                 free(path);
                 if (!match_ch(lx, ')')) k_die(line, "expected ')' closing out_file capability");
@@ -843,6 +890,7 @@ static void parse_cap_header(Lexer *lx, CapSpec *cap) {
                 if (!read_u64(lx, &nw) || nw == 0 || nw > 8) k_die(line, "cpu worker cap must be in 1..8");
                 cap->has_cpu = 1; cap->max_cpu = (int)nw;
             } else if (strcmp(kw, "net") == 0) {
+                if (!g_allow_net) k_die(line, "security: network access is denied by default; pass --allow-net");
                 if (!match_ch(lx, '(')) k_die(line, "expected '(' after net");
                 cap->has_net = 1;
                 strcpy(cap->net_host, "127.0.0.1");
@@ -1063,7 +1111,7 @@ static void parse_use_module(Lexer *lx, Program *prog) {
         for (;;) {
             skip_ws_nl(lx);
             if (match_ch(lx, '}')) break;
-            if (peek_ch(lx) == '@') {
+            if (peek_ch(lx) == '@' || peek_is_ekran(lx)) {
                 int ch = read_channel_any(lx, 0);
                 if (ch == 1) granted |= KCAP_OUT1;
                 else if (ch == 2) granted |= KCAP_OUT2;
@@ -1267,6 +1315,7 @@ static void parse_stmt_into(Lexer *lx, Program *prog, Stmt **arr, int *n_arr, in
     /* Zero-libc HTTP/1.1 TCP server: serve req -> @net */
     if (match_kw(lx, "serve")) {
         require_mod_cap(line, KCAP_NET, "net");
+        if (!g_allow_net) k_die(line, "security: network access is denied by default; pass --allow-net");
         if (!prog->cap.has_net) k_die(line, "serve requires [cap: net(listen:\"host:port\")]");
         Stmt *s = push_stmt(arr, n_arr, cap_arr);
         s->kind = STMT_SERVE_NET; s->line = line;
@@ -1453,10 +1502,47 @@ static void parse_stmt_into(Lexer *lx, Program *prog, Stmt **arr, int *n_arr, in
     char id[64];
     if (peek_ident(lx, id)) {
         if (strcmp(id, "print") == 0 || strcmp(id, "Print") == 0) {
-            k_die(line, "print(...) is not Kutup syntax; use \"text\" -> @1 (or @out)");
+            k_die(line, "print(...) is not Jytron (.jyt) syntax; use \"text\" -> ekran (or -> @1)");
         }
         if (strcmp(id, "if") == 0 || strcmp(id, "else") == 0) {
-            k_die(line, "'%s' is not Kutup syntax; use 3-pole decision: x ?  + : ...  0 : ...  - : ...", id);
+            k_die(line, "'%s' is not Jytron (.jyt) syntax; use 3-pole decision: x ?  + : ...  0 : ...  - : ...", id);
+        }
+        if (strcmp(id, "b_set32") == 0 || strcmp(id, "quant_g64") == 0 || strcmp(id, "lin_p8_g64") == 0) {
+            read_ident(lx, id);
+            if (!match_ch(lx, '(')) k_die(line, "expected '(' after %s", id);
+            Stmt *s = push_stmt(arr, n_arr, cap_arr);
+            s->line = line;
+            if (strcmp(id, "b_set32") == 0) {
+                s->kind = STMT_B_SET32;
+                if (!read_ident(lx, s->name)) k_die(line, "b_set32 expects buffer name");
+                if (!match_ch(lx, ',')) k_die(line, "expected ',' in b_set32");
+                s->plot_args[0] = parse_expr(lx);
+                if (!match_ch(lx, ',')) k_die(line, "expected ',' in b_set32");
+                s->plot_args[1] = parse_expr(lx);
+            } else if (strcmp(id, "quant_g64") == 0) {
+                s->kind = STMT_QUANT_G64;
+                for (int k = 0; k < 3; k++) {
+                    if (k > 0 && !match_ch(lx, ',')) k_die(line, "expected ',' in quant_g64(x, xq, xsc, n, B)");
+                    if (!read_ident(lx, s->arg_names[k])) k_die(line, "quant_g64 arg %d must be a bytes buffer", k + 1);
+                }
+                if (!match_ch(lx, ',')) k_die(line, "expected ',' before n in quant_g64");
+                s->plot_args[0] = parse_expr(lx);
+                if (!match_ch(lx, ',')) k_die(line, "expected ',' before B in quant_g64");
+                s->plot_args[1] = parse_expr(lx);
+            } else {
+                s->kind = STMT_LIN_P8_G64;
+                for (int k = 0; k < 5; k++) {
+                    if (k > 0 && !match_ch(lx, ',')) k_die(line, "expected ',' in lin_p8_g64(w, ws, xq, xsc, y, R, K, B, mode)");
+                    if (!read_ident(lx, s->arg_names[k])) k_die(line, "lin_p8_g64 arg %d must be a bytes buffer", k + 1);
+                }
+                for (int k = 0; k < 4; k++) {
+                    if (!match_ch(lx, ',')) k_die(line, "expected ',' before arg %d in lin_p8_g64", 6 + k);
+                    s->plot_args[k] = parse_expr(lx);
+                }
+            }
+            if (!match_ch(lx, ')')) k_die(line, "expected ')' closing %s(...)", id);
+            expect_nl_or_eof(lx);
+            return;
         }
         read_ident(lx, id);
 
@@ -1491,9 +1577,11 @@ static void parse_stmt_into(Lexer *lx, Program *prog, Stmt **arr, int *n_arr, in
             }
             if (strcmp(meth, "pread") == 0) {
                 require_mod_cap(line, KCAP_FILE_R, "file");
+                if (!g_allow_file) k_die(line, "security: file read access is denied by default; pass --allow-file");
                 if (!prog->cap.has_file) k_die(line, "pread requires [cap: file(\"path\", sha256:\"...\")]");
                 size_t pl = 0; char *pp = read_string(lx, &pl);
                 if (!pp || pl >= sizeof(((Stmt*)0)->out_path)) { free(pp); k_die(lx->line, "invalid path in pread"); }
+                k_check_safe_path(lx->line, pp);
                 Stmt *s = push_stmt(arr, n_arr, cap_arr);
                 s->kind = STMT_BYTES_PREAD; s->line = line; strcpy(s->name, id);
                 memcpy(s->out_path, pp, pl + 1); free(pp);
@@ -1506,6 +1594,7 @@ static void parse_stmt_into(Lexer *lx, Program *prog, Stmt **arr, int *n_arr, in
             }
             if (strcmp(meth, "http_get") == 0) {
                 require_mod_cap(line, KCAP_NET, "net");
+                if (!g_allow_net) k_die(line, "security: network access is denied by default; pass --allow-net");
                 if (!prog->cap.has_net) k_die(line, "http_get requires [cap: net(...)]");
                 size_t hl = 0; char *hs = read_string(lx, &hl);
                 if (!hs || hl >= 128) { free(hs); k_die(lx->line, "invalid host in http_get"); }
@@ -1534,9 +1623,11 @@ static void parse_stmt_into(Lexer *lx, Program *prog, Stmt **arr, int *n_arr, in
                     skip_hws(lx);
                     if (match_ch(lx, '@') && match_kw(lx, "file") && match_ch(lx, '(')) {
                         require_mod_cap(line, KCAP_FILE_W, "out_file");
+                        if (!g_allow_out_file) k_die(line, "security: file write access is denied by default; pass --allow-out-file");
                         size_t plen = 0; char *path = read_string(lx, &plen);
                         if (!path || plen == 0 || plen >= 512) { free(path); k_die(line, "invalid path in @file"); }
                         if (!match_ch(lx, ')')) { free(path); k_die(line, "expected ')' after @file"); }
+                        k_check_safe_path(line, path);
                         if (!prog->cap.has_out_file || strcmp(prog->cap.out_file_path, path) != 0) {
                             free(path); k_die(line, "file write denied: declare matching [cap: out_file(\"...\")] first");
                         }
@@ -1553,38 +1644,42 @@ static void parse_stmt_into(Lexer *lx, Program *prog, Stmt **arr, int *n_arr, in
             lx->pos = save_pos; lx->line = save_line;
         }
 
-        /* img/snd/buf -> @file("out.ppm|png|wav|bin")  or  var -> @1 / state */
+        /* img/snd/buf -> @file("out.ppm|png|wav|bin")  or  var -> ekran / @1 / state */
         if (match_str(lx, "->")) {
             skip_hws(lx);
-            if (peek_ch(lx) == '@') {
+            if (peek_ch(lx) == '@' || peek_is_ekran(lx)) {
                 size_t sp2 = lx->pos; int sl2 = lx->line;
-                lx->pos++;
-                char kw[64];
-                if (peek_ident(lx, kw) && strcmp(kw, "file") == 0) {
-                    require_mod_cap(sl2, KCAP_FILE_W, "out_file");
-                    read_ident(lx, kw);
-                    if (!match_ch(lx, '(')) k_die(sl2, "expected '(' after @file");
-                    size_t plen = 0;
-                    char *path = read_string(lx, &plen);
-                    if (!path || plen == 0 || plen >= 512) { free(path); k_die(sl2, "invalid path in @file(...)"); }
-                    if (!match_ch(lx, ')')) { free(path); k_die(sl2, "expected ')' after @file path"); }
-                    if (!prog->cap.has_out_file || strcmp(prog->cap.out_file_path, path) != 0) {
+                if (peek_ch(lx) == '@') {
+                    lx->pos++;
+                    char kw[64];
+                    if (peek_ident(lx, kw) && strcmp(kw, "file") == 0) {
+                        require_mod_cap(sl2, KCAP_FILE_W, "out_file");
+                        if (!g_allow_out_file) k_die(sl2, "security: file write access is denied by default; pass --allow-out-file");
+                        read_ident(lx, kw);
+                        if (!match_ch(lx, '(')) k_die(sl2, "expected '(' after @file");
+                        size_t plen = 0;
+                        char *path = read_string(lx, &plen);
+                        if (!path || plen == 0 || plen >= 512) { free(path); k_die(sl2, "invalid path in @file(...)"); }
+                        if (!match_ch(lx, ')')) { free(path); k_die(sl2, "expected ')' after @file path"); }
+                        k_check_safe_path(sl2, path);
+                        if (!prog->cap.has_out_file || strcmp(prog->cap.out_file_path, path) != 0) {
+                            free(path);
+                            k_die(sl2, "file write denied: declare matching [cap: out_file(\"...\")] first");
+                        }
+                        Stmt *s = push_stmt(arr, n_arr, cap_arr);
+                        s->kind = STMT_CANVAS_DUMP; s->line = line;
+                        strcpy(s->name, id);
+                        s->dump_to_file = 1;
+                        if (ka_ends_with_ci(path, ".png")) { s->dump_fmt = 1; prog->has_png = 1; }
+                        else if (ka_ends_with_ci(path, ".wav")) { s->kind = STMT_AUDIO_DUMP; s->dump_fmt = 2; prog->has_wav = 1; }
+                        else s->dump_fmt = 0;
+                        memcpy(s->out_path, path, plen + 1);
                         free(path);
-                        k_die(sl2, "file write denied: declare matching [cap: out_file(\"...\")] first");
+                        expect_nl_or_eof(lx);
+                        return;
                     }
-                    Stmt *s = push_stmt(arr, n_arr, cap_arr);
-                    s->kind = STMT_CANVAS_DUMP; s->line = line;
-                    strcpy(s->name, id);
-                    s->dump_to_file = 1;
-                    if (ka_ends_with_ci(path, ".png")) { s->dump_fmt = 1; prog->has_png = 1; }
-                    else if (ka_ends_with_ci(path, ".wav")) { s->kind = STMT_AUDIO_DUMP; s->dump_fmt = 2; prog->has_wav = 1; }
-                    else s->dump_fmt = 0;
-                    memcpy(s->out_path, path, plen + 1);
-                    free(path);
-                    expect_nl_or_eof(lx);
-                    return;
+                    lx->pos = sp2; lx->line = sl2;
                 }
-                lx->pos = sp2; lx->line = sl2;
                 int ch = read_channel(lx);
                 require_mod_cap(line, ch == 2 ? KCAP_OUT2 : KCAP_OUT1, ch == 2 ? "@2" : "@1");
                 if (ch == 1) prog->uses_out1 = 1; else prog->uses_out2 = 1;
@@ -2020,7 +2115,7 @@ static void parse_stmt_into(Lexer *lx, Program *prog, Stmt **arr, int *n_arr, in
                 } else {
                     arm->expr = parse_expr(lx);
                     if (!match_str(lx, "->")) k_die(lx->line, "expected '-> @chan' or '-> state' in pole arm");
-                    if (peek_ch(lx) == '@') {
+                    if (peek_ch(lx) == '@' || peek_is_ekran(lx)) {
                         arm->chan = read_channel(lx);
                         require_mod_cap(lx->line, arm->chan == 2 ? KCAP_OUT2 : KCAP_OUT1, arm->chan == 2 ? "@2" : "@1");
                         if (arm->chan == 1) prog->uses_out1 = 1; else prog->uses_out2 = 1;
@@ -2030,7 +2125,7 @@ static void parse_stmt_into(Lexer *lx, Program *prog, Stmt **arr, int *n_arr, in
             } else {
                 arm->expr = parse_expr(lx);
                 if (!match_str(lx, "->")) k_die(lx->line, "expected '-> @chan' or '-> state' in pole arm");
-                if (peek_ch(lx) == '@') {
+                if (peek_ch(lx) == '@' || peek_is_ekran(lx)) {
                     arm->chan = read_channel(lx);
                     require_mod_cap(lx->line, arm->chan == 2 ? KCAP_OUT2 : KCAP_OUT1, arm->chan == 2 ? "@2" : "@1");
                     if (arm->chan == 1) prog->uses_out1 = 1; else prog->uses_out2 = 1;
@@ -2056,7 +2151,7 @@ static void parse_stmt_into(Lexer *lx, Program *prog, Stmt **arr, int *n_arr, in
 
     if (match_str(lx, "->")) {
         skip_hws(lx);
-        if (peek_ch(lx) == '@') {
+        if (peek_ch(lx) == '@' || peek_is_ekran(lx)) {
             Stmt *s = push_stmt(arr, n_arr, cap_arr);
             s->kind = STMT_OUT_EXPR; s->line = line; s->expr = e; s->chan = read_channel(lx);
             require_mod_cap(line, s->chan == 2 ? KCAP_OUT2 : KCAP_OUT1, s->chan == 2 ? "@2" : "@1");
@@ -2160,6 +2255,8 @@ static int64_t checked_div(int64_t a, int64_t b, int line) {
     return a / b;
 }
 
+static int g_v19_hwcap_used;
+
 static void check_expr(Program *prog, Expr *e, int no_fold, int active_rule_idx) {
     if (!e) return;
     switch (e->kind) {
@@ -2179,6 +2276,32 @@ static void check_expr(Program *prog, Expr *e, int no_fold, int active_rule_idx)
             check_expr(prog, e->lhs, no_fold, active_rule_idx);
             break;
         case EXPR_BUILTIN: {
+            if (e->builtin == KBI_SDOT_I8) {
+                if (e->args[0]->kind != EXPR_VAR || e->args[1]->kind != EXPR_VAR)
+                    k_die(e->line, "sdot_i8(a, b, n) expects bytes buffer variables");
+                VarInfo *va = find_var(prog, e->args[0]->name);
+                VarInfo *vb = find_var(prog, e->args[1]->name);
+                if (!va || va->kind != VAR_BYTES || !vb || vb->kind != VAR_BYTES)
+                    k_die(e->line, "sdot_i8(a, b, n) requires bytes buffers");
+                check_expr(prog, e->args[2], no_fold, active_rule_idx);
+                if (!e->args[2]->is_const || e->args[2]->is_float)
+                    k_die(e->line, "sdot_i8 length n must be a constant integer");
+                int64_t n = e->args[2]->cval;
+                if (n <= 0 || (n % 16) != 0 || n > va->bytes_len || n > vb->bytes_len)
+                    k_die(e->line, "sdot_i8 length %" PRId64 " out of bounds or not multiple of 16", n);
+                g_v19_hwcap_used = 1;
+                e->is_float = 0;
+                break;
+            }
+            if (e->builtin == KBI_B_GET32) {
+                if (e->args[0]->kind != EXPR_VAR) k_die(e->line, "b_get32(buf, off) expects bytes buffer variable");
+                VarInfo *bv = find_var(prog, e->args[0]->name);
+                if (!bv || bv->kind != VAR_BYTES) k_die(e->line, "b_get32: '%s' is not a bytes buffer", e->args[0]->name);
+                check_expr(prog, e->args[1], no_fold, active_rule_idx);
+                if (bv->bytes_len < 4) k_die(e->line, "b_get32: buffer '%s' smaller than 4 bytes", bv->name);
+                e->is_float = 0;
+                break;
+            }
             if (e->builtin == KBI_FIND_BYTE || e->builtin == KBI_JSON_INT) {
                 Expr *b = e->args[0];
                 if (b->kind == EXPR_VAR) {
@@ -2381,6 +2504,11 @@ typedef struct {
     int need_sha_err_lbl;
     int need_range_err_lbl;
     int need_stdin_err_lbl;
+    int need_oob_err_lbl;
+    int need_v19_sdot_fn;
+    int need_v19_quant_fn;
+    int need_v19_lin_fn;
+    uint64_t kv19_hwcap_off;
     int need_f64_print_fn;
     int need_png_fn;
     int need_pool_fns;
@@ -2863,7 +2991,8 @@ static int expr_is_float_cg(Codegen *cg, const Expr *e) {
     if (e->kind == EXPR_BUILTIN) {
         if (e->builtin == KBI_SQRT || e->builtin == KBI_SIN || e->builtin == KBI_COS) return 1;
         if (e->builtin == KBI_CLOCK_NS || e->builtin == KBI_NPROC ||
-            e->builtin == KBI_FIND_BYTE || e->builtin == KBI_JSON_INT) return 0;
+            e->builtin == KBI_FIND_BYTE || e->builtin == KBI_JSON_INT ||
+            e->builtin == KBI_SDOT_I8 || e->builtin == KBI_B_GET32) return 0;
         for (int i = 0; i < e->n_args; i++) if (expr_is_float_cg(cg, e->args[i])) return 1;
         return 0;
     }
@@ -2909,10 +3038,17 @@ static void emit_expr(Codegen *cg, Expr *e) {
             for (int c = 0; c < tv->n_table_cols; c++) if (strcmp(tv->table_cols[c].name, e->name2) == 0) ci = c;
             emit_expr(cg, e->lhs);
             uint64_t m = emit_mark(cg);
-            ja_load_u64(&cg->a, 9, 0);
-            ja_e(&cg->a, ja_cmp_i(0, 0)); ja_e(&cg->a, k_csel(0, 9, 0, JA_LT));
-            ja_load_u64(&cg->a, 9, (uint64_t)(tv->table_rows - 1));
-            ja_e(&cg->a, ja_cmp_r(0, 9)); ja_e(&cg->a, k_csel(0, 9, 0, JA_GT));
+            if (g_strict_bounds) {
+                cg->need_oob_err_lbl = 1;
+                ja_e(&cg->a, ja_cmp_i(0, 0)); ja_bcond(&cg->a, JA_LT, ".err_oob");
+                ja_load_u64(&cg->a, 9, (uint64_t)tv->table_rows);
+                ja_e(&cg->a, ja_cmp_r(0, 9)); ja_bcond(&cg->a, JA_GE, ".err_oob");
+            } else {
+                ja_load_u64(&cg->a, 9, 0);
+                ja_e(&cg->a, ja_cmp_i(0, 0)); ja_e(&cg->a, k_csel(0, 9, 0, JA_LT));
+                ja_load_u64(&cg->a, 9, (uint64_t)(tv->table_rows - 1));
+                ja_e(&cg->a, ja_cmp_r(0, 9)); ja_e(&cg->a, k_csel(0, 9, 0, JA_GT));
+            }
             ja_add_imm_any(&cg->a, 10, 20, tv->table_col_off[ci], 15);
             ja_e(&cg->a, ka64_ldr_x_lsl3(0, 10, 0));
             ops_since(cg, m);
@@ -2922,10 +3058,17 @@ static void emit_expr(Codegen *cg, Expr *e) {
             VarInfo *bv = find_var(cg->prog, e->name);
             emit_expr(cg, e->lhs);
             uint64_t m = emit_mark(cg);
-            ja_load_u64(&cg->a, 9, 0);
-            ja_e(&cg->a, ja_cmp_i(0, 0)); ja_e(&cg->a, k_csel(0, 9, 0, JA_LT));
-            ja_load_u64(&cg->a, 9, (uint64_t)(bv->bytes_len - 1));
-            ja_e(&cg->a, ja_cmp_r(0, 9)); ja_e(&cg->a, k_csel(0, 9, 0, JA_GT));
+            if (g_strict_bounds) {
+                cg->need_oob_err_lbl = 1;
+                ja_e(&cg->a, ja_cmp_i(0, 0)); ja_bcond(&cg->a, JA_LT, ".err_oob");
+                ja_load_u64(&cg->a, 9, (uint64_t)bv->bytes_len);
+                ja_e(&cg->a, ja_cmp_r(0, 9)); ja_bcond(&cg->a, JA_GE, ".err_oob");
+            } else {
+                ja_load_u64(&cg->a, 9, 0);
+                ja_e(&cg->a, ja_cmp_i(0, 0)); ja_e(&cg->a, k_csel(0, 9, 0, JA_LT));
+                ja_load_u64(&cg->a, 9, (uint64_t)(bv->bytes_len - 1));
+                ja_e(&cg->a, ja_cmp_r(0, 9)); ja_e(&cg->a, k_csel(0, 9, 0, JA_GT));
+            }
             ja_add_imm_any(&cg->a, 10, 20, bv->slot_off, 15);
             ja_e(&cg->a, ja_ldrb_r(0, 10, 0));
             ops_since(cg, m);
@@ -3043,7 +3186,14 @@ static void emit_expr(Codegen *cg, Expr *e) {
                 if (e->op == '+') ja_e(&cg->a, ka64_fadd_d(0, 0, 1));
                 else if (e->op == '-') ja_e(&cg->a, ka64_fsub_d(0, 0, 1));
                 else if (e->op == '*') ja_e(&cg->a, ka64_fmul_d(0, 0, 1));
-                else if (e->op == '/') ja_e(&cg->a, ka64_fdiv_d(0, 0, 1));
+                else if (e->op == '/') {
+                    if (g_strict_bounds) {
+                        cg->need_div0_lbl = 1;
+                        ja_e(&cg->a, 0x1E602008U | (1U << 5)); /* fcmp d1, #0.0 */
+                        ja_bcond(&cg->a, JA_EQ, ".err_div0");
+                    }
+                    ja_e(&cg->a, ka64_fdiv_d(0, 0, 1));
+                }
                 ja_e(&cg->a, ka64_fmov_x_d(0, 0));
             } else {
                 if (e->op == '+') ja_e(&cg->a, ja_add_r(0, 9, 0));
@@ -3350,6 +3500,29 @@ static void emit_expr(Codegen *cg, Expr *e) {
                         }
                     }
                     ja_bl(&cg->a, ".k_json_int");
+                    break;
+                }
+                case KBI_SDOT_I8: {
+                    cg->need_v19_sdot_fn = 1;
+                    cg->sdot_insns += 4;
+                    VarInfo *va = find_var(cg->prog, e->args[0]->name);
+                    VarInfo *vb = find_var(cg->prog, e->args[1]->name);
+                    ja_add_imm_any(&cg->a, 0, 20, va->slot_off, 15);
+                    ja_add_imm_any(&cg->a, 1, 20, vb->slot_off, 15);
+                    ja_load_u64(&cg->a, 2, (uint64_t)e->args[2]->cval);
+                    ja_bl(&cg->a, ".kv19_sdot_i8");
+                    cg->ops_cur += (uint64_t)e->args[2]->cval * 2ULL;
+                    break;
+                }
+                case KBI_B_GET32: {
+                    VarInfo *bv = find_var(cg->prog, e->args[0]->name);
+                    emit_expr(cg, e->args[1]);
+                    cg->need_oob_err_lbl = 1;
+                    ja_e(&cg->a, ja_cmp_i(0, 0)); ja_bcond(&cg->a, JA_LT, ".err_oob");
+                    ja_load_u64(&cg->a, 9, (uint64_t)(bv->bytes_len - 4));
+                    ja_e(&cg->a, ja_cmp_r(0, 9)); ja_bcond(&cg->a, JA_GT, ".err_oob");
+                    ja_add_imm_any(&cg->a, 10, 20, bv->slot_off, 15);
+                    ja_e(&cg->a, ja_ldr_w_r(0, 10, 0));
                     break;
                 }
                 default:
@@ -3843,6 +4016,62 @@ static void prescan_stmts(Program *prog, Codegen *cg, Stmt *arr, int n_arr, int 
                 check_expr(prog, s->plot_args[0], no_fold, -1);
                 check_expr(prog, s->plot_args[1], no_fold, -1);
                 break;
+            case STMT_B_SET32: {
+                VarInfo *bv = find_var(prog, s->name);
+                if (!bv || bv->kind != VAR_BYTES) k_die(s->line, "b_set32: '%s' is not a bytes buffer", s->name);
+                if (bv->bytes_len < 4) k_die(s->line, "b_set32: buffer '%s' smaller than 4 bytes", s->name);
+                check_expr(prog, s->plot_args[0], no_fold, -1);
+                check_expr(prog, s->plot_args[1], no_fold, -1);
+                break;
+            }
+            case STMT_QUANT_G64: {
+                VarInfo *vx = find_var(prog, s->arg_names[0]);
+                VarInfo *vxq = find_var(prog, s->arg_names[1]);
+                VarInfo *vxsc = find_var(prog, s->arg_names[2]);
+                if (!vx || vx->kind != VAR_BYTES || !vxq || vxq->kind != VAR_BYTES || !vxsc || vxsc->kind != VAR_BYTES)
+                    k_die(s->line, "quant_g64(x, xq, xsc, n, B) expects 3 bytes buffers");
+                check_expr(prog, s->plot_args[0], no_fold, -1);
+                check_expr(prog, s->plot_args[1], no_fold, -1);
+                if (!s->plot_args[0]->is_const || !s->plot_args[1]->is_const)
+                    k_die(s->line, "quant_g64 expects constant integer n and B");
+                int64_t n = s->plot_args[0]->cval, B = s->plot_args[1]->cval;
+                if (n < 64 || (n % 64) != 0 || B < 1 || B > 8)
+                    k_die(s->line, "quant_g64 requires n >= 64 (mult of 64) and B in 1..8");
+                if (vx->bytes_len < B * n * 4 || vxq->bytes_len < B * n || vxsc->bytes_len < B * (n / 64) * 4)
+                    k_die(s->line, "quant_g64 buffer size out of bounds for n=%" PRId64 ", B=%" PRId64, n, B);
+                cg->ops_cur += (uint64_t)(B * n * 4);
+                break;
+            }
+            case STMT_LIN_P8_G64: {
+                VarInfo *vw = find_var(prog, s->arg_names[0]);
+                VarInfo *vws = find_var(prog, s->arg_names[1]);
+                VarInfo *vxq = find_var(prog, s->arg_names[2]);
+                VarInfo *vxsc = find_var(prog, s->arg_names[3]);
+                VarInfo *vy = find_var(prog, s->arg_names[4]);
+                if (!vw || vw->kind != VAR_BYTES || !vws || vws->kind != VAR_BYTES ||
+                    !vxq || vxq->kind != VAR_BYTES || !vxsc || vxsc->kind != VAR_BYTES ||
+                    !vy || vy->kind != VAR_BYTES)
+                    k_die(s->line, "lin_p8_g64(w, ws, xq, xsc, y, R, K, B, mode) expects 5 bytes buffers");
+                for (int k = 0; k < 4; k++) {
+                    check_expr(prog, s->plot_args[k], no_fold, -1);
+                    if (!s->plot_args[k]->is_const || s->plot_args[k]->is_float)
+                        k_die(s->line, "lin_p8_g64 expects constant integer R, K, B, mode");
+                }
+                int64_t R = s->plot_args[0]->cval, K = s->plot_args[1]->cval;
+                int64_t B = s->plot_args[2]->cval, mode = s->plot_args[3]->cval;
+                if (R < 1 || K < 64 || (K % 64) != 0 || B < 1 || B > 8 || mode < 0 || mode > 2)
+                    k_die(s->line, "lin_p8_g64 invalid shape/mode (R>=1, K>=64 mult 64, B in 1..8, mode in 0..2)");
+                int64_t ng = K / 64;
+                int64_t need_ws = (mode == 0) ? (R * ng * 2) : (R * 2);
+                int64_t need_xsc = (mode == 2) ? (B * 4) : (B * ng * 4);
+                if (vw->bytes_len < R * K || vws->bytes_len < need_ws ||
+                    vxq->bytes_len < B * K || vxsc->bytes_len < need_xsc ||
+                    vy->bytes_len < B * R * 4)
+                    k_die(s->line, "lin_p8_g64 buffer size out of bounds for R=%" PRId64 " K=%" PRId64 " B=%" PRId64 " mode=%" PRId64, R, K, B, mode);
+                g_v19_hwcap_used = 1;
+                cg->ops_cur += (uint64_t)(R * K * B * 2);
+                break;
+            }
             case STMT_BYTES_DUMP: {
                 VarInfo *bv = find_var(prog, s->name);
                 if (!bv || bv->kind != VAR_BYTES) k_die(s->line, "'%s' is not a bytes buffer", s->name);
@@ -4408,10 +4637,17 @@ static void emit_stmts(Program *prog, Codegen *cg, Stmt *arr, int n_arr, int is_
                 if (s->idx_expr) emit_expr(cg, s->idx_expr); else ja_load_u64(&cg->a, 0, 0);
                 ja_e(&cg->a, ja_stp_pre(0, 31, 31, -16));
                 if (s->expr) emit_expr(cg, s->expr); else ja_load_u64(&cg->a, 0, (uint64_t)bv->bytes_len);
-                ja_load_u64(&cg->a, 9, (uint64_t)bv->bytes_len);
-                ja_e(&cg->a, ja_cmp_r(0, 9)); ja_e(&cg->a, k_csel(0, 9, 0, JA_GT));
-                ja_load_u64(&cg->a, 9, 0);
-                ja_e(&cg->a, ja_cmp_i(0, 0)); ja_e(&cg->a, k_csel(0, 9, 0, JA_LT));
+                if (g_strict_bounds) {
+                    cg->need_oob_err_lbl = 1;
+                    ja_load_u64(&cg->a, 9, (uint64_t)bv->bytes_len);
+                    ja_e(&cg->a, ja_cmp_r(0, 9));
+                    ja_bcond(&cg->a, JA_HI, ".err_oob");
+                } else {
+                    ja_load_u64(&cg->a, 9, (uint64_t)bv->bytes_len);
+                    ja_e(&cg->a, ja_cmp_r(0, 9)); ja_e(&cg->a, k_csel(0, 9, 0, JA_GT));
+                    ja_load_u64(&cg->a, 9, 0);
+                    ja_e(&cg->a, ja_cmp_i(0, 0)); ja_e(&cg->a, k_csel(0, 9, 0, JA_LT));
+                }
                 ja_e(&cg->a, ja_mov(22, 0)); /* len */
                 ja_e(&cg->a, ja_ldp_post(23, 31, 31, 16)); /* file offset */
                 ja_load_i64(&cg->a, 0, -100);
@@ -4459,10 +4695,62 @@ static void emit_stmts(Program *prog, Codegen *cg, Stmt *arr, int n_arr, int is_
                 ja_e(&cg->a, ja_stp_pre(0, 31, 31, -16));
                 emit_expr(cg, s->plot_args[1]);
                 ja_e(&cg->a, ja_ldp_post(9, 31, 31, 16));
-                ja_load_u64(&cg->a, 10, 0); ja_e(&cg->a, ja_cmp_i(9, 0)); ja_e(&cg->a, k_csel(9, 10, 9, JA_LT));
-                ja_load_u64(&cg->a, 10, (uint64_t)(bv->bytes_len - 1)); ja_e(&cg->a, ja_cmp_r(9, 10)); ja_e(&cg->a, k_csel(9, 10, 9, JA_GT));
+                if (g_strict_bounds) {
+                    cg->need_oob_err_lbl = 1;
+                    ja_e(&cg->a, ja_cmp_i(9, 0)); ja_bcond(&cg->a, JA_LT, ".err_oob");
+                    ja_load_u64(&cg->a, 10, (uint64_t)bv->bytes_len); ja_e(&cg->a, ja_cmp_r(9, 10)); ja_bcond(&cg->a, JA_GE, ".err_oob");
+                } else {
+                    ja_load_u64(&cg->a, 10, 0); ja_e(&cg->a, ja_cmp_i(9, 0)); ja_e(&cg->a, k_csel(9, 10, 9, JA_LT));
+                    ja_load_u64(&cg->a, 10, (uint64_t)(bv->bytes_len - 1)); ja_e(&cg->a, ja_cmp_r(9, 10)); ja_e(&cg->a, k_csel(9, 10, 9, JA_GT));
+                }
                 ja_add_imm_any(&cg->a, 10, 20, bv->slot_off, 15);
                 ja_e(&cg->a, ja_strb_r(0, 10, 9));
+                break;
+            }
+            case STMT_B_SET32: {
+                VarInfo *bv = find_var(prog, s->name);
+                emit_expr(cg, s->plot_args[0]);
+                ja_e(&cg->a, ja_stp_pre(0, 31, 31, -16));
+                emit_expr(cg, s->plot_args[1]);
+                ja_e(&cg->a, ja_ldp_post(9, 31, 31, 16));
+                cg->need_oob_err_lbl = 1;
+                ja_e(&cg->a, ja_cmp_i(9, 0)); ja_bcond(&cg->a, JA_LT, ".err_oob");
+                ja_load_u64(&cg->a, 10, (uint64_t)(bv->bytes_len - 4)); ja_e(&cg->a, ja_cmp_r(9, 10)); ja_bcond(&cg->a, JA_GT, ".err_oob");
+                ja_add_imm_any(&cg->a, 10, 20, bv->slot_off, 15);
+                ja_e(&cg->a, ja_str_w_r(0, 10, 9));
+                break;
+            }
+            case STMT_QUANT_G64: {
+                cg->need_v19_quant_fn = 1;
+                VarInfo *vx = find_var(prog, s->arg_names[0]);
+                VarInfo *vxq = find_var(prog, s->arg_names[1]);
+                VarInfo *vxsc = find_var(prog, s->arg_names[2]);
+                ja_add_imm_any(&cg->a, 0, 20, vx->slot_off, 15);
+                ja_add_imm_any(&cg->a, 1, 20, vxq->slot_off, 15);
+                ja_add_imm_any(&cg->a, 2, 20, vxsc->slot_off, 15);
+                ja_load_u64(&cg->a, 3, (uint64_t)s->plot_args[0]->cval);
+                ja_load_u64(&cg->a, 4, (uint64_t)s->plot_args[1]->cval);
+                ja_bl(&cg->a, ".kv19_quant_g64");
+                break;
+            }
+            case STMT_LIN_P8_G64: {
+                cg->need_v19_lin_fn = 1;
+                cg->sdot_insns += 16;
+                VarInfo *vw = find_var(prog, s->arg_names[0]);
+                VarInfo *vws = find_var(prog, s->arg_names[1]);
+                VarInfo *vxq = find_var(prog, s->arg_names[2]);
+                VarInfo *vxsc = find_var(prog, s->arg_names[3]);
+                VarInfo *vy = find_var(prog, s->arg_names[4]);
+                ja_add_imm_any(&cg->a, 0, 20, vw->slot_off, 15);
+                ja_add_imm_any(&cg->a, 1, 20, vws->slot_off, 15);
+                ja_add_imm_any(&cg->a, 2, 20, vxq->slot_off, 15);
+                ja_add_imm_any(&cg->a, 3, 20, vxsc->slot_off, 15);
+                ja_add_imm_any(&cg->a, 4, 20, vy->slot_off, 15);
+                ja_load_u64(&cg->a, 5, (uint64_t)s->plot_args[0]->cval);
+                ja_load_u64(&cg->a, 6, (uint64_t)s->plot_args[1]->cval);
+                ja_load_u64(&cg->a, 7, (uint64_t)s->plot_args[2]->cval);
+                ja_load_u64(&cg->a, 8, (uint64_t)s->plot_args[3]->cval);
+                ja_bl(&cg->a, ".kv19_lin_p8_g64");
                 break;
             }
             case STMT_BYTES_DUMP: {
@@ -4471,9 +4759,16 @@ static void emit_stmts(Program *prog, Codegen *cg, Stmt *arr, int n_arr, int is_
                 cg->need_file_err_lbl = 1;
                 if (s->idx_expr) emit_expr(cg, s->idx_expr);
                 else ja_load_u64(&cg->a, 0, (uint64_t)bv->bytes_len);
-                /* clamp length to [0, bytes_len] */
-                ja_load_u64(&cg->a, 9, 0); ja_e(&cg->a, ja_cmp_i(0, 0)); ja_e(&cg->a, k_csel(0, 9, 0, JA_LT));
-                ja_load_u64(&cg->a, 9, (uint64_t)bv->bytes_len); ja_e(&cg->a, ja_cmp_r(0, 9)); ja_e(&cg->a, k_csel(0, 9, 0, JA_GT));
+                if (g_strict_bounds) {
+                    cg->need_oob_err_lbl = 1;
+                    ja_load_u64(&cg->a, 9, (uint64_t)bv->bytes_len);
+                    ja_e(&cg->a, ja_cmp_r(0, 9));
+                    ja_bcond(&cg->a, JA_HI, ".err_oob");
+                } else {
+                    /* clamp length to [0, bytes_len] */
+                    ja_load_u64(&cg->a, 9, 0); ja_e(&cg->a, ja_cmp_i(0, 0)); ja_e(&cg->a, k_csel(0, 9, 0, JA_LT));
+                    ja_load_u64(&cg->a, 9, (uint64_t)bv->bytes_len); ja_e(&cg->a, ja_cmp_r(0, 9)); ja_e(&cg->a, k_csel(0, 9, 0, JA_GT));
+                }
                 ja_e(&cg->a, ja_mov(22, 0));
                 ja_load_i64(&cg->a, 0, -100);
                 ja_add_imm_any(&cg->a, 1, 19, (uint64_t)path_ro, 15);
@@ -4506,8 +4801,14 @@ static void emit_stmts(Program *prog, Codegen *cg, Stmt *arr, int n_arr, int is_
                 ja_e(&cg->a, ja_stp_pre(0, 31, 31, -16));
                 emit_expr(cg, s->expr);
                 ja_e(&cg->a, ja_ldp_post(9, 31, 31, 16));
-                ja_load_u64(&cg->a, 10, 0); ja_e(&cg->a, ja_cmp_i(9, 0)); ja_e(&cg->a, k_csel(9, 10, 9, JA_LT));
-                ja_load_u64(&cg->a, 10, (uint64_t)(tv->table_rows - 1)); ja_e(&cg->a, ja_cmp_r(9, 10)); ja_e(&cg->a, k_csel(9, 10, 9, JA_GT));
+                if (g_strict_bounds) {
+                    cg->need_oob_err_lbl = 1;
+                    ja_e(&cg->a, ja_cmp_i(9, 0)); ja_bcond(&cg->a, JA_LT, ".err_oob");
+                    ja_load_u64(&cg->a, 10, (uint64_t)tv->table_rows); ja_e(&cg->a, ja_cmp_r(9, 10)); ja_bcond(&cg->a, JA_GE, ".err_oob");
+                } else {
+                    ja_load_u64(&cg->a, 10, 0); ja_e(&cg->a, ja_cmp_i(9, 0)); ja_e(&cg->a, k_csel(9, 10, 9, JA_LT));
+                    ja_load_u64(&cg->a, 10, (uint64_t)(tv->table_rows - 1)); ja_e(&cg->a, ja_cmp_r(9, 10)); ja_e(&cg->a, k_csel(9, 10, 9, JA_GT));
+                }
                 ja_add_imm_any(&cg->a, 10, 20, tv->table_col_off[ci], 15);
                 ja_e(&cg->a, ka64_str_x_lsl3(0, 10, 9));
                 break;
@@ -4709,6 +5010,7 @@ static void compile_program(Program *prog, Codegen *cg, int no_fold) {
     memset(saved_ro_offsets, 0, sizeof(saved_ro_offsets));
 
     /* Pass 1: prescan top-level stmts (and rules get emitted as cold functions after _start exit!) */
+    g_v19_hwcap_used = 0;
     uint64_t arena_off = 0, max_file_chunk = 0;
     int need_print = 0, need_stdin = 0, need_fpath = 0;
     prescan_stmts(prog, cg, prog->stmts, prog->n_stmts, no_fold, &arena_off, &max_file_chunk, &need_print, &need_stdin, &need_fpath, 0);
@@ -4747,6 +5049,11 @@ static void compile_program(Program *prog, Codegen *cg, int no_fold) {
         cg->pool_ptr_off = arena_off;
         arena_off += 16;
         cg->need_pool_fns = 1;
+    }
+    if (g_v19_hwcap_used) {
+        arena_off = align16(arena_off);
+        cg->kv19_hwcap_off = arena_off;
+        arena_off += 16;
     }
     cg->pool_min = prog->cap.pool_min > 0 ? prog->cap.pool_min : K_DEFAULT_POOL_MIN;
     if (cg->max_arena_off > arena_off) arena_off = cg->max_arena_off;
@@ -4821,6 +5128,14 @@ static void compile_program(Program *prog, Codegen *cg, int no_fold) {
         cg->ops_cur += blocks * 2600ULL;
     }
 
+    /* Probe AT_HWCAP_ASIMDDP once at startup when v19 SDOT/lin kernels are used
+     * (avoids ~1 ms/call /proc/self/auxv overhead on Android/Termux kernels). */
+    if (g_v19_hwcap_used) {
+        ka64_emit_probe_hwcap_sdot(&cg->a, 9, ".kv19_init_hw");
+        ja_add_imm_any(&cg->a, 10, 20, cg->kv19_hwcap_off, 15);
+        ja_e(&cg->a, ja_str_o(9, 10, 0));
+    }
+
     g_replay_off = 0;
 
     /* Emit top-level statements, restoring exact vec_ro_off by name right after STMT_BIND_VEC_LIT */
@@ -4856,8 +5171,12 @@ static void compile_program(Program *prog, Codegen *cg, int no_fold) {
     if (cg->need_text_fn)  ka64_emit_text_fn(&cg->a);
     if (cg->need_find_byte_fn) ka64_emit_find_byte_fn(&cg->a);
     if (cg->need_json_int_fn)  ka64_emit_json_int_fn(&cg->a);
+    if (cg->need_v19_sdot_fn)  kv19_emit_sdot_i8_fn(&cg->a, cg->kv19_hwcap_off);
+    if (cg->need_v19_quant_fn) kv19_emit_quant_g64_fn(&cg->a);
+    if (cg->need_v19_lin_fn)   kv19_emit_lin_p8_g64_fn(&cg->a, cg->kv19_hwcap_off);
 
     /* Cold error handlers (exit_group=94) */
+    if (cg->need_oob_err_lbl)  { ja_label(&cg->a, ".err_oob");  ja_load_u64(&cg->a, 0, 2); ja_load_u64(&cg->a, 8, 94); ja_e(&cg->a, JA_SVC); }
     if (cg->need_file_err_lbl) { ja_label(&cg->a, ".err_file"); ja_load_u64(&cg->a, 0, 4); ja_load_u64(&cg->a, 8, 94); ja_e(&cg->a, JA_SVC); }
     if (cg->need_div0_lbl)     { ja_label(&cg->a, ".err_div0"); ja_load_u64(&cg->a, 0, 5); ja_load_u64(&cg->a, 8, 94); ja_e(&cg->a, JA_SVC); }
     if (cg->need_s4_err_lbl)   { ja_label(&cg->a, ".err_s4");   ja_load_u64(&cg->a, 0, 6); ja_load_u64(&cg->a, 8, 94); ja_e(&cg->a, JA_SVC); }
@@ -4924,10 +5243,17 @@ static void print_report(const Program *prog, const Codegen *cg, const char *out
 int main(int argc, char **argv) {
     const char *in_path = NULL, *out_path = NULL;
     int opt_seal = 0, opt_report = 0, opt_no_fold = 0, opt_check = 0;
+    const char *prog_base = strrchr(argv[0], '/');
+    prog_base = prog_base ? prog_base + 1 : argv[0];
+    if (strstr(prog_base, "jytronc") != NULL) g_is_jytronc = 1;
     KutupTarget target = KTGT_AARCH64;
     const char *target_name = "aarch64";
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--version") == 0) { printf("kutupc %s (aarch64/x86_64/wasm32/web/wgsl/macho/spirv/win64 W^X zero-libc)\n", KUTUP_VERSION); return 0; }
+        if (strcmp(argv[i], "--version") == 0) {
+            if (g_is_jytronc) printf("jytronc 20.0.0 (unified Jytron .jyt streaming compiler, core %s, W^X zero-libc)\n", KUTUP_VERSION);
+            else printf("kutupc %s (Jytron v20 compat; aarch64/x86_64/wasm32/web/wgsl/macho/spirv/win64 W^X zero-libc)\n", KUTUP_VERSION);
+            return 0;
+        }
         else if (strcmp(argv[i], "--targets") == 0) {
             printf("[\n");
             printf("  {\"target\": \"aarch64\", \"format\": \"ELF64\", \"runtime_verified\": true,  \"note\": \"verified on Android ARM64 hardware (bq-uni-termux)\"},\n");
@@ -4945,6 +5271,11 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--report") == 0) opt_report = 1;
         else if (strcmp(argv[i], "--no-fold") == 0) opt_no_fold = 1;
         else if (strcmp(argv[i], "--check") == 0) opt_check = 1;
+        else if (strcmp(argv[i], "--allow-file") == 0) g_allow_file = 1;
+        else if (strcmp(argv[i], "--allow-out-file") == 0) g_allow_out_file = 1;
+        else if (strcmp(argv[i], "--allow-net") == 0) g_allow_net = 1;
+        else if (strcmp(argv[i], "--require-sha") == 0) g_require_sha = 1;
+        else if (strcmp(argv[i], "--clamp-bounds") == 0) g_strict_bounds = 0;
         else if (strcmp(argv[i], "--target") == 0) {
             if (i + 1 >= argc) k_die(0, "missing target after '--target'");
             target_name = argv[++i];
@@ -4964,7 +5295,8 @@ int main(int argc, char **argv) {
         else k_die(0, "unexpected argument '%s'", argv[i]);
     }
     if (!in_path) {
-        fprintf(stderr, "usage: kutupc <input.ktp> [-o <output>] [--target aarch64|x86_64|wasm32|web|wgsl|macho|spirv|win64] [--targets] [--seal] [--report] [--no-fold] [--check]\n");
+        fprintf(stderr, "usage: %s <input.jyt|.ktp> [-o <output>] [--allow-file] [--allow-out-file] [--allow-net] [--require-sha] [--clamp-bounds] [--target aarch64|x86_64|wasm32|web|wgsl|macho|spirv|win64] [--targets] [--seal] [--report] [--no-fold] [--check]\n",
+                g_is_jytronc ? "jytronc" : "kutupc");
         return 1;
     }
     if (!out_path && !opt_seal && !opt_report && !opt_check) k_die(0, "specify '-o <output>', '--seal', or '--check'");

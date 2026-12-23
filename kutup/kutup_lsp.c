@@ -74,7 +74,7 @@ static void emit_diagnostics_for_text(const char *uri, const char *text) {
         ln++;
         const char *le = p;
         while (*le && *le != '\n') le++;
-        if (strncmp(p, "print(", 6) == 0) { bad_line = ln - 1; msg = "Kutup uses -> @1 instead of print()"; break; }
+        if (strncmp(p, "print(", 6) == 0) { bad_line = ln - 1; msg = "Jytron (.jyt) uses -> ekran (or -> @1) instead of print()"; break; }
         for (const char *q = p; q + 3 < le; q++) {
             if (strncmp(q, "eval", 4) == 0 && !isalnum((unsigned char)q[4])) {
                 bad_line = ln - 1; msg = "eval is forbidden in Kutup capability model"; break;
@@ -104,7 +104,7 @@ static void emit_diagnostics_for_text(const char *uri, const char *text) {
 
 int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "--version") == 0) {
-        puts("kutup-lsp 2.1.0 (JSON-RPC 2.0 stdio)");
+        puts("kutup-lsp 2.2.0 (JSON-RPC 2.0 stdio)");
         return 0;
     }
     int running = 1;
@@ -122,7 +122,7 @@ int main(int argc, char **argv) {
                      "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":{\"capabilities\":{"
                      "\"textDocumentSync\":1,\"hoverProvider\":true,"
                      "\"completionProvider\":{\"triggerCharacters\":[\":\",\"@\",\".\"]}},"
-                     "\"serverInfo\":{\"name\":\"kutup-lsp\",\"version\":\"2.1.0\"}}}", id);
+                     "\"serverInfo\":{\"name\":\"kutup-lsp\",\"version\":\"2.2.0\"}}}", id);
             send_json(resp);
         } else if (strcmp(method, "shutdown") == 0) {
             snprintf(resp, sizeof(resp), "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":null}", id);
@@ -160,7 +160,7 @@ int main(int argc, char **argv) {
         } else if (strcmp(method, "textDocument/hover") == 0) {
             snprintf(resp, sizeof(resp),
                      "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":{\"contents\":{\"kind\":\"markdown\","
-                     "\"value\":\"**Kutup v2.1.0** — Zero-libc W^X capability-sealed language (symmetric `s4` [-7..+7], `shape` tagged unions, exhaustive `-/0/+` match, `seccomp-bpf`, persistent `clone`/`futex` NEON/AVX2 pool, WASM/WGSL/Mach-O/SPIR-V backends).\"}}}", id);
+                     "\"value\":\"**Kutup v2.2.0** — Zero-libc W^X capability-sealed language (symmetric `s4` [-7..+7], `shape` tagged unions, exhaustive `-/0/+` match, `seccomp-bpf`, persistent `clone`/`futex` NEON/AVX2 pool, WASM/WGSL/Mach-O/SPIR-V backends).\"}}}", id);
             send_json(resp);
         }
         free(msg);
