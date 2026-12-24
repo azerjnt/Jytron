@@ -1,0 +1,61 @@
+# selfhost/tests/test_kutup_arm64_enc.jy — Exact SHA-256 parity vs native/jyasm.h
+include "../sha256.jy"
+include "../kutup/kutup_arm64_enc.jy"
+
+pack8 tja_path[64]
+
+fn tja_emit(w)
+  sh_update_byte(w & 0xFF)
+  sh_update_byte((w >> 8) & 0xFF)
+  sh_update_byte((w >> 16) & 0xFF)
+  sh_update_byte((w >> 24) & 0xFF)
+  return 0
+end
+
+sh_init()
+tja_emit(ja_movz(0, 42, 0))
+tja_emit(ja_movk(0, 0x1234, 1))
+tja_emit(ja_movn(1, 7, 0))
+tja_emit(ja_mov(2, 0))
+tja_emit(ja_add_r(3, 1, 2))
+tja_emit(ja_sub_r(4, 3, 2))
+tja_emit(ja_add_i(5, 4, 16))
+tja_emit(ja_sub_i(6, 5, 8))
+tja_emit(ja_mul(7, 5, 6))
+tja_emit(ja_sdiv(8, 7, 3))
+tja_emit(ja_udiv(9, 7, 3))
+tja_emit(ja_msub(10, 8, 3, 7))
+tja_emit(ja_cmp_r(10, 0))
+tja_emit(ja_cmp_i(10, 42))
+tja_emit(ja_cset(11, 0))
+tja_emit(ja_csel(12, 1, 2, 11))
+tja_emit(ja_and_r(13, 1, 2))
+tja_emit(ja_orr_r(14, 1, 2))
+tja_emit(ja_eor_r(15, 1, 2))
+tja_emit(ja_lsl_i(0, 1, 4))
+tja_emit(ja_lsr_i(1, 2, 3))
+tja_emit(ja_asr_i(2, 3, 2))
+tja_emit(ja_ldr_o(0, 28, 64))
+tja_emit(ja_str_o(0, 28, 72))
+tja_emit(ja_ldr_x_r(1, 28, 2))
+tja_emit(ja_str_x_r(1, 28, 2))
+tja_emit(ja_ldrb_r(3, 28, 4))
+tja_emit(ja_strb_r(3, 28, 4))
+tja_emit(ja_stp_pre(29, 30, 31, 0 - 16))
+tja_emit(ja_ldp_post(29, 30, 31, 16))
+tja_emit(ja_b(12))
+tja_emit(ja_bl(0 - 4))
+tja_emit(ja_bcond(8, 1))
+tja_emit(ja_cbz(0, 5))
+tja_emit(ja_cbnz(1, 0 - 3))
+tja_emit(ja_svc(0))
+tja_emit(ja_ret())
+sh_final()
+u8_write(sh_hex, 64, 10)
+str_put(tja_path, 0, "/tmp/ja_jy.sha")
+wfd = file_open_wr(tja_path, 14)
+if wfd >= 0
+  wn = file_write_at(sh_hex, wfd, 0, 65)
+  file_close(wfd)
+end
+print("ARM64 ENC PARITY DONE")

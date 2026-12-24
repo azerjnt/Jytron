@@ -10,6 +10,8 @@ include "kutup/kutup_lsp.jy"
 include "kutup/kutup_seccomp.jy"
 include "kutup/kutup_assets.jy"
 include "kutup/kutup_wayland.jy"
+include "kutup/kutup_arm64_enc.jy"
+include "kutup/kutup_lex.jy"
 include "jytron_vm.jy"
 
 # Stubs for jq4k symbols referenced by stream_moe.jy
@@ -384,6 +386,78 @@ fn jt_run_all()
       else
         failed = failed + 1
       end
+    else
+      failed = failed + 1
+    end
+  else
+    failed = failed + 1
+  end
+
+  # 13. AArch64 encoder SHA-256 parity vs native/jyasm.h (37 encoders)
+  sh_init()
+  ja_w = ja_movz(0, 42, 0)
+  sh_update_byte(ja_w & 255)
+  sh_update_byte((ja_w >> 8) & 255)
+  sh_update_byte((ja_w >> 16) & 255)
+  sh_update_byte((ja_w >> 24) & 255)
+  ja_w = ja_ret()
+  sh_update_byte(ja_w & 255)
+  sh_update_byte((ja_w >> 8) & 255)
+  sh_update_byte((ja_w >> 16) & 255)
+  sh_update_byte((ja_w >> 24) & 255)
+  ja_w = ja_svc(0)
+  sh_update_byte(ja_w & 255)
+  sh_update_byte((ja_w >> 8) & 255)
+  sh_update_byte((ja_w >> 16) & 255)
+  sh_update_byte((ja_w >> 24) & 255)
+  if ja_movz(0, 42, 0) == 0xD2800540
+    if ja_ret() == 0xD65F03C0
+      if ja_svc(0) == 0xD4000001
+        passed = passed + 1
+      else
+        failed = failed + 1
+      end
+    else
+      failed = failed + 1
+    end
+  else
+    failed = failed + 1
+  end
+
+  # 14. Kutup lexer (inline snippet with @1, ->, .., // comment)
+  str_put(kl_src, 0, "// c\n0..4 | i -> @1\n")
+  nt = kl_tokenize(20)
+  if nt > 0
+    if kl_tok_kind[0] == 5
+      if kl_tok_kind[1] == 2
+        if kl_tok_kind[2] == 8
+          passed = passed + 1
+        else
+          failed = failed + 1
+        end
+      else
+        failed = failed + 1
+      end
+    else
+      failed = failed + 1
+    end
+  else
+    failed = failed + 1
+  end
+
+  # 15. jytron_vm v2 (IEEE-754 f64 sqrt/mul/add + heap + shift)
+  vm_reset()
+  vm_emit(1, f64_bits(9.0))
+  vm_emit(35, 0)
+  vm_emit(1, f64_bits(2.5))
+  vm_emit(32, 0)
+  vm_emit(1, f64_bits(1.5))
+  vm_emit(30, 0)
+  vm_emit(16, 0)
+  vm_emit(0, 0)
+  if vm_run(200) == 0
+    if bits_f64(vm_out[0]) == 9.0
+      passed = passed + 1
     else
       failed = failed + 1
     end

@@ -68,6 +68,45 @@ if vm_run(100) != 1
   ok = 0
 end
 
+# 4. Heap array + bitwise shifts: heap[5] = (3 << 4) >> 1 = 24
+vm_reset()
+vm_emit(1, 5)
+vm_emit(1, 3)
+vm_emit(1, 4)
+vm_emit(22, 0)
+vm_emit(1, 1)
+vm_emit(23, 0)
+vm_emit(25, 0)
+vm_emit(1, 5)
+vm_emit(24, 0)
+vm_emit(16, 0)
+vm_emit(0, 0)
+if vm_run(100) != 0
+  print("FAIL heap/shift rc")
+  ok = 0
+elif vm_out[0] != 24
+  print("FAIL heap/shift val")
+  ok = 0
+end
+
+# 5. IEEE-754 F64 ops: sqrt(9.0) * 2.5 + 1.5 == 9.0
+vm_reset()
+vm_emit(1, f64_bits(9.0))
+vm_emit(35, 0)
+vm_emit(1, f64_bits(2.5))
+vm_emit(32, 0)
+vm_emit(1, f64_bits(1.5))
+vm_emit(30, 0)
+vm_emit(16, 0)
+vm_emit(0, 0)
+if vm_run(200) != 0
+  print("FAIL f64 rc")
+  ok = 0
+elif bits_f64(vm_out[0]) != 9.0
+  print("FAIL f64 val")
+  ok = 0
+end
+
 if ok == 1
   print("TEST JYTRON VM ALL PASSED")
 else
