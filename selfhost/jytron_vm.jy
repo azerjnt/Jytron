@@ -5,7 +5,9 @@
 #   8=LOAD gidx, 9=STORE gidx, 10=CMP_LT, 11=CMP_EQ, 12=JMP ip, 13=JZ ip,
 #   14=CALL ip, 15=RET, 16=PRINT, 17=DUP, 18=NEG, 19=BAND, 20=BOR, 21=BXOR,
 #   22=SHL, 23=SHR, 24=ARR_LOAD base, 25=ARR_STORE base,
-#   30=F64_ADD, 31=F64_SUB, 32=F64_MUL, 33=F64_DIV, 34=F64_CMP_LT, 35=F64_SQRT, 36=F64_NEG
+#   26=MEM_LOAD_U8 base, 27=MEM_STORE_U8 base,
+#   30=F64_ADD, 31=F64_SUB, 32=F64_MUL, 33=F64_DIV, 34=F64_CMP_LT, 35=F64_SQRT, 36=F64_NEG,
+#   37=F64_MAX, 38=F64_MIN, 39=F64_ABS, 40=I64_TO_F64, 41=F64_TO_I64
 #   (F64 values are stored directly as IEEE-754 bit patterns on vm_stack via PUSH f64_bits(x)!)
 
 array vm_code[16384]
@@ -14,6 +16,7 @@ array vm_stack[4096]
 array vm_rstack[1024]
 array vm_globals[1024]
 array vm_heap[16384]
+pack8 vm_mem[16384]
 array vm_out[4096]
 array vm_meta[8]
 # vm_meta: [0]=code_len, [1]=sp, [2]=rsp, [3]=out_len, [4]=steps, [5]=status (0=ok, 1=div0, 2=overflow, 3=bad_op)
@@ -341,6 +344,33 @@ fn vm_run(max_steps)
         return 2
       end
       vm_heap[idx] = val
+    elif op == 26
+      idx = vm_pop() + arg
+      if vm_meta[5] != 0
+        return vm_meta[5]
+      end
+      if idx < 0
+        vm_meta[5] = 2
+        return 2
+      elif idx >= 16384
+        vm_meta[5] = 2
+        return 2
+      end
+      vm_push(u8_read(vm_mem, idx))
+    elif op == 27
+      val = vm_pop()
+      idx = vm_pop() + arg
+      if vm_meta[5] != 0
+        return vm_meta[5]
+      end
+      if idx < 0
+        vm_meta[5] = 2
+        return 2
+      elif idx >= 16384
+        vm_meta[5] = 2
+        return 2
+      end
+      u8_write(vm_mem, idx, val & 0xFF)
     elif op == 30
       b = vm_pop()
       a = vm_pop()
@@ -397,6 +427,75 @@ fn vm_run(max_steps)
         return vm_meta[5]
       end
       vm_push(xb ^ 0x8000000000000000)
+    elif op == 37
+      b = vm_pop()
+      a = vm_pop()
+      if vm_meta[5] != 0
+        return vm_meta[5]
+      end
+      fa = bits_f64(a)
+      fb = bits_f64(b)
+      if fa != fa
+        vm_push(b)
+      elif fb != fb
+        vm_push(a)
+      elif fa > fb
+        vm_push(a)
+      elif fb > fa
+        vm_push(b)
+      else
+        # Equal (incl. +0/-0): prefer +0.0 (AND of bit patterns)
+        vm_push(a & b)
+      end
+    elif op == 38
+      b = vm_pop()
+      a = vm_pop()
+      if vm_meta[5] != 0
+        return vm_meta[5]
+      end
+      fa = bits_f64(a)
+      fb = bits_f64(b)
+      if fa != fa
+        vm_push(b)
+      elif fb != fb
+        vm_push(a)
+      elif fa < fb
+        vm_push(a)
+      elif fb < fa
+        vm_push(b)
+      else
+        # Equal (incl. +0/-0): prefer -0.0 (OR of bit patterns)
+        vm_push(a | b)
+      end
+    elif op == 39
+      xb = vm_pop()
+      if vm_meta[5] != 0
+        return vm_meta[5]
+      end
+      vm_push(xb & 0x7FFFFFFFFFFFFFFF)
+    elif op == 40
+      a = vm_pop()
+      if vm_meta[5] != 0
+        return vm_meta[5]
+      end
+      vm_push(f64_bits(a * 1.0))
+    elif op == 41
+      xb = vm_pop()
+      if vm_meta[5] != 0
+        return vm_meta[5]
+      end
+      fx = bits_f64(xb)
+      if fx != fx
+        vm_meta[5] = 1
+        return 1
+      elif fx >= 9223372036854775808.0
+        vm_meta[5] = 1
+        return 1
+      elif fx < (0.0 - 9223372036854775808.0)
+        vm_meta[5] = 1
+        return 1
+      end
+      vm_push(int(fx))
     else
       vm_meta[5] = 3
       return 3

@@ -1,0 +1,63 @@
+# selfhost/kutup/kutup_arm64_sdot.jy — Pure-Jytron AArch64 NEON & ARMv8 Crypto SHA-256 Encoders
+# Mirrors native/jyasm.h NEON SDOT/FP32/SHA-256 section (13 encoders, zero C, zero libc).
+
+fn jas_dup_4s_w(d, n)
+  return (0x4E040C00 | ((n & 31) << 5) | (d & 31)) & 0xFFFFFFFF
+end
+
+fn jas_sdot_4s(d, n, m)
+  return (0x4E809400 | ((m & 31) << 16) | ((n & 31) << 5) | (d & 31)) & 0xFFFFFFFF
+end
+
+fn jas_umov_w_s(d, n, lane)
+  l = lane & 3
+  base = 0x0E043C00
+  if l == 1
+    base = 0x0E0C3C00
+  elif l == 2
+    base = 0x0E143C00
+  elif l == 3
+    base = 0x0E1C3C00
+  end
+  return (base | ((n & 31) << 5) | (d & 31)) & 0xFFFFFFFF
+end
+
+fn jas_ldr_q(t, n, off)
+  return (0x3DC00000 | (((off >> 4) & 0xFFF) << 10) | ((n & 31) << 5) | (t & 31)) & 0xFFFFFFFF
+end
+
+fn jas_str_q(t, n, off)
+  return (0x3D800000 | (((off >> 4) & 0xFFF) << 10) | ((n & 31) << 5) | (t & 31)) & 0xFFFFFFFF
+end
+
+fn jas_addv_4s(d, n)
+  return (0x4EB1B800 | ((n & 31) << 5) | (d & 31)) & 0xFFFFFFFF
+end
+
+fn jas_fadd_4s(d, n, m)
+  return (0x4E20D400 | ((m & 31) << 16) | ((n & 31) << 5) | (d & 31)) & 0xFFFFFFFF
+end
+
+fn jas_fmul_4s(d, n, m)
+  return (0x6E20DC00 | ((m & 31) << 16) | ((n & 31) << 5) | (d & 31)) & 0xFFFFFFFF
+end
+
+fn jas_fmla_4s(d, n, m)
+  return (0x4E20CC00 | ((m & 31) << 16) | ((n & 31) << 5) | (d & 31)) & 0xFFFFFFFF
+end
+
+fn jas_sha256h(d, n, m)
+  return (0x5E004000 | ((m & 31) << 16) | ((n & 31) << 5) | (d & 31)) & 0xFFFFFFFF
+end
+
+fn jas_sha256h2(d, n, m)
+  return (0x5E005000 | ((m & 31) << 16) | ((n & 31) << 5) | (d & 31)) & 0xFFFFFFFF
+end
+
+fn jas_sha256su0(d, n)
+  return (0x5E282800 | ((n & 31) << 5) | (d & 31)) & 0xFFFFFFFF
+end
+
+fn jas_sha256su1(d, n, m)
+  return (0x5E006000 | ((m & 31) << 16) | ((n & 31) << 5) | (d & 31)) & 0xFFFFFFFF
+end

@@ -15,6 +15,7 @@
 
 include "kutup_lex.jy"
 include "kutup_elf.jy"
+include "kutup_types.jy"
 
 # Parser state: [0]=pos, [1]=ntok, [2]=err_line, [3]=has_cap_out, [4]=cap_out_bytes, [5]=used_out_bytes,
 #               [6]=has_cap_err, [7]=cap_err_bytes, [8]=used_err_bytes, [9]=arena_off, [10]=need_print,
@@ -26,10 +27,16 @@ array kc_st[32]
 # Error codes (printed clearly on compile failure):
 # 1=syntax, 2=s4 range, 3=immutable write, 4=cap @out exceeded, 5=undefined var, 6=bad escape, 7=cap arena exceeded, 8=limit
 
-# Variables: kind 1=s4, 2=i64, 3=state
+# Variables: kind 1=s4, 2=i64, 3=state, 4=s4_vec (kv_slot holds vec ro_off, kv_vlen holds length)
 array kv_tok[512]
 array kv_kind[512]
 array kv_slot[512]
+array kv_vlen[512]
+
+# Compile-time s4 vector storage (up to 64 vectors * 256 elements stored signed in [-7..+7])
+array kc_vec_data[4096]
+array kc_vec_meta[2]
+# kc_vec_meta[0] = next free offset in kc_vec_data
 
 # Rules: param stored at [x29, -16], runtime range guard [lo..hi]
 array kr_tok[64]
@@ -458,6 +465,15 @@ fn kc_parse_primary()
   if tk == 2
     kc_st[0] = p + 1
     return kc_new_expr(1, 0, kc_tok_int(p), 0, 0, 0)
+  elif tk == 4
+    # String literal inside expression (used by postfix 3-pole match -> @out)
+    kc_st[0] = p + 1
+    ro_off = ke_meta[1]
+    ro_len = kc_unescape_to_ro(p)
+    if ro_len < 0
+      return 0 - 1
+    end
+    return kc_new_expr(7, 0, ro_off, ro_len, 0, 0)
   elif kc_is_sym(p, 45) == 1
     kc_st[0] = p + 1
     sub = kc_parse_primary()
@@ -488,6 +504,32 @@ fn kc_parse_primary()
     return kc_new_expr(2, 0, p, 0, 0, 0)
   elif kc_is_sym(p, 40) == 1
     kc_st[0] = p + 1
+    # Check (a * b) -> sum vector dot product!
+    save_pos = kc_st[0]
+    ta = kc_peek()
+    if ta >= 0
+      if kl_tok_kind[ta] == 1
+        if kc_is_sym(ta + 1, 42) == 1
+          tb = ta + 2
+          if tb < kc_st[1]
+            if kl_tok_kind[tb] == 1
+              if kc_is_sym(tb + 1, 41) == 1
+                if tb + 2 < kc_st[1]
+                  if kl_tok_kind[tb + 2] == 6
+                    str_put(kc_kw, 0, "sum")
+                    if kc_is_kw_tok(tb + 3, 3) == 1
+                      kc_st[0] = tb + 4
+                      return kc_new_expr(8, 0, ta, tb, 0, 0)
+                    end
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+    kc_st[0] = save_pos
     inner = kc_parse_expr()
     if inner < 0
       return 0 - 1
@@ -885,7 +927,7 @@ fn kc_parse_one_stmt()
     return kc_new_stmt(3, 0, ntok, 3, e, 0)
   end
 
-  # name: s4/i64 = expr  OR  name = expr
+  # name: s4/i64 = expr  OR  name: s4[N] = [v1, v2, ...]  OR  name = expr
   if tk == 1
     p1 = p + 1
     if p1 < kc_st[1]
@@ -895,6 +937,57 @@ fn kc_parse_one_stmt()
         str_put(kc_kw, 0, "s4")
         if kc_match_kw_buf(2) == 1
           kind = 1
+          if kc_match_sym(91) == 1
+            # Vector declaration: s4[N] = [...]
+            lp = kc_peek()
+            if lp < 0
+              return kc_fail(line, 1)
+            elif kl_tok_kind[lp] != 2
+              return kc_fail(line, 1)
+            end
+            vlen = kc_tok_int(lp)
+            kc_st[0] = lp + 1
+            if vlen <= 0
+              return kc_fail(line, 1)
+            elif vlen > 256
+              return kc_fail(line, 8)
+            end
+            if kc_match_sym(93) == 0
+              return kc_fail(kc_cur_line(), 1)
+            end
+            if kc_match_sym(61) == 0
+              return kc_fail(kc_cur_line(), 1)
+            end
+            if kc_match_sym(91) == 0
+              return kc_fail(kc_cur_line(), 1)
+            end
+            vbase = ke_meta[1]
+            vi_k = 0
+            while vi_k < vlen
+              if vi_k > 0
+                if kc_match_sym(44) == 0
+                  return kc_fail(kc_cur_line(), 1)
+                end
+              end
+              ve = kc_parse_add()
+              if ve < 0
+                return 0 - 1
+              end
+              if kc_is_const_expr(ve) == 0
+                return kc_fail(line, 1)
+              end
+              ev = kc_eval_const(ve)
+              if kt_is_s4(ev) == 0
+                return kc_fail(line, 2)
+              end
+              ke_ro_byte(ev & 0xFF)
+              vi_k = vi_k + 1
+            end
+            if kc_match_sym(93) == 0
+              return kc_fail(kc_cur_line(), 1)
+            end
+            return kc_new_stmt(7, 0, p, vbase, vlen, 0)
+          end
         else
           str_put(kc_kw, 0, "i64")
           if kc_match_kw_buf(3) == 1
@@ -914,9 +1007,7 @@ fn kc_parse_one_stmt()
         if kind == 1
           if kc_is_const_expr(e) == 1
             cv = kc_eval_const(e)
-            if cv < (0 - 7)
-              return kc_fail(line, 2)
-            elif cv > 7
+            if kt_is_s4(cv) == 0
               return kc_fail(line, 2)
             end
           end
@@ -1033,11 +1124,20 @@ fn kc_parse_one_stmt()
     end
     return kc_fail(kl_tok_line[t], 1)
   elif kc_is_sym(q, 63) == 1
-    # Statement 3-pole decision: expr ? \n + : stmt \n 0 : _/stmt \n - : stmt
+    # Statement 3-pole decision:
+    #   form A: expr ? \n + : stmt \n 0 : _/stmt \n - : stmt
+    #   form B (postfix channel): expr ? \n + : "s1" \n 0 : "s2" \n - : "s3" \n -> @out
     kc_st[0] = q + 1
     spos = 0 - 2
     szero = 0 - 2
     sneg = 0 - 2
+    is_str_match = 0
+    rpos = 0
+    lpos = 0
+    rzero = 0
+    lzero = 0
+    rneg = 0
+    lneg = 0
     got = 0
     while got < 3
       kc_skip_nl()
@@ -1066,32 +1166,94 @@ fn kc_parse_one_stmt()
       if vp < 0
         return kc_fail(kc_cur_line(), 1)
       end
-      as = 0 - 1
-      str_put(kc_kw, 0, "_")
-      if kl_tok_kind[vp] == 1
-        if kc_tok_eq_kw(vp, 1) == 1
-          kc_st[0] = vp + 1
-          as = 0 - 1
+      # Check if arm is a bare string literal without immediate "->" (postfix match!)
+      is_bare_str = 0
+      if kl_tok_kind[vp] == 4
+        if vp + 1 >= kc_st[1]
+          is_bare_str = 1
+        elif kl_tok_kind[vp + 1] != 6
+          is_bare_str = 1
+        end
+      end
+      if is_bare_str == 1
+        is_str_match = 1
+        kc_st[0] = vp + 1
+        ro_o = ke_meta[1]
+        ro_l = kc_unescape_to_ro(vp)
+        if ro_l < 0
+          return 0 - 1
+        end
+        if arm == 1
+          rpos = ro_o
+          lpos = ro_l
+        elif arm == 2
+          rzero = ro_o
+          lzero = ro_l
+        else
+          rneg = ro_o
+          lneg = ro_l
+        end
+      else
+        as = 0 - 1
+        str_put(kc_kw, 0, "_")
+        if kl_tok_kind[vp] == 1
+          if kc_tok_eq_kw(vp, 1) == 1
+            kc_st[0] = vp + 1
+            as = 0 - 1
+          else
+            as = kc_parse_one_stmt()
+            if as == (0 - 1)
+              return 0 - 1
+            end
+          end
         else
           as = kc_parse_one_stmt()
           if as == (0 - 1)
             return 0 - 1
           end
         end
-      else
-        as = kc_parse_one_stmt()
-        if as == (0 - 1)
-          return 0 - 1
+        if arm == 1
+          spos = as
+        elif arm == 2
+          szero = as
+        else
+          sneg = as
         end
       end
-      if arm == 1
-        spos = as
-      elif arm == 2
-        szero = as
-      else
-        sneg = as
-      end
       got = got + 1
+    end
+    if is_str_match == 1
+      kc_skip_nl()
+      pq = kc_peek()
+      if pq < 0
+        return kc_fail(kc_cur_line(), 1)
+      elif kl_tok_kind[pq] != 6
+        return kc_fail(kl_tok_line[pq], 1)
+      end
+      kc_st[0] = pq + 1
+      fd = kc_read_chan()
+      if fd < 0
+        return 0 - 1
+      end
+      spos = kc_new_stmt(1, 0, rpos, lpos, fd, 0)
+      szero = kc_new_stmt(1, 0, rzero, lzero, fd, 0)
+      sneg = kc_new_stmt(1, 0, rneg, lneg, fd, 0)
+      # Enforce @out/@err cap against worst-case arm length
+      max_l = lpos
+      if lzero > max_l
+        max_l = lzero
+      end
+      if lneg > max_l
+        max_l = lneg
+      end
+      if fd == 1
+        kc_st[5] = kc_st[5] + max_l
+        if kc_st[3] == 1
+          if kc_st[5] > kc_st[4]
+            return kc_fail(line, 4)
+          end
+        end
+      end
     end
     return kc_new_stmt(6, 0, e, spos, szero, sneg)
   end
@@ -1176,6 +1338,45 @@ fn kc_emit_expr(eid)
       return 0 - 1
     end
     ke_bl(kr_lbl[ri])
+    return 0
+  elif k == 8
+    # Vector dot product: (a * b) -> sum over two s4[N] vectors in .rodata (sign-extended int8 via lsl56/asr56)
+    ta = ke_a[eid]
+    tb = ke_b[eid]
+    va = kc_find_var(ta)
+    vb = kc_find_var(tb)
+    if va < 0
+      return kc_fail(kl_tok_line[ta], 5)
+    elif vb < 0
+      return kc_fail(kl_tok_line[tb], 5)
+    elif kv_kind[va] != 4
+      return kc_fail(kl_tok_line[ta], 1)
+    elif kv_kind[vb] != 4
+      return kc_fail(kl_tok_line[tb], 1)
+    elif kv_vlen[va] != kv_vlen[vb]
+      return kc_fail(kl_tok_line[ta], 1)
+    end
+    vlen = kv_vlen[va]
+    ke_add_imm_any(1, 19, kv_slot[va], 15)
+    ke_add_imm_any(2, 19, kv_slot[vb], 15)
+    ke_load_u64(0, 0)
+    ke_load_u64(3, 0)
+    ke_load_u64(4, vlen)
+    l_dot = ke_new_lbl()
+    ke_lbl_def(l_dot)
+    ke_e(ja_ldrb_r(5, 1, 3))
+    ke_e(ja_cmp_i(5, 127))
+    ke_e(ja_sub_i(7, 5, 256))
+    ke_e(ja_csel(5, 7, 5, 12))
+    ke_e(ja_ldrb_r(6, 2, 3))
+    ke_e(ja_cmp_i(6, 127))
+    ke_e(ja_sub_i(7, 6, 256))
+    ke_e(ja_csel(6, 7, 6, 12))
+    ke_e(ja_mul(5, 5, 6))
+    ke_e(ja_add_r(0, 0, 5))
+    ke_e(ja_add_i(3, 3, 1))
+    ke_e(ja_cmp_r(3, 4))
+    ke_bcond(11, l_dot)
     return 0
   elif k == 6
     # 3-pole value form: branchless CSEL for pure arms; short-circuit branch if any arm has CALL/DIV/MOD!
@@ -1326,6 +1527,18 @@ fn kc_emit_stmt(si)
     ke_lbl_def(l_done)
     kc_st[16] = saved_nvars
     return 0
+  elif k == 7
+    # BIND_VEC: register s4[N] vector living in .rodata at offset ks_b[si], length ks_c[si]
+    nv = kc_st[16]
+    if nv >= 512
+      return kc_fail(kl_tok_line[ks_a[si]], 8)
+    end
+    kv_tok[nv] = ks_a[si]
+    kv_kind[nv] = 4
+    kv_slot[nv] = ks_b[si]
+    kv_vlen[nv] = ks_c[si]
+    kc_st[16] = nv + 1
+    return 0
   elif k == 6
     # MATCH_STMT: eval cond, branch +/0/- (zero-skip when szero == -1!)
     if kc_emit_expr(ks_a[si]) < 0
@@ -1416,6 +1629,7 @@ fn kc_compile(src_len, out_len)
   end
   kc_meta_list[0] = 0
   kc_meta_list[1] = 0
+  kc_vec_meta[0] = 0
   nt = kl_tokenize(src_len)
   if nt < 0
     kc_st[2] = kl_lex_meta[2]

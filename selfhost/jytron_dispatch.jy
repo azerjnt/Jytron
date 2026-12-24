@@ -1,0 +1,172 @@
+# selfhost/jytron_dispatch.jy — Pure-Jytron Unified Compiler Dispatcher (Phase 3)
+# Mirrors native/jytronc_dispatch.c (97 lines, zero C, zero Python).
+# Return codes from jd_classify_ext(buf_len) / jd_dispatch(want_jyt, want_jy, show_ver, nargs):
+#   0 = help/version, 1 = dispatch jytron-jyt (.jyt/.ktp), 2 = dispatch jytron (.jy), -1 = mixed error
+
+pack8 jd_arg[1024]
+pack8 jd_out[1024]
+array jd_state[4]
+# jd_state: [0]=want_jyt, [1]=want_jy, [2]=show_ver, [3]=target (1=jyt, 2=jy)
+
+fn jd_reset()
+  jd_state[0] = 0
+  jd_state[1] = 0
+  jd_state[2] = 0
+  jd_state[3] = 0
+  return 0
+end
+
+fn jd_ends_jy(ln)
+  if ln < 3
+    return 0
+  end
+  if u8_read(jd_arg, ln - 3) == 46
+    if u8_read(jd_arg, ln - 2) == 106
+      if u8_read(jd_arg, ln - 1) == 121
+        return 1
+      end
+    end
+  end
+  return 0
+end
+
+fn jd_ends_jyt_or_ktp(ln)
+  if ln < 4
+    return 0
+  end
+  if u8_read(jd_arg, ln - 4) == 46
+    c1 = u8_read(jd_arg, ln - 3)
+    c2 = u8_read(jd_arg, ln - 2)
+    c3 = u8_read(jd_arg, ln - 1)
+    if c1 == 106
+      if c2 == 121
+        if c3 == 116
+          return 1
+        end
+      end
+    elif c1 == 107
+      if c2 == 116
+        if c3 == 112
+          return 1
+        end
+      end
+    end
+  end
+  return 0
+end
+
+fn jd_process_arg(ln, nargs)
+  if str_eq(jd_arg, 0, ln, "--version") == 1
+    jd_state[2] = 1
+    return 0
+  elif str_eq(jd_arg, 0, ln, "-V") == 1
+    jd_state[2] = 1
+    return 0
+  elif str_eq(jd_arg, 0, ln, "--help") == 1
+    if nargs == 2
+      return 10
+    end
+    return 0
+  elif str_eq(jd_arg, 0, ln, "-h") == 1
+    if nargs == 2
+      return 10
+    end
+    return 0
+  elif str_eq(jd_arg, 0, ln, "-c") == 1
+    jd_state[1] = 1
+    return 2
+  elif str_eq(jd_arg, 0, ln, "--targets") == 1
+    jd_state[0] = 1
+    return 0
+  elif str_eq(jd_arg, 0, ln, "--seal") == 1
+    jd_state[0] = 1
+    return 0
+  elif str_eq(jd_arg, 0, ln, "--check") == 1
+    jd_state[0] = 1
+    return 0
+  elif str_eq(jd_arg, 0, ln, "--report") == 1
+    jd_state[0] = 1
+    return 0
+  elif str_eq(jd_arg, 0, ln, "--no-fold") == 1
+    jd_state[0] = 1
+    return 0
+  elif str_eq(jd_arg, 0, ln, "--target") == 1
+    jd_state[0] = 1
+    return 2
+  elif str_eq(jd_arg, 0, ln, "--allow-file") == 1
+    jd_state[0] = 1
+    return 0
+  elif str_eq(jd_arg, 0, ln, "--allow-out-file") == 1
+    jd_state[0] = 1
+    return 0
+  elif str_eq(jd_arg, 0, ln, "--allow-net") == 1
+    jd_state[0] = 1
+    return 0
+  elif str_eq(jd_arg, 0, ln, "--require-sha") == 1
+    jd_state[0] = 1
+    return 0
+  elif str_eq(jd_arg, 0, ln, "--clamp-bounds") == 1
+    jd_state[0] = 1
+    return 0
+  elif str_eq(jd_arg, 0, ln, "-o") == 1
+    jd_state[0] = 1
+    return 2
+  elif ln > 0
+    if u8_read(jd_arg, 0) != 45
+      if jd_ends_jyt_or_ktp(ln) == 1
+        jd_state[0] = 1
+      elif jd_ends_jy(ln) == 1
+        jd_state[1] = 1
+      end
+    end
+  end
+  return 0
+end
+
+fn jd_finalize(nargs)
+  if jd_state[2] == 1
+    if nargs == 2
+      jd_state[3] = 0
+      return 0
+    end
+  end
+  if jd_state[0] == 1
+    if jd_state[1] == 1
+      jd_state[3] = 0 - 1
+      return 0 - 1
+    end
+  end
+  if jd_state[1] == 1
+    jd_state[3] = 2
+    return 2
+  end
+  jd_state[3] = 1
+  return 1
+end
+
+fn jd_build_sibling(argv0_len, target_kind)
+  # Finds last '/' in jd_arg[0..argv0_len], writes dir + ("jytron" or "jytron-jyt") into jd_out
+  last_sl = 0 - 1
+  i = 0
+  while i < argv0_len
+    if u8_read(jd_arg, i) == 47
+      last_sl = i
+    end
+    i = i + 1
+  end
+  pos = 0
+  if last_sl >= 0
+    i = 0
+    while i <= last_sl
+      u8_write(jd_out, pos, u8_read(jd_arg, i))
+      pos = pos + 1
+      i = i + 1
+    end
+  end
+  if target_kind == 2
+    str_put(jd_out, pos, "jytron")
+    return pos + 6
+  end
+  str_put(jd_out, pos, "jytron-jyt")
+  return pos + 10
+end

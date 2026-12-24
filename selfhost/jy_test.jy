@@ -11,8 +11,11 @@ include "kutup/kutup_seccomp.jy"
 include "kutup/kutup_assets.jy"
 include "kutup/kutup_wayland.jy"
 include "kutup/kutup_arm64_enc.jy"
+include "kutup/kutup_arm64_sdot.jy"
+include "kutup/kutup_types.jy"
 include "kutup/kutup_lex.jy"
 include "kutup/kutup_elf.jy"
+include "jytron_dispatch.jy"
 include "jytron_vm.jy"
 
 # Stubs for jq4k symbols referenced by stream_moe.jy
@@ -563,6 +566,162 @@ fn jt_run_all()
     passed = passed + 1
   else
     print("FAIL kutup_elf W^X")
+    failed = failed + 1
+  end
+
+  # 17. kutup_arm64_sdot NEON/Crypto 16/16 SHA-256 exact vs native/jyasm.h
+  sh_init()
+  jt_sh_u32(jas_dup_4s_w(0, 1))
+  jt_sh_u32(jas_sdot_4s(2, 3, 4))
+  jt_sh_u32(jas_umov_w_s(0, 2, 0))
+  jt_sh_u32(jas_umov_w_s(1, 2, 1))
+  jt_sh_u32(jas_umov_w_s(2, 2, 2))
+  jt_sh_u32(jas_umov_w_s(3, 2, 3))
+  jt_sh_u32(jas_ldr_q(5, 19, 64))
+  jt_sh_u32(jas_str_q(5, 20, 128))
+  jt_sh_u32(jas_addv_4s(6, 2))
+  jt_sh_u32(jas_fadd_4s(7, 8, 9))
+  jt_sh_u32(jas_fmul_4s(10, 11, 12))
+  jt_sh_u32(jas_fmla_4s(13, 14, 15))
+  jt_sh_u32(jas_sha256h(0, 1, 2))
+  jt_sh_u32(jas_sha256h2(1, 0, 2))
+  jt_sh_u32(jas_sha256su0(3, 4))
+  jt_sh_u32(jas_sha256su1(3, 5, 6))
+  sh_final()
+  if str_eq(sh_hex, 0, 64, "63af6a62f26893adf36f518118c978d57189a8c0d6f04e0aae7a7c09cb666691") == 1
+    passed = passed + 1
+  else
+    print("FAIL kutup_arm64_sdot")
+    failed = failed + 1
+  end
+
+  # 18. kutup_types symmetric s4/s8 pack/unpack
+  pk = kt_pack_s4x2(0 - 5, 6)
+  if kt_is_s4(0 - 8) == 0
+    if kt_clamp_s4(99) == 7
+      if kt_unpack_s4_lo(pk) == (0 - 5)
+        if kt_unpack_s4_hi(pk) == 6
+          passed = passed + 1
+        else
+          failed = failed + 1
+        end
+      else
+        failed = failed + 1
+      end
+    else
+      failed = failed + 1
+    end
+  else
+    failed = failed + 1
+  end
+
+  # 19. jytron_dispatch (.ktp/.jy/mixed/build_sibling)
+  jd_ok = 1
+  jd_reset()
+  str_put(jd_arg, 0, "hello.ktp")
+  jd_process_arg(9, 3)
+  str_put(jd_arg, 0, "--seal")
+  jd_process_arg(6, 3)
+  if jd_finalize(3) != 1
+    jd_ok = 0
+  end
+  jd_reset()
+  str_put(jd_arg, 0, "a.jy")
+  jd_process_arg(4, 3)
+  str_put(jd_arg, 0, "--seal")
+  jd_process_arg(6, 3)
+  if jd_finalize(3) != (0 - 1)
+    jd_ok = 0
+  end
+  str_put(jd_arg, 0, "/usr/bin/jytronc")
+  sl = jd_build_sibling(16, 2)
+  if str_eq(jd_out, 0, sl, "/usr/bin/jytron") != 1
+    jd_ok = 0
+  end
+  if jd_ok == 1
+    passed = passed + 1
+  else
+    print("FAIL jytron_dispatch")
+    failed = failed + 1
+  end
+
+  # 20. stream_moe v2 (prefetch plan + batched routing load conservation)
+  moe_cache_init(2, 64)
+  sm_slot_key[0] = 3
+  sm_slot_key[1] = 1
+  sm_router_logits[0] = 0.0
+  sm_router_logits[1] = 0.0
+  sm_router_logits[2] = 0.0
+  sm_router_logits[3] = 5.0
+  sm_router_logits[4] = 0.0
+  sm_router_logits[5] = 4.0
+  moe_ok = 1
+  if moe_prefetch_plan(6, 2) != 1
+    moe_ok = 0
+  elif sm_prefetch_ids[0] != 5
+    moe_ok = 0
+  end
+  t = 0
+  while t < 12
+    sm_batch_logits[t] = 0.0
+    t = t + 1
+  end
+  sm_batch_logits[0] = 3.0
+  sm_batch_logits[1] = 2.0
+  sm_batch_logits[5] = 3.0
+  sm_batch_logits[6] = 2.0
+  sm_batch_logits[10] = 3.0
+  sm_batch_logits[11] = 2.0
+  moe_batched_route(3, 4, 2)
+  if sm_expert_load[0] + sm_expert_load[1] + sm_expert_load[2] + sm_expert_load[3] != 6
+    moe_ok = 0
+  elif sm_expert_load[2] != 2
+    moe_ok = 0
+  end
+  if moe_ok == 1
+    passed = passed + 1
+  else
+    print("FAIL stream_moe v2")
+    failed = failed + 1
+  end
+
+  # 21. jytron_vm v3 (MEM_STORE/LOAD_U8, F64_MAX/MIN/ABS, I64_TO_F64, F64_TO_I64 + NaN trap)
+  vm_reset()
+  vm_emit(1, 10)
+  vm_emit(1, 0x1AB)
+  vm_emit(27, 0)
+  vm_emit(1, 10)
+  vm_emit(26, 0)
+  vm_emit(16, 0)
+  vm_emit(1, 42)
+  vm_emit(40, 0)
+  vm_emit(1, f64_bits(0.0 - 7.5))
+  vm_emit(39, 0)
+  vm_emit(37, 0)
+  vm_emit(1, f64_bits(9.9))
+  vm_emit(38, 0)
+  vm_emit(41, 0)
+  vm_emit(16, 0)
+  vm_emit(0, 0)
+  v3_ok = 1
+  if vm_run(200) != 0
+    v3_ok = 0
+  elif vm_out[0] != 0xAB
+    v3_ok = 0
+  elif vm_out[1] != 9
+    v3_ok = 0
+  end
+  vm_reset()
+  vm_emit(1, 0x7FF8000000000000)
+  vm_emit(41, 0)
+  vm_emit(0, 0)
+  if vm_run(100) != 1
+    v3_ok = 0
+  end
+  if v3_ok == 1
+    passed = passed + 1
+  else
+    print("FAIL jytron_vm v3")
     failed = failed + 1
   end
 

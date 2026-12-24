@@ -63,6 +63,26 @@ if fsz <= 0
   ok = 0
 end
 
+# 7. Reject s4[N] containing -8 (err_code 2)
+str_put(kl_src, 0, "w: s4[4] = [1, -8, 2, 3]\n")
+if kc_compile(25, 16) >= 0
+  print("FAIL tk s4 vec -8 accepted")
+  ok = 0
+elif kc_st[25] != 2
+  print("FAIL tk s4 vec -8 code")
+  ok = 0
+end
+
+# 8. Valid s4[4] dot product + postfix 3-pole channel match
+str_put(kl_src, 0, "a: s4[4] = [1, -2, 3, -4]\nb: s4[4] = [2, 1, -1, -2]\ns = (a * b) -> sum\ns -> @1\n")
+str_put(ke_path, 0, "/tmp/tk_dot.elf")
+dsz = kc_compile(79, 15)
+if dsz <= 0
+  print("FAIL tk dot compile")
+  print(kc_st[25])
+  ok = 0
+end
+
 if ok == 1
   print("TEST KUTUPC ALL PASSED")
 else

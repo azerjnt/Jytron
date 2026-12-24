@@ -235,6 +235,79 @@ fn moe_topk_route(n_exp, k)
   return k
 end
 
+array sm_expert_load[64]
+array sm_prefetch_ids[8]
+f32 sm_batch_logits[512]
+
+fn moe_prefetch_plan(n_experts, k)
+  # Run top-k routing on sm_router_logits, list experts NOT yet resident in sm_slot_key[0..cap-1]
+  sel_k = moe_topk_route(n_experts, k)
+  if sel_k <= 0
+    return sel_k
+  end
+  cap = sm_stats[0]
+  if cap <= 0
+    return sel_k
+  end
+  n_miss = 0
+  j = 0
+  while j < sel_k
+    eid = sm_router_ids[j]
+    found = 0
+    si = 0
+    while si < cap
+      if sm_slot_key[si] == eid
+        found = 1
+      end
+      si = si + 1
+    end
+    if found == 0
+      if n_miss < 8
+        sm_prefetch_ids[n_miss] = eid
+        n_miss = n_miss + 1
+      end
+    end
+    j = j + 1
+  end
+  return n_miss
+end
+
+fn moe_batched_route(n_tokens, n_experts, k)
+  # Route n_tokens tokens (logits in sm_batch_logits[t*n_experts + e]), accumulate per-expert load
+  if n_tokens <= 0
+    return 0
+  elif n_experts <= 0
+    return 0 - 1
+  elif n_experts > 64
+    return 0 - 1
+  elif n_tokens * n_experts > 512
+    return 0 - 1
+  end
+  e = 0
+  while e < n_experts
+    sm_expert_load[e] = 0
+    e = e + 1
+  end
+  t = 0
+  while t < n_tokens
+    base = t * n_experts
+    e = 0
+    while e < n_experts
+      sm_router_logits[e] = sm_batch_logits[base + e]
+      e = e + 1
+    end
+    sk = moe_topk_route(n_experts, k)
+    j = 0
+    while j < sk
+      eid = sm_router_ids[j]
+      sm_expert_load[eid] = sm_expert_load[eid] + 1
+      j = j + 1
+    end
+    t = t + 1
+  end
+  return n_tokens
+end
+
 fn stream_jq4k_matvec_q8(fd, base_off, rows, cols)
   rb = jq4k_asym64_row_bytes(cols)
   if rb > 4096

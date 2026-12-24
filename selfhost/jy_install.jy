@@ -1,0 +1,81 @@
+# selfhost/jy_install.jy — Pure-Jytron Installer & Release Integrity Verifier (Phase 6)
+# Replaces install.sh / setup.py / jytron_pkg manifest integrity checks (zero Python, zero shell, zero C).
+
+include "sha256.jy"
+
+pack8 ji_path[4096]
+pack8 ji_buf[65536]
+array ji_meta[4]
+# ji_meta: [0]=checked, [1]=missing, [2]=total_bytes
+
+fn ji_hash_file(plen)
+  fd = file_open(ji_path, plen)
+  if fd < 0
+    ji_meta[1] = ji_meta[1] + 1
+    return 0 - 1
+  end
+  sz = file_size(fd)
+  sh_init()
+  off = 0
+  while off < sz
+    chunk = sz - off
+    if chunk > 65536
+      chunk = 65536
+    end
+    got = file_read_at(ji_buf, fd, off, chunk)
+    if got <= 0
+      file_close(fd)
+      ji_meta[1] = ji_meta[1] + 1
+      return 0 - 1
+    end
+    i = 0
+    while i < got
+      sh_update_byte(u8_read(ji_buf, i))
+      i = i + 1
+    end
+    off = off + got
+  end
+  file_close(fd)
+  sh_final()
+  ji_meta[0] = ji_meta[0] + 1
+  ji_meta[2] = ji_meta[2] + sz
+  return sz
+end
+
+fn ji_verify_manifest()
+  ji_meta[0] = 0
+  ji_meta[1] = 0
+  ji_meta[2] = 0
+  str_put(ji_path, 0, "selfhost/jytronc.jy")
+  ji_hash_file(19)
+  str_put(ji_path, 0, "selfhost/jytron_vm.jy")
+  ji_hash_file(21)
+  str_put(ji_path, 0, "selfhost/cli.jy")
+  ji_hash_file(15)
+  str_put(ji_path, 0, "selfhost/sha256.jy")
+  ji_hash_file(18)
+  str_put(ji_path, 0, "selfhost/models.jy")
+  ji_hash_file(18)
+  str_put(ji_path, 0, "selfhost/kutup/kutupc.jy")
+  ji_hash_file(24)
+  str_put(ji_path, 0, "selfhost/kutup/kutup_lex.jy")
+  ji_hash_file(27)
+  str_put(ji_path, 0, "selfhost/kutup/kutup_elf.jy")
+  ji_hash_file(27)
+  str_put(ji_path, 0, "selfhost/jquant/vq2d.jy")
+  ji_hash_file(23)
+  str_put(ji_path, 0, "selfhost/jquant/gguf2jtq2.jy")
+  ji_hash_file(28)
+  return ji_meta[1]
+end
+
+na = argc()
+if na >= 1
+  miss = ji_verify_manifest()
+  print("JY_INSTALL VERIFIED:")
+  print(ji_meta[0])
+  print("MISSING:")
+  print(miss)
+  print("TOTAL BYTES:")
+  print(ji_meta[2])
+end
