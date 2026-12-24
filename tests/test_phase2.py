@@ -710,6 +710,89 @@ _rc = run_test()
         finally:
             os.unlink(bp)
 
+    def test_p2_3b_pin_big_cores_8core_cpufreq_no_stack_corruption(self):
+        # Regression test for real-phone SIGSEGV (v2.2.6): x15 was clobbered from sp to sp+208
+        # when parsing /sys/devices/system/cpu/cpu*/cpufreq/cpuinfo_max_freq, smashing saved x19/x20.
+        from tests import run_arm64_emu
+
+        class _MockCpuFreqEmu(run_arm64_emu.LinuxAArch64Emu):
+            def __init__(self, *args, freqs=None, **kwargs):
+                super().__init__(*args, **kwargs)
+                self._freqs = freqs or {}
+                self._vfd = {}
+                self._next_vfd = 100
+                self.aff_mask = None
+
+            def _syscall(self):
+                nr = run_arm64_emu.arm64_emu.s64(self._gx(8))
+                if nr == 56:
+                    name = self.mem.read_cstr(self._gx(1))
+                    if name in self._freqs:
+                        fd = self._next_vfd
+                        self._next_vfd += 1
+                        self._vfd[fd] = (self._freqs[name], 0)
+                        self._sx(0, fd)
+                        return False
+                elif nr == 63:
+                    fd = run_arm64_emu.arm64_emu.s64(self._gx(0))
+                    if fd in self._vfd:
+                        data, pos = self._vfd[fd]
+                        cnt = max(0, run_arm64_emu.arm64_emu.s64(self._gx(2)))
+                        chunk = data[pos : pos + cnt]
+                        self._vfd[fd] = (data, pos + len(chunk))
+                        if chunk:
+                            self.mem.write_bytes(self._gx(1), chunk)
+                        self._sx(0, len(chunk))
+                        return False
+                elif nr == 57:
+                    fd = run_arm64_emu.arm64_emu.s64(self._gx(0))
+                    if fd in self._vfd:
+                        del self._vfd[fd]
+                        self._sx(0, 0)
+                        return False
+                elif nr == 122:
+                    self.aff_mask = int.from_bytes(self.mem.read_bytes(self._gx(2), 8), "little")
+                    self._sx(0, 0)
+                    return False
+                return super()._syscall()
+
+        with tempfile.TemporaryDirectory(prefix="jy_pbc_") as wd:
+            sp = os.path.join(wd, "pbc.jy")
+            ep = os.path.join(wd, "pbc.elf")
+            with open(sp, "w") as f:
+                f.write("a = 12345\npc = pin_big_cores(4)\nprint(pc)\nprint(a)\n")
+            subprocess.run([JYTRON_BIN, "build", sp, "-o", ep], check=True)
+
+            # Heterogeneous 8-core big.LITTLE: cpu0..3 little (1.612 GHz), cpu4..7 big (2.0 GHz)
+            het = {
+                f"/sys/devices/system/cpu/cpu{i}/cpufreq/cpuinfo_max_freq": (b"1612000\n" if i < 4 else b"2000000\n")
+                for i in range(8)
+            }
+            e1 = _MockCpuFreqEmu(ep, argv=[ep], cwd=wd, freqs=het, max_steps=1_000_000)
+            self.assertEqual(e1.run(), 0)
+            self.assertEqual(bytes(e1.stdout).decode().strip().splitlines(), ["4", "12345"])
+            self.assertEqual(e1.aff_mask, 0xF0)
+
+            # Homogeneous 8-core: returns 0 without pinning
+            hom = {
+                f"/sys/devices/system/cpu/cpu{i}/cpufreq/cpuinfo_max_freq": b"1612000\n"
+                for i in range(8)
+            }
+            e2 = _MockCpuFreqEmu(ep, argv=[ep], cwd=wd, freqs=hom, max_steps=1_000_000)
+            self.assertEqual(e2.run(), 0)
+            self.assertEqual(bytes(e2.stdout).decode().strip().splitlines(), ["0", "12345"])
+            self.assertIsNone(e2.aff_mask)
+
+            # 16-core heterogeneous (max slot boundary): cpu12..15 big
+            het16 = {
+                f"/sys/devices/system/cpu/cpu{i}/cpufreq/cpuinfo_max_freq": (b"1500000\n" if i < 12 else b"2500000\n")
+                for i in range(16)
+            }
+            e3 = _MockCpuFreqEmu(ep, argv=[ep], cwd=wd, freqs=het16, max_steps=2_000_000)
+            self.assertEqual(e3.run(), 0)
+            self.assertEqual(bytes(e3.stdout).decode().strip().splitlines(), ["4", "12345"])
+            self.assertEqual(e3.aff_mask, 0xF000)
+
 
 if __name__ == "__main__":
     unittest.main()
