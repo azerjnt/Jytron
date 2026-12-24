@@ -25,7 +25,10 @@ Hedef: Repodaki **tüm** dış dil kodunu (`83.748` satır `.c` / `.h` / `.py` /
 - [x] **Kapasite genişletmeleri** (`tok_*=131072`, `lbl_pos=65536`, `fix_*=131072`, `fn_*=1024`, `fn_ht=2048`, `all_loc_*=16384`).
 - [x] **`JTQ2 v3` (`VQ2D-K16`) tam ARM64 desteği (`70/70` `TR_EXPRS`):** `jc_jtq2_vq2d_prep_x`, `jc_jtq2_vq2d_4tile` (`sub32`/`sub16`/`ESC`), `jc_jtq2_vq2d_gemm_4tile`, `jc_jtq2_vq2d_gemm_run`, `jc_jtq2_pool_run`, `jtq2_matvec_mmap`, `gemm_mmap(ttype=100)`.
 - [x] `S1` derleme doğrulaması: `tiny_v24.jy` (`rc=0`, out=`42`), `examples/hello.jy`, `selfhost/tests/test_sha256.jy` (`33,037 B`, `ALL PASSED 3/3`), `selfhost/tests/test_models.jy` (`25,032 B`, `ALL PASSED`).
-- [ ] `stage1.elf → stage2.elf → stage3.elf` sabit nokta (`sha256(stage2) == sha256(stage3)`) tamamlama (arka planda çalışıyor: `/tmp/jy_boot24c/`).
+- [x] **`TestPhase7SelfhostParity` 3/3 OK:** `test_p7_1` (`70/70`), `test_p7_2` (15 builtin + `Q8_0` 14/14), `test_p7_3` (`>256K` RO pool, `264.9s`).
+- [x] **`S1 -> S2` self-hosting BAŞARILI:** `stage2.elf` `773,808 B`, `sha256=cb16f6f074c259b19cbccba2d73675fa6785fb6227b944c0e6d35c4d4a8c101d` (`663,136,563` steps, `1273.88s`, S1'den `%23` küçük!).
+- [x] **`S2` 7/7 sıfır-C derleme+çalıştırma testi OK:** `hello.jy`, `functions.jy`, `arrays.jy`, `test_sha256.jy`, `test_models.jy`, `test_kutup_math.jy`, ve `kutup_fmt.jy` (`20,711 B`, C ile byte-for-byte exact!).
+- [ ] `stage2.elf → stage3.elf` sabit nokta (`sha256(stage2) == sha256(stage3)`) tamamlama (arka planda çalışıyor: `/tmp/jy_boot24c/`).
 - [ ] Gerçek ARM64 `bq-uni-termux` üzerinde `stage2.elf` ve `VQ2D-K16` parity + hız testi.
 
 ### Faz 2 — Saf Jytron `jquant` (`selfhost/jquant/*.jy`) **[ÇEKİRDEK TAMAMLANDI — 22/22 SHA-256 EXACT]**
