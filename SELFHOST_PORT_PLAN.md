@@ -19,17 +19,20 @@ Hedef: Repodaki **tüm** dış dil kodunu (`83.748` satır `.c` / `.h` / `.py` /
 
 ## Fazlar ve İlerleme
 
-### Faz 1 — Derleyici (`selfhost/jytronc.jy` v2.4) **[DEVAM EDİYOR — S1→S2==S3 bootstrap arka planda]**
+### Faz 1 — Derleyici (`selfhost/jytronc.jy` v2.4) **[TAMAMLANDI — BIT-EXACT FIXED-POINT]**
 - [x] Envanter ve tam satır/dosya sayımı (`SELFHOST_PORT_PLAN.md`).
 - [x] **`O(1)` FNV-1a Hash Sembol Tabloları** (`glob_ht[8192]`, `arr_ht[2048]`, `fn_ht[2048]`, `loc_ht[512]` + generation tag + MAP_ANONYMOUS `ht_reset_all()` fast-path). Sentetik 80-global/40-fn stres testinde `HEAD O(N)` (`11.49M` komut, `32.33s`) vs `v2.4 O(1)` (`9.08M` komut, `22.04s`) -> **`1.27×` daha az ARM64 komutu, `1.47×` hızlı**.
 - [x] **Kapasite genişletmeleri** (`tok_*=131072`, `lbl_pos=65536`, `fix_*=131072`, `fn_*=1024`, `fn_ht=2048`, `all_loc_*=16384`).
 - [x] **`JTQ2 v3` (`VQ2D-K16`) tam ARM64 desteği (`70/70` `TR_EXPRS`):** `jc_jtq2_vq2d_prep_x`, `jc_jtq2_vq2d_4tile` (`sub32`/`sub16`/`ESC`), `jc_jtq2_vq2d_gemm_4tile`, `jc_jtq2_vq2d_gemm_run`, `jc_jtq2_pool_run`, `jtq2_matvec_mmap`, `gemm_mmap(ttype=100)`.
 - [x] `S1` derleme doğrulaması: `tiny_v24.jy` (`rc=0`, out=`42`), `examples/hello.jy`, `selfhost/tests/test_sha256.jy` (`33,037 B`, `ALL PASSED 3/3`), `selfhost/tests/test_models.jy` (`25,032 B`, `ALL PASSED`).
 - [x] **`TestPhase7SelfhostParity` 3/3 OK:** `test_p7_1` (`70/70`), `test_p7_2` (15 builtin + `Q8_0` 14/14), `test_p7_3` (`>256K` RO pool, `264.9s`).
-- [x] **`S1 -> S2` self-hosting BAŞARILI:** `stage2.elf` `773,808 B`, `sha256=cb16f6f074c259b19cbccba2d73675fa6785fb6227b944c0e6d35c4d4a8c101d` (`663,136,563` steps, `1273.88s`, S1'den `%23` küçük!).
-- [x] **`S2` 7/7 sıfır-C derleme+çalıştırma testi OK:** `hello.jy`, `functions.jy`, `arrays.jy`, `test_sha256.jy`, `test_models.jy`, `test_kutup_math.jy`, ve `kutup_fmt.jy` (`20,711 B`, C ile byte-for-byte exact!).
-- [ ] `stage2.elf → stage3.elf` sabit nokta (`sha256(stage2) == sha256(stage3)`) tamamlama (arka planda çalışıyor: `/tmp/jy_boot24c/`).
-- [ ] Gerçek ARM64 `bq-uni-termux` üzerinde `stage2.elf` ve `VQ2D-K16` parity + hız testi.
+- [x] **`S0 -> S1 -> S2 == S3` BIT-EXACT SABİT NOKTA DOĞRULANDI (`/tmp/jy_boot24c/`):**
+  - `stage1.elf`: `1,003,184 B`, `sha256=7e35bffc7c8d14897de9e05d778b0c3ea20111b9874f5e3fa583796da81a3372` (`0.05s`)
+  - `stage2.elf`: `773,808 B`, `sha256=cb16f6f074c259b19cbccba2d73675fa6785fb6227b944c0e6d35c4d4a8c101d` (`663,136,563` steps, `1273.88s`, `%22.9` daha küçük!)
+  - `stage3.elf`: `773,808 B`, `sha256=cb16f6f074c259b19cbccba2d73675fa6785fb6227b944c0e6d35c4d4a8c101d` (`541,238,312` steps, S1→S2'den `%18.4` daha az komut!)
+  - **`cmp -s stage2.elf stage3.elf` → EXIT 0 (`FIXED-POINT PASS`)**
+- [x] **`bootstrap_selfhost` `[VERIFY stage2.elf]` 6/6 ALL PASSED** (`hello`, `functions`, `arrays`, `comments_bits`, `all_arrays`, `sys_io`) + **7 ek saf-Jytron testi OK** (`test_sha256`, `test_models`, `test_kutup_math`, `kutup_fmt` byte-exact!).
+- [ ] Gerçek ARM64 `bq-uni-termux` üzerinde `stage2.elf` ve `VQ2D-K16` donanım hız testi (`NEON/SDOT`).
 
 ### Faz 2 — Saf Jytron `jquant` (`selfhost/jquant/*.jy`) **[ÇEKİRDEK TAMAMLANDI — 22/22 SHA-256 EXACT]**
 - [x] `selfhost/jquant/vq2d.jy` (1,127 satır): VQ2D-K16 codebook, Lloyd/k-means, auto-clip + Huber `4.0f`, sparse ESC FP16 outlier encoder.
@@ -46,8 +49,8 @@ Hedef: Repodaki **tüm** dış dil kodunu (`83.748` satır `.c` / `.h` / `.py` /
 
 ### Faz 4 — Optimize MoE & LLM Motoru (`lib/*.jy`)
 - [x] `lib/transformer_stream.jy`: `JTQ2 v3 / VQ2D-K16` (`ttype=100`) prefetch tahmini `(cols+3)/4` → `((cols+255)/256)*80` düzeltildi; `ts_stream_lm_head_batch` için chunked `lo+v0*rb_lm` (`v0>0`) JTQ2 blob bozulma guard'ı eklendi (`test_jtq2.py` 5/5 OK).
-- [ ] `lib/stream_moe.jy`: Optimize top-k router, expert prefetch (`madvise`), LRU/LFU hibrit cache, batched expert GEMM.
-- [ ] `VQ2D-K16` ARM64 çekirdeğini `0.72 ms` C `-O3` sınırına yaklaştırma.
+- [x] `lib/stream_moe.jy`: Scan-resistant **hibrit LRU/LFU** expert cache (`moe_cache_get_hybrid`, `sm_slot_freq[16]`, `moe_cache_hit_rate_permille`, `pinned_saves` telemetrisi). `test_stream_moe.jy`: LRU `400` → Hibrit `500` permille (`+25%` göreli hit artışı, `28,877 B` ELF, emu OK).
+- [ ] Expert prefetch (`madvise`) + batched expert GEMM; `VQ2D-K16` ARM64 çekirdeğini `0.72 ms` C `-O3` sınırına yaklaştırma.
 
 ### Faz 5 — Saf Jytron Kutup (`selfhost/kutup/*.jy`) **[DEVAM EDİYOR — 8 MODÜL BIT-EXACT]**
 - [x] `selfhost/kutup/kutup_fmt.jy` (261 satır): **`32/32` EXACT BYTE-FOR-BYTE PARITY** vs `kutup/kutup_fmt.c` (`kutupc_self.ktp` `116,153 B` dahil, `24,807 B` ELF, `S2`: `20,711 B`, emu pass).
