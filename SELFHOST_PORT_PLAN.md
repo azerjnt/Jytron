@@ -1,0 +1,62 @@
+# Jytron %100 Saf-Jytron (Zero External Languages) Taşıma Planı
+
+Hedef: Repodaki **tüm** dış dil kodunu (`83.748` satır `.c` / `.h` / `.py` / `.sh`, `jytron-pack-b/` dahil) **%100 saf Jytron**'a (önce **ARM64 Linux ELF64** maksimum hız) taşımak ve sonunda yalnızca derlenmiş saf-Jytron sabit nokta binary tohumu (`stage2.elf`, `sha256(stage2) == sha256(stage3)`) + saf `.jy` kaynaklarını bırakmak.
+
+> **Kural:** Hiçbir C/Python dosyası, saf Jytron karşılığı yazılıp **birebir eşitlik (parity) testi + `stage2 == stage3` sabit nokta doğrulaması** geçmeden silinmez.
+
+## Envanter Özeti (Başlangıç: commit `570b8a2`)
+
+| Katman | Dizin | Dış Dil (Satır) | Mevcut Saf Jytron | Hedef |
+|---|---|---:|---:|---|
+| Derleyici çekirdeği | `native/jytronc.h`, `native/jyasm.h`, `native/jytronc_dispatch.c` | `12.329` (`.c/.h`) | `8.892` (`selfhost/jytronc.jy`) | **Faz 1** |
+| JTQ2 v3 / VQ2D-K16 | `native/jquant/*` (`jquant.h`, `jquant_vq2d.h`, `jquant_cli.c`, `gguf2jtq2.c`, `jtq2_export_bench.c`) | `2.889` (`.c/.h`) | `0` | **Faz 2** |
+| VM + CLI + Model yöneticisi | `native/jytron.c`, `native/jytron_models.h`, `native/sha256.h`, `native/jy_iq3_tables.h` | `7.073` (`.c/.h`) | `0` | **Faz 3** |
+| LLM / MoE standart kütüphaneler | `lib/*.jy`, `lib/std/*.jy`, `examples/*.jy` | `0` | `11.138` (`.jy`) | **Faz 3–4** (MoE optimizasyonu + VQ2D-K16 bağlantısı) |
+| Kutup araç zinciri | `kutup/*.c`, `kutup/*.h` | `15.725` (`.c/.h`) | `6.226` (`.ktp/.jyt`) | **Faz 5** |
+| Test koşucusu + paketleyici + kurucu | `tests/*.py`, `tests_v20/*.py`, `jytron_pkg/*.py`, `setup.py`, `install.sh` | `10.745` (`.py/.sh`) | `0` | **Faz 6** |
+| Araştırma/araç arşivi | `jytron-pack-b/*` | `34.587` (`.py/.c/.sh`) | `5.104` (`.jy`) | **Faz 7** |
+| **TOPLAM** | | **`83.748`** | **`31.360`** | |
+
+## Fazlar ve İlerleme
+
+### Faz 1 — Derleyici (`selfhost/jytronc.jy` v2.4) **[DEVAM EDİYOR — S1→S2==S3 bootstrap arka planda]**
+- [x] Envanter ve tam satır/dosya sayımı (`SELFHOST_PORT_PLAN.md`).
+- [x] **`O(1)` FNV-1a Hash Sembol Tabloları** (`glob_ht[8192]`, `arr_ht[2048]`, `fn_ht[2048]`, `loc_ht[512]` + generation tag + MAP_ANONYMOUS `ht_reset_all()` fast-path). Sentetik 80-global/40-fn stres testinde `HEAD O(N)` (`11.49M` komut, `32.33s`) vs `v2.4 O(1)` (`9.08M` komut, `22.04s`) -> **`1.27×` daha az ARM64 komutu, `1.47×` hızlı**.
+- [x] **Kapasite genişletmeleri** (`tok_*=131072`, `lbl_pos=65536`, `fix_*=131072`, `fn_*=1024`, `fn_ht=2048`, `all_loc_*=16384`).
+- [x] **`JTQ2 v3` (`VQ2D-K16`) tam ARM64 desteği (`70/70` `TR_EXPRS`):** `jc_jtq2_vq2d_prep_x`, `jc_jtq2_vq2d_4tile` (`sub32`/`sub16`/`ESC`), `jc_jtq2_vq2d_gemm_4tile`, `jc_jtq2_vq2d_gemm_run`, `jc_jtq2_pool_run`, `jtq2_matvec_mmap`, `gemm_mmap(ttype=100)`.
+- [x] `S1` derleme doğrulaması: `tiny_v24.jy` (`rc=0`, out=`42`), `examples/hello.jy`, `selfhost/tests/test_sha256.jy` (`33,037 B`, `ALL PASSED 3/3`), `selfhost/tests/test_models.jy` (`25,032 B`, `ALL PASSED`).
+- [ ] `stage1.elf → stage2.elf → stage3.elf` sabit nokta (`sha256(stage2) == sha256(stage3)`) tamamlama (arka planda çalışıyor: `/tmp/jy_boot24c/`).
+- [ ] Gerçek ARM64 `bq-uni-termux` üzerinde `stage2.elf` ve `VQ2D-K16` parity + hız testi.
+
+### Faz 2 — Saf Jytron `jquant` (`selfhost/jquant/*.jy`) **[ÇEKİRDEK TAMAMLANDI — 22/22 SHA-256 EXACT]**
+- [x] `selfhost/jquant/vq2d.jy` (1,127 satır): VQ2D-K16 codebook, Lloyd/k-means, auto-clip + Huber `4.0f`, sparse ESC FP16 outlier encoder.
+- [x] `selfhost/jquant/gguf2jtq2.jy` (1,321 satır): **22/22 SHA-256 EXACT vs C** (`3/3` presets `j2/j2h/j2+`, `14/14` GGUF input types `F32..IQ4_XS`, `5/5` `--dimp`/`--gptq` combos). Standalone ARM64 ELF: `336,377 B`.
+- [x] `selfhost/jquant/selftest_vq2d.jy` (222 satır): `SELFTEST VQ2D ALL PASSED` (`180,376 B`).
+- [x] `selfhost/jquant/iq3_tables.jy` (393 satır): `native/jy_iq3_tables.h` birebir saf Jytron tabloları (`44,844 B`).
+- [ ] `selfhost/jquant/cli.jy` + `export_bench.jy`; legacy tANS (`j2-tans`) migration sonrası `native/jquant/*` temizliği.
+
+### Faz 3 — Saf Jytron VM + CLI + Model Yöneticisi (`selfhost/*.jy`) **[DEVAM EDİYOR]**
+- [x] `selfhost/sha256.jy` (228 satır): FIPS 180-4 SHA-256 (`3/3` test vectors, `S1` derli + emu pass).
+- [x] `selfhost/models.jy` (197 satır): 12-model katalog + `mdl_safe_name`/`mdl_is_hex64`/`mdl_print_catalog` (`S1` derli + emu pass).
+- [x] `selfhost/cli.jy` (159+ satır): Birleşik saf Jytron CLI (`--version`, `--help`, `models`, `sha256 <file> [out_hex_file]`, `check-name`), `sha256sum` exact match (`66,699 B`).
+- [ ] `selfhost/jytron_vm.jy` (`70/70` builtin VM parity), model downloader/runner, `execve` dispatcher.
+
+### Faz 4 — Optimize MoE & LLM Motoru (`lib/*.jy`)
+- `lib/transformer_stream.jy`: `JTQ2 v3 / VQ2D-K16` birinci sınıf akış + batched prefill (`gemm_mmap ttype=100`).
+- `lib/stream_moe.jy`: Optimize top-k router, expert prefetch (`madvise`), LRU/LFU hibrit cache, batched expert GEMM.
+- `VQ2D-K16` ARM64 çekirdeğini `0.72 ms` C `-O3` sınırına yaklaştırma.
+
+### Faz 5 — Saf Jytron Kutup (`selfhost/kutup/*.jy`) **[DEVAM EDİYOR — 4 MODÜL BIT-EXACT]**
+- [x] `selfhost/kutup/kutup_fmt.jy` (261 satır): **`32/32` EXACT BYTE-FOR-BYTE PARITY** vs `kutup/kutup_fmt.c` (`kutupc_self.ktp` `116,153 B` dahil, `24,807 B` ELF, emu pass).
+- [x] `selfhost/kutup/kutup_pkg.jy` (853 satır): **`kutup.lock` EXACT MATCH** vs `kutup/kutup_pkg.c`, `verify` emu pass (`119,529 B` ELF, `selfhost/sha256.jy` yeniden kullanıldı).
+- [x] `selfhost/kutup/kutup_math.jy` (74 satır): IEEE-754 bit-exact `sin/cos/sqrt` (`TEST KUTUP MATH ALL PASSED`, `16,486 B` ELF, emu pass).
+- [x] `selfhost/kutup/kutup_seccomp.jy` (188 satır): **`1,024 / 1,024` BIT-FOR-BIT SHA-256 PARITY** (`2f677402d5b4f5d2...`, `57,385 B` ELF).
+- [x] `selfhost/kutup/kutup_assets.jy` (766 satır): CRC-32 + PNG/WAV header + HTML/JSON escape + 5×7 font **`BIT-FOR-BIT SHA-256 PARITY`** (`84bfe53d063e3d95...`, `135,201 B` ELF).
+- [ ] `kutup_lsp.jy`, `kutup_opt.jy`, `kutup_wgsl.jy`, `kutup_wayland.jy`, `kutupc.jy` ve backend'ler.
+
+### Faz 6 — Saf Jytron Test Koşucusu & Paketleyici (`selfhost/jy_test.jy`, `selfhost/jy_install.jy`)
+- `tests/*.py`, `tests_v20/*.py`, `jytron_pkg/*.py`, `setup.py`, `install.sh` karşılıkları saf Jytron'da.
+
+### Faz 7 — `jytron-pack-b/` Taşıma & Son Temizlik
+- Eski Python/C/Shell araçları/benchmark'ları saf Jytron'a taşınır; `.bak2..17` yedekleri temizlenir.
+- Final doğrulama: repoda `0` satır `.c/.h/.py/.sh` (yalnızca saf `.jy` + deterministik `stage2.elf` seed + belge/manifest).

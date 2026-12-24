@@ -1,0 +1,766 @@
+# selfhost/kutup/kutup_assets.jy — Pure-Jytron CRC-32, PNG/WAV headers, HTML/JSON escape, 5x7 font
+# Replaces kutup/kutup_assets.h (zero C, zero libc).
+
+array ka_crc_tbl[256]
+array ka_crc_ready[2]
+pack8 ka_font5x7[512]
+pack8 ka_hdr[64]
+pack8 ka_in[4096]
+pack8 ka_out[24576]
+
+fn ka_crc32_init()
+  i = 0
+  while i < 256
+    c = i
+    b = 0
+    while b < 8
+      if (c & 1) != 0
+        c = ((c >> 1) & 0x7FFFFFFF) ^ 0xEDB88320
+      else
+        c = (c >> 1) & 0x7FFFFFFF
+      end
+      b = b + 1
+    end
+    ka_crc_tbl[i] = c & 0xFFFFFFFF
+    i = i + 1
+  end
+  ka_crc_ready[0] = 1
+  return 0
+end
+
+fn ka_crc32_update_in(off, ln, crc)
+  if ka_crc_ready[0] == 0
+    ka_crc32_init()
+  end
+  i = 0
+  while i < ln
+    bv = u8_read(ka_in, off + i)
+    idx = (crc ^ bv) & 0xFF
+    crc = (ka_crc_tbl[idx] ^ ((crc >> 8) & 0x00FFFFFF)) & 0xFFFFFFFF
+    i = i + 1
+  end
+  return crc
+end
+
+fn ka_crc32_update_hdr(off, ln, crc)
+  if ka_crc_ready[0] == 0
+    ka_crc32_init()
+  end
+  i = 0
+  while i < ln
+    bv = u8_read(ka_hdr, off + i)
+    idx = (crc ^ bv) & 0xFF
+    crc = (ka_crc_tbl[idx] ^ ((crc >> 8) & 0x00FFFFFF)) & 0xFFFFFFFF
+    i = i + 1
+  end
+  return crc
+end
+
+fn ka_crc32_in(off, ln)
+  return (ka_crc32_update_in(off, ln, 0xFFFFFFFF) ^ 0xFFFFFFFF) & 0xFFFFFFFF
+end
+
+fn ka_put_be32(off, v)
+  u8_write(ka_hdr, off, (v >> 24) & 0xFF)
+  u8_write(ka_hdr, off + 1, (v >> 16) & 0xFF)
+  u8_write(ka_hdr, off + 2, (v >> 8) & 0xFF)
+  u8_write(ka_hdr, off + 3, v & 0xFF)
+  return 0
+end
+
+fn ka_put_le32(off, v)
+  u8_write(ka_hdr, off, v & 0xFF)
+  u8_write(ka_hdr, off + 1, (v >> 8) & 0xFF)
+  u8_write(ka_hdr, off + 2, (v >> 16) & 0xFF)
+  u8_write(ka_hdr, off + 3, (v >> 24) & 0xFF)
+  return 0
+end
+
+fn ka_put_le16(off, v)
+  u8_write(ka_hdr, off, v & 0xFF)
+  u8_write(ka_hdr, off + 1, (v >> 8) & 0xFF)
+  return 0
+end
+
+# 33-byte PNG signature + IHDR chunk for RGB24 (w x h) in ka_hdr[0..32]
+fn ka_png_prefix(w, h)
+  u8_write(ka_hdr, 0, 0x89)
+  u8_write(ka_hdr, 1, 80)
+  u8_write(ka_hdr, 2, 78)
+  u8_write(ka_hdr, 3, 71)
+  u8_write(ka_hdr, 4, 0x0D)
+  u8_write(ka_hdr, 5, 0x0A)
+  u8_write(ka_hdr, 6, 0x1A)
+  u8_write(ka_hdr, 7, 0x0A)
+  ka_put_be32(8, 13)
+  u8_write(ka_hdr, 12, 73)
+  u8_write(ka_hdr, 13, 72)
+  u8_write(ka_hdr, 14, 68)
+  u8_write(ka_hdr, 15, 82)
+  ka_put_be32(16, w)
+  ka_put_be32(20, h)
+  u8_write(ka_hdr, 24, 8)
+  u8_write(ka_hdr, 25, 2)
+  u8_write(ka_hdr, 26, 0)
+  u8_write(ka_hdr, 27, 0)
+  u8_write(ka_hdr, 28, 0)
+  crc = (ka_crc32_update_hdr(12, 17, 0xFFFFFFFF) ^ 0xFFFFFFFF) & 0xFFFFFFFF
+  ka_put_be32(29, crc)
+  return 33
+end
+
+# 44-byte RIFF/WAVE header (PCM16 mono 44100 Hz) in ka_hdr[0..43]
+fn ka_wav_header(n_samples)
+  data_bytes = (n_samples * 2) & 0xFFFFFFFF
+  u8_write(ka_hdr, 0, 82)
+  u8_write(ka_hdr, 1, 73)
+  u8_write(ka_hdr, 2, 70)
+  u8_write(ka_hdr, 3, 70)
+  ka_put_le32(4, 36 + data_bytes)
+  u8_write(ka_hdr, 8, 87)
+  u8_write(ka_hdr, 9, 65)
+  u8_write(ka_hdr, 10, 86)
+  u8_write(ka_hdr, 11, 69)
+  u8_write(ka_hdr, 12, 102)
+  u8_write(ka_hdr, 13, 109)
+  u8_write(ka_hdr, 14, 116)
+  u8_write(ka_hdr, 15, 32)
+  ka_put_le32(16, 16)
+  ka_put_le16(20, 1)
+  ka_put_le16(22, 1)
+  ka_put_le32(24, 44100)
+  ka_put_le32(28, 88200)
+  ka_put_le16(32, 2)
+  ka_put_le16(34, 16)
+  u8_write(ka_hdr, 36, 100)
+  u8_write(ka_hdr, 37, 97)
+  u8_write(ka_hdr, 38, 116)
+  u8_write(ka_hdr, 39, 97)
+  ka_put_le32(40, data_bytes)
+  return 44
+end
+
+fn ka_html_escape(slen)
+  w = 0
+  i = 0
+  while i < slen
+    c = u8_read(ka_in, i)
+    if c == 38
+      u8_write(ka_out, w, 38)
+      w = w + 1
+      u8_write(ka_out, w, 97)
+      w = w + 1
+      u8_write(ka_out, w, 109)
+      w = w + 1
+      u8_write(ka_out, w, 112)
+      w = w + 1
+      u8_write(ka_out, w, 59)
+      w = w + 1
+    elif c == 60
+      u8_write(ka_out, w, 38)
+      w = w + 1
+      u8_write(ka_out, w, 108)
+      w = w + 1
+      u8_write(ka_out, w, 116)
+      w = w + 1
+      u8_write(ka_out, w, 59)
+      w = w + 1
+    elif c == 62
+      u8_write(ka_out, w, 38)
+      w = w + 1
+      u8_write(ka_out, w, 103)
+      w = w + 1
+      u8_write(ka_out, w, 116)
+      w = w + 1
+      u8_write(ka_out, w, 59)
+      w = w + 1
+    elif c == 34
+      u8_write(ka_out, w, 38)
+      w = w + 1
+      u8_write(ka_out, w, 113)
+      w = w + 1
+      u8_write(ka_out, w, 117)
+      w = w + 1
+      u8_write(ka_out, w, 111)
+      w = w + 1
+      u8_write(ka_out, w, 116)
+      w = w + 1
+      u8_write(ka_out, w, 59)
+      w = w + 1
+    elif c == 39
+      u8_write(ka_out, w, 38)
+      w = w + 1
+      u8_write(ka_out, w, 35)
+      w = w + 1
+      u8_write(ka_out, w, 51)
+      w = w + 1
+      u8_write(ka_out, w, 57)
+      w = w + 1
+      u8_write(ka_out, w, 59)
+      w = w + 1
+    else
+      u8_write(ka_out, w, c)
+      w = w + 1
+    end
+    i = i + 1
+  end
+  u8_write(ka_out, w, 0)
+  return w
+end
+
+fn ka_json_escape(slen)
+  w = 0
+  i = 0
+  while i < slen
+    c = u8_read(ka_in, i)
+    if c == 34
+      u8_write(ka_out, w, 92)
+      w = w + 1
+      u8_write(ka_out, w, 34)
+      w = w + 1
+    elif c == 92
+      u8_write(ka_out, w, 92)
+      w = w + 1
+      u8_write(ka_out, w, 92)
+      w = w + 1
+    elif c == 10
+      u8_write(ka_out, w, 92)
+      w = w + 1
+      u8_write(ka_out, w, 110)
+      w = w + 1
+    elif c == 13
+      u8_write(ka_out, w, 92)
+      w = w + 1
+      u8_write(ka_out, w, 114)
+      w = w + 1
+    elif c == 9
+      u8_write(ka_out, w, 92)
+      w = w + 1
+      u8_write(ka_out, w, 116)
+      w = w + 1
+    elif c == 8
+      u8_write(ka_out, w, 92)
+      w = w + 1
+      u8_write(ka_out, w, 98)
+      w = w + 1
+    elif c == 12
+      u8_write(ka_out, w, 92)
+      w = w + 1
+      u8_write(ka_out, w, 102)
+      w = w + 1
+    elif c < 32
+      u8_write(ka_out, w, 92)
+      w = w + 1
+      u8_write(ka_out, w, 117)
+      w = w + 1
+      u8_write(ka_out, w, 48)
+      w = w + 1
+      u8_write(ka_out, w, 48)
+      w = w + 1
+      hi = (c >> 4) & 15
+      lo = c & 15
+      hc = 48 + hi
+      if hi >= 10
+        hc = 87 + hi
+      end
+      lc = 48 + lo
+      if lo >= 10
+        lc = 87 + lo
+      end
+      u8_write(ka_out, w, hc)
+      w = w + 1
+      u8_write(ka_out, w, lc)
+      w = w + 1
+    else
+      u8_write(ka_out, w, c)
+      w = w + 1
+    end
+    i = i + 1
+  end
+  u8_write(ka_out, w, 0)
+  return w
+end
+
+fn ka_font_init()
+  u8_write(ka_font5x7, 0, 0x00)
+  u8_write(ka_font5x7, 1, 0x00)
+  u8_write(ka_font5x7, 2, 0x00)
+  u8_write(ka_font5x7, 3, 0x00)
+  u8_write(ka_font5x7, 4, 0x00)
+  u8_write(ka_font5x7, 5, 0x00)
+  u8_write(ka_font5x7, 6, 0x00)
+  u8_write(ka_font5x7, 7, 0x5F)
+  u8_write(ka_font5x7, 8, 0x00)
+  u8_write(ka_font5x7, 9, 0x00)
+  u8_write(ka_font5x7, 10, 0x00)
+  u8_write(ka_font5x7, 11, 0x07)
+  u8_write(ka_font5x7, 12, 0x00)
+  u8_write(ka_font5x7, 13, 0x07)
+  u8_write(ka_font5x7, 14, 0x00)
+  u8_write(ka_font5x7, 15, 0x14)
+  u8_write(ka_font5x7, 16, 0x7F)
+  u8_write(ka_font5x7, 17, 0x14)
+  u8_write(ka_font5x7, 18, 0x7F)
+  u8_write(ka_font5x7, 19, 0x14)
+  u8_write(ka_font5x7, 20, 0x24)
+  u8_write(ka_font5x7, 21, 0x2A)
+  u8_write(ka_font5x7, 22, 0x7F)
+  u8_write(ka_font5x7, 23, 0x2A)
+  u8_write(ka_font5x7, 24, 0x12)
+  u8_write(ka_font5x7, 25, 0x23)
+  u8_write(ka_font5x7, 26, 0x13)
+  u8_write(ka_font5x7, 27, 0x08)
+  u8_write(ka_font5x7, 28, 0x64)
+  u8_write(ka_font5x7, 29, 0x62)
+  u8_write(ka_font5x7, 30, 0x36)
+  u8_write(ka_font5x7, 31, 0x49)
+  u8_write(ka_font5x7, 32, 0x55)
+  u8_write(ka_font5x7, 33, 0x22)
+  u8_write(ka_font5x7, 34, 0x50)
+  u8_write(ka_font5x7, 35, 0x00)
+  u8_write(ka_font5x7, 36, 0x05)
+  u8_write(ka_font5x7, 37, 0x03)
+  u8_write(ka_font5x7, 38, 0x00)
+  u8_write(ka_font5x7, 39, 0x00)
+  u8_write(ka_font5x7, 40, 0x00)
+  u8_write(ka_font5x7, 41, 0x1C)
+  u8_write(ka_font5x7, 42, 0x22)
+  u8_write(ka_font5x7, 43, 0x41)
+  u8_write(ka_font5x7, 44, 0x00)
+  u8_write(ka_font5x7, 45, 0x00)
+  u8_write(ka_font5x7, 46, 0x41)
+  u8_write(ka_font5x7, 47, 0x22)
+  u8_write(ka_font5x7, 48, 0x1C)
+  u8_write(ka_font5x7, 49, 0x00)
+  u8_write(ka_font5x7, 50, 0x14)
+  u8_write(ka_font5x7, 51, 0x08)
+  u8_write(ka_font5x7, 52, 0x3E)
+  u8_write(ka_font5x7, 53, 0x08)
+  u8_write(ka_font5x7, 54, 0x14)
+  u8_write(ka_font5x7, 55, 0x08)
+  u8_write(ka_font5x7, 56, 0x08)
+  u8_write(ka_font5x7, 57, 0x3E)
+  u8_write(ka_font5x7, 58, 0x08)
+  u8_write(ka_font5x7, 59, 0x08)
+  u8_write(ka_font5x7, 60, 0x00)
+  u8_write(ka_font5x7, 61, 0x50)
+  u8_write(ka_font5x7, 62, 0x30)
+  u8_write(ka_font5x7, 63, 0x00)
+  u8_write(ka_font5x7, 64, 0x00)
+  u8_write(ka_font5x7, 65, 0x08)
+  u8_write(ka_font5x7, 66, 0x08)
+  u8_write(ka_font5x7, 67, 0x08)
+  u8_write(ka_font5x7, 68, 0x08)
+  u8_write(ka_font5x7, 69, 0x08)
+  u8_write(ka_font5x7, 70, 0x00)
+  u8_write(ka_font5x7, 71, 0x60)
+  u8_write(ka_font5x7, 72, 0x60)
+  u8_write(ka_font5x7, 73, 0x00)
+  u8_write(ka_font5x7, 74, 0x00)
+  u8_write(ka_font5x7, 75, 0x20)
+  u8_write(ka_font5x7, 76, 0x10)
+  u8_write(ka_font5x7, 77, 0x08)
+  u8_write(ka_font5x7, 78, 0x04)
+  u8_write(ka_font5x7, 79, 0x02)
+  u8_write(ka_font5x7, 80, 0x3E)
+  u8_write(ka_font5x7, 81, 0x51)
+  u8_write(ka_font5x7, 82, 0x49)
+  u8_write(ka_font5x7, 83, 0x45)
+  u8_write(ka_font5x7, 84, 0x3E)
+  u8_write(ka_font5x7, 85, 0x00)
+  u8_write(ka_font5x7, 86, 0x42)
+  u8_write(ka_font5x7, 87, 0x7F)
+  u8_write(ka_font5x7, 88, 0x40)
+  u8_write(ka_font5x7, 89, 0x00)
+  u8_write(ka_font5x7, 90, 0x42)
+  u8_write(ka_font5x7, 91, 0x61)
+  u8_write(ka_font5x7, 92, 0x51)
+  u8_write(ka_font5x7, 93, 0x49)
+  u8_write(ka_font5x7, 94, 0x46)
+  u8_write(ka_font5x7, 95, 0x21)
+  u8_write(ka_font5x7, 96, 0x41)
+  u8_write(ka_font5x7, 97, 0x45)
+  u8_write(ka_font5x7, 98, 0x4B)
+  u8_write(ka_font5x7, 99, 0x31)
+  u8_write(ka_font5x7, 100, 0x18)
+  u8_write(ka_font5x7, 101, 0x14)
+  u8_write(ka_font5x7, 102, 0x12)
+  u8_write(ka_font5x7, 103, 0x7F)
+  u8_write(ka_font5x7, 104, 0x10)
+  u8_write(ka_font5x7, 105, 0x27)
+  u8_write(ka_font5x7, 106, 0x45)
+  u8_write(ka_font5x7, 107, 0x45)
+  u8_write(ka_font5x7, 108, 0x45)
+  u8_write(ka_font5x7, 109, 0x39)
+  u8_write(ka_font5x7, 110, 0x3C)
+  u8_write(ka_font5x7, 111, 0x4A)
+  u8_write(ka_font5x7, 112, 0x49)
+  u8_write(ka_font5x7, 113, 0x49)
+  u8_write(ka_font5x7, 114, 0x30)
+  u8_write(ka_font5x7, 115, 0x01)
+  u8_write(ka_font5x7, 116, 0x71)
+  u8_write(ka_font5x7, 117, 0x09)
+  u8_write(ka_font5x7, 118, 0x05)
+  u8_write(ka_font5x7, 119, 0x03)
+  u8_write(ka_font5x7, 120, 0x36)
+  u8_write(ka_font5x7, 121, 0x49)
+  u8_write(ka_font5x7, 122, 0x49)
+  u8_write(ka_font5x7, 123, 0x49)
+  u8_write(ka_font5x7, 124, 0x36)
+  u8_write(ka_font5x7, 125, 0x06)
+  u8_write(ka_font5x7, 126, 0x49)
+  u8_write(ka_font5x7, 127, 0x49)
+  u8_write(ka_font5x7, 128, 0x29)
+  u8_write(ka_font5x7, 129, 0x1E)
+  u8_write(ka_font5x7, 130, 0x00)
+  u8_write(ka_font5x7, 131, 0x36)
+  u8_write(ka_font5x7, 132, 0x36)
+  u8_write(ka_font5x7, 133, 0x00)
+  u8_write(ka_font5x7, 134, 0x00)
+  u8_write(ka_font5x7, 135, 0x00)
+  u8_write(ka_font5x7, 136, 0x56)
+  u8_write(ka_font5x7, 137, 0x36)
+  u8_write(ka_font5x7, 138, 0x00)
+  u8_write(ka_font5x7, 139, 0x00)
+  u8_write(ka_font5x7, 140, 0x08)
+  u8_write(ka_font5x7, 141, 0x14)
+  u8_write(ka_font5x7, 142, 0x22)
+  u8_write(ka_font5x7, 143, 0x41)
+  u8_write(ka_font5x7, 144, 0x00)
+  u8_write(ka_font5x7, 145, 0x14)
+  u8_write(ka_font5x7, 146, 0x14)
+  u8_write(ka_font5x7, 147, 0x14)
+  u8_write(ka_font5x7, 148, 0x14)
+  u8_write(ka_font5x7, 149, 0x14)
+  u8_write(ka_font5x7, 150, 0x00)
+  u8_write(ka_font5x7, 151, 0x41)
+  u8_write(ka_font5x7, 152, 0x22)
+  u8_write(ka_font5x7, 153, 0x14)
+  u8_write(ka_font5x7, 154, 0x08)
+  u8_write(ka_font5x7, 155, 0x02)
+  u8_write(ka_font5x7, 156, 0x01)
+  u8_write(ka_font5x7, 157, 0x51)
+  u8_write(ka_font5x7, 158, 0x09)
+  u8_write(ka_font5x7, 159, 0x06)
+  u8_write(ka_font5x7, 160, 0x32)
+  u8_write(ka_font5x7, 161, 0x49)
+  u8_write(ka_font5x7, 162, 0x79)
+  u8_write(ka_font5x7, 163, 0x41)
+  u8_write(ka_font5x7, 164, 0x3E)
+  u8_write(ka_font5x7, 165, 0x7E)
+  u8_write(ka_font5x7, 166, 0x11)
+  u8_write(ka_font5x7, 167, 0x11)
+  u8_write(ka_font5x7, 168, 0x11)
+  u8_write(ka_font5x7, 169, 0x7E)
+  u8_write(ka_font5x7, 170, 0x7F)
+  u8_write(ka_font5x7, 171, 0x49)
+  u8_write(ka_font5x7, 172, 0x49)
+  u8_write(ka_font5x7, 173, 0x49)
+  u8_write(ka_font5x7, 174, 0x36)
+  u8_write(ka_font5x7, 175, 0x3E)
+  u8_write(ka_font5x7, 176, 0x41)
+  u8_write(ka_font5x7, 177, 0x41)
+  u8_write(ka_font5x7, 178, 0x41)
+  u8_write(ka_font5x7, 179, 0x22)
+  u8_write(ka_font5x7, 180, 0x7F)
+  u8_write(ka_font5x7, 181, 0x41)
+  u8_write(ka_font5x7, 182, 0x41)
+  u8_write(ka_font5x7, 183, 0x22)
+  u8_write(ka_font5x7, 184, 0x1C)
+  u8_write(ka_font5x7, 185, 0x7F)
+  u8_write(ka_font5x7, 186, 0x49)
+  u8_write(ka_font5x7, 187, 0x49)
+  u8_write(ka_font5x7, 188, 0x49)
+  u8_write(ka_font5x7, 189, 0x41)
+  u8_write(ka_font5x7, 190, 0x7F)
+  u8_write(ka_font5x7, 191, 0x09)
+  u8_write(ka_font5x7, 192, 0x09)
+  u8_write(ka_font5x7, 193, 0x09)
+  u8_write(ka_font5x7, 194, 0x01)
+  u8_write(ka_font5x7, 195, 0x3E)
+  u8_write(ka_font5x7, 196, 0x41)
+  u8_write(ka_font5x7, 197, 0x49)
+  u8_write(ka_font5x7, 198, 0x49)
+  u8_write(ka_font5x7, 199, 0x7A)
+  u8_write(ka_font5x7, 200, 0x7F)
+  u8_write(ka_font5x7, 201, 0x08)
+  u8_write(ka_font5x7, 202, 0x08)
+  u8_write(ka_font5x7, 203, 0x08)
+  u8_write(ka_font5x7, 204, 0x7F)
+  u8_write(ka_font5x7, 205, 0x00)
+  u8_write(ka_font5x7, 206, 0x41)
+  u8_write(ka_font5x7, 207, 0x7F)
+  u8_write(ka_font5x7, 208, 0x41)
+  u8_write(ka_font5x7, 209, 0x00)
+  u8_write(ka_font5x7, 210, 0x20)
+  u8_write(ka_font5x7, 211, 0x40)
+  u8_write(ka_font5x7, 212, 0x41)
+  u8_write(ka_font5x7, 213, 0x3F)
+  u8_write(ka_font5x7, 214, 0x01)
+  u8_write(ka_font5x7, 215, 0x7F)
+  u8_write(ka_font5x7, 216, 0x08)
+  u8_write(ka_font5x7, 217, 0x14)
+  u8_write(ka_font5x7, 218, 0x22)
+  u8_write(ka_font5x7, 219, 0x41)
+  u8_write(ka_font5x7, 220, 0x7F)
+  u8_write(ka_font5x7, 221, 0x40)
+  u8_write(ka_font5x7, 222, 0x40)
+  u8_write(ka_font5x7, 223, 0x40)
+  u8_write(ka_font5x7, 224, 0x40)
+  u8_write(ka_font5x7, 225, 0x7F)
+  u8_write(ka_font5x7, 226, 0x02)
+  u8_write(ka_font5x7, 227, 0x0C)
+  u8_write(ka_font5x7, 228, 0x02)
+  u8_write(ka_font5x7, 229, 0x7F)
+  u8_write(ka_font5x7, 230, 0x7F)
+  u8_write(ka_font5x7, 231, 0x04)
+  u8_write(ka_font5x7, 232, 0x08)
+  u8_write(ka_font5x7, 233, 0x10)
+  u8_write(ka_font5x7, 234, 0x7F)
+  u8_write(ka_font5x7, 235, 0x3E)
+  u8_write(ka_font5x7, 236, 0x41)
+  u8_write(ka_font5x7, 237, 0x41)
+  u8_write(ka_font5x7, 238, 0x41)
+  u8_write(ka_font5x7, 239, 0x3E)
+  u8_write(ka_font5x7, 240, 0x7F)
+  u8_write(ka_font5x7, 241, 0x09)
+  u8_write(ka_font5x7, 242, 0x09)
+  u8_write(ka_font5x7, 243, 0x09)
+  u8_write(ka_font5x7, 244, 0x06)
+  u8_write(ka_font5x7, 245, 0x3E)
+  u8_write(ka_font5x7, 246, 0x41)
+  u8_write(ka_font5x7, 247, 0x51)
+  u8_write(ka_font5x7, 248, 0x21)
+  u8_write(ka_font5x7, 249, 0x5E)
+  u8_write(ka_font5x7, 250, 0x7F)
+  u8_write(ka_font5x7, 251, 0x09)
+  u8_write(ka_font5x7, 252, 0x19)
+  u8_write(ka_font5x7, 253, 0x29)
+  u8_write(ka_font5x7, 254, 0x46)
+  u8_write(ka_font5x7, 255, 0x46)
+  u8_write(ka_font5x7, 256, 0x49)
+  u8_write(ka_font5x7, 257, 0x49)
+  u8_write(ka_font5x7, 258, 0x49)
+  u8_write(ka_font5x7, 259, 0x31)
+  u8_write(ka_font5x7, 260, 0x01)
+  u8_write(ka_font5x7, 261, 0x01)
+  u8_write(ka_font5x7, 262, 0x7F)
+  u8_write(ka_font5x7, 263, 0x01)
+  u8_write(ka_font5x7, 264, 0x01)
+  u8_write(ka_font5x7, 265, 0x3F)
+  u8_write(ka_font5x7, 266, 0x40)
+  u8_write(ka_font5x7, 267, 0x40)
+  u8_write(ka_font5x7, 268, 0x40)
+  u8_write(ka_font5x7, 269, 0x3F)
+  u8_write(ka_font5x7, 270, 0x1F)
+  u8_write(ka_font5x7, 271, 0x20)
+  u8_write(ka_font5x7, 272, 0x40)
+  u8_write(ka_font5x7, 273, 0x20)
+  u8_write(ka_font5x7, 274, 0x1F)
+  u8_write(ka_font5x7, 275, 0x3F)
+  u8_write(ka_font5x7, 276, 0x40)
+  u8_write(ka_font5x7, 277, 0x38)
+  u8_write(ka_font5x7, 278, 0x40)
+  u8_write(ka_font5x7, 279, 0x3F)
+  u8_write(ka_font5x7, 280, 0x63)
+  u8_write(ka_font5x7, 281, 0x14)
+  u8_write(ka_font5x7, 282, 0x08)
+  u8_write(ka_font5x7, 283, 0x14)
+  u8_write(ka_font5x7, 284, 0x63)
+  u8_write(ka_font5x7, 285, 0x07)
+  u8_write(ka_font5x7, 286, 0x08)
+  u8_write(ka_font5x7, 287, 0x70)
+  u8_write(ka_font5x7, 288, 0x08)
+  u8_write(ka_font5x7, 289, 0x07)
+  u8_write(ka_font5x7, 290, 0x61)
+  u8_write(ka_font5x7, 291, 0x51)
+  u8_write(ka_font5x7, 292, 0x49)
+  u8_write(ka_font5x7, 293, 0x45)
+  u8_write(ka_font5x7, 294, 0x43)
+  u8_write(ka_font5x7, 295, 0x00)
+  u8_write(ka_font5x7, 296, 0x7F)
+  u8_write(ka_font5x7, 297, 0x41)
+  u8_write(ka_font5x7, 298, 0x41)
+  u8_write(ka_font5x7, 299, 0x00)
+  u8_write(ka_font5x7, 300, 0x02)
+  u8_write(ka_font5x7, 301, 0x04)
+  u8_write(ka_font5x7, 302, 0x08)
+  u8_write(ka_font5x7, 303, 0x10)
+  u8_write(ka_font5x7, 304, 0x20)
+  u8_write(ka_font5x7, 305, 0x00)
+  u8_write(ka_font5x7, 306, 0x41)
+  u8_write(ka_font5x7, 307, 0x41)
+  u8_write(ka_font5x7, 308, 0x7F)
+  u8_write(ka_font5x7, 309, 0x00)
+  u8_write(ka_font5x7, 310, 0x04)
+  u8_write(ka_font5x7, 311, 0x02)
+  u8_write(ka_font5x7, 312, 0x01)
+  u8_write(ka_font5x7, 313, 0x02)
+  u8_write(ka_font5x7, 314, 0x04)
+  u8_write(ka_font5x7, 315, 0x40)
+  u8_write(ka_font5x7, 316, 0x40)
+  u8_write(ka_font5x7, 317, 0x40)
+  u8_write(ka_font5x7, 318, 0x40)
+  u8_write(ka_font5x7, 319, 0x40)
+  u8_write(ka_font5x7, 320, 0x00)
+  u8_write(ka_font5x7, 321, 0x01)
+  u8_write(ka_font5x7, 322, 0x02)
+  u8_write(ka_font5x7, 323, 0x04)
+  u8_write(ka_font5x7, 324, 0x00)
+  u8_write(ka_font5x7, 325, 0x20)
+  u8_write(ka_font5x7, 326, 0x54)
+  u8_write(ka_font5x7, 327, 0x54)
+  u8_write(ka_font5x7, 328, 0x54)
+  u8_write(ka_font5x7, 329, 0x78)
+  u8_write(ka_font5x7, 330, 0x7F)
+  u8_write(ka_font5x7, 331, 0x48)
+  u8_write(ka_font5x7, 332, 0x44)
+  u8_write(ka_font5x7, 333, 0x44)
+  u8_write(ka_font5x7, 334, 0x38)
+  u8_write(ka_font5x7, 335, 0x38)
+  u8_write(ka_font5x7, 336, 0x44)
+  u8_write(ka_font5x7, 337, 0x44)
+  u8_write(ka_font5x7, 338, 0x44)
+  u8_write(ka_font5x7, 339, 0x20)
+  u8_write(ka_font5x7, 340, 0x38)
+  u8_write(ka_font5x7, 341, 0x44)
+  u8_write(ka_font5x7, 342, 0x44)
+  u8_write(ka_font5x7, 343, 0x48)
+  u8_write(ka_font5x7, 344, 0x7F)
+  u8_write(ka_font5x7, 345, 0x38)
+  u8_write(ka_font5x7, 346, 0x54)
+  u8_write(ka_font5x7, 347, 0x54)
+  u8_write(ka_font5x7, 348, 0x54)
+  u8_write(ka_font5x7, 349, 0x18)
+  u8_write(ka_font5x7, 350, 0x08)
+  u8_write(ka_font5x7, 351, 0x7E)
+  u8_write(ka_font5x7, 352, 0x09)
+  u8_write(ka_font5x7, 353, 0x01)
+  u8_write(ka_font5x7, 354, 0x02)
+  u8_write(ka_font5x7, 355, 0x0C)
+  u8_write(ka_font5x7, 356, 0x52)
+  u8_write(ka_font5x7, 357, 0x52)
+  u8_write(ka_font5x7, 358, 0x52)
+  u8_write(ka_font5x7, 359, 0x3E)
+  u8_write(ka_font5x7, 360, 0x7F)
+  u8_write(ka_font5x7, 361, 0x08)
+  u8_write(ka_font5x7, 362, 0x04)
+  u8_write(ka_font5x7, 363, 0x04)
+  u8_write(ka_font5x7, 364, 0x78)
+  u8_write(ka_font5x7, 365, 0x00)
+  u8_write(ka_font5x7, 366, 0x44)
+  u8_write(ka_font5x7, 367, 0x7D)
+  u8_write(ka_font5x7, 368, 0x40)
+  u8_write(ka_font5x7, 369, 0x00)
+  u8_write(ka_font5x7, 370, 0x20)
+  u8_write(ka_font5x7, 371, 0x40)
+  u8_write(ka_font5x7, 372, 0x44)
+  u8_write(ka_font5x7, 373, 0x3D)
+  u8_write(ka_font5x7, 374, 0x00)
+  u8_write(ka_font5x7, 375, 0x7F)
+  u8_write(ka_font5x7, 376, 0x10)
+  u8_write(ka_font5x7, 377, 0x28)
+  u8_write(ka_font5x7, 378, 0x44)
+  u8_write(ka_font5x7, 379, 0x00)
+  u8_write(ka_font5x7, 380, 0x00)
+  u8_write(ka_font5x7, 381, 0x41)
+  u8_write(ka_font5x7, 382, 0x7F)
+  u8_write(ka_font5x7, 383, 0x40)
+  u8_write(ka_font5x7, 384, 0x00)
+  u8_write(ka_font5x7, 385, 0x7C)
+  u8_write(ka_font5x7, 386, 0x04)
+  u8_write(ka_font5x7, 387, 0x18)
+  u8_write(ka_font5x7, 388, 0x04)
+  u8_write(ka_font5x7, 389, 0x78)
+  u8_write(ka_font5x7, 390, 0x7C)
+  u8_write(ka_font5x7, 391, 0x08)
+  u8_write(ka_font5x7, 392, 0x04)
+  u8_write(ka_font5x7, 393, 0x04)
+  u8_write(ka_font5x7, 394, 0x78)
+  u8_write(ka_font5x7, 395, 0x38)
+  u8_write(ka_font5x7, 396, 0x44)
+  u8_write(ka_font5x7, 397, 0x44)
+  u8_write(ka_font5x7, 398, 0x44)
+  u8_write(ka_font5x7, 399, 0x38)
+  u8_write(ka_font5x7, 400, 0x7C)
+  u8_write(ka_font5x7, 401, 0x14)
+  u8_write(ka_font5x7, 402, 0x14)
+  u8_write(ka_font5x7, 403, 0x14)
+  u8_write(ka_font5x7, 404, 0x08)
+  u8_write(ka_font5x7, 405, 0x08)
+  u8_write(ka_font5x7, 406, 0x14)
+  u8_write(ka_font5x7, 407, 0x14)
+  u8_write(ka_font5x7, 408, 0x18)
+  u8_write(ka_font5x7, 409, 0x7C)
+  u8_write(ka_font5x7, 410, 0x7C)
+  u8_write(ka_font5x7, 411, 0x08)
+  u8_write(ka_font5x7, 412, 0x04)
+  u8_write(ka_font5x7, 413, 0x04)
+  u8_write(ka_font5x7, 414, 0x08)
+  u8_write(ka_font5x7, 415, 0x48)
+  u8_write(ka_font5x7, 416, 0x54)
+  u8_write(ka_font5x7, 417, 0x54)
+  u8_write(ka_font5x7, 418, 0x54)
+  u8_write(ka_font5x7, 419, 0x20)
+  u8_write(ka_font5x7, 420, 0x04)
+  u8_write(ka_font5x7, 421, 0x3F)
+  u8_write(ka_font5x7, 422, 0x44)
+  u8_write(ka_font5x7, 423, 0x40)
+  u8_write(ka_font5x7, 424, 0x20)
+  u8_write(ka_font5x7, 425, 0x3C)
+  u8_write(ka_font5x7, 426, 0x40)
+  u8_write(ka_font5x7, 427, 0x40)
+  u8_write(ka_font5x7, 428, 0x20)
+  u8_write(ka_font5x7, 429, 0x7C)
+  u8_write(ka_font5x7, 430, 0x1C)
+  u8_write(ka_font5x7, 431, 0x20)
+  u8_write(ka_font5x7, 432, 0x40)
+  u8_write(ka_font5x7, 433, 0x20)
+  u8_write(ka_font5x7, 434, 0x1C)
+  u8_write(ka_font5x7, 435, 0x3C)
+  u8_write(ka_font5x7, 436, 0x40)
+  u8_write(ka_font5x7, 437, 0x30)
+  u8_write(ka_font5x7, 438, 0x40)
+  u8_write(ka_font5x7, 439, 0x3C)
+  u8_write(ka_font5x7, 440, 0x44)
+  u8_write(ka_font5x7, 441, 0x28)
+  u8_write(ka_font5x7, 442, 0x10)
+  u8_write(ka_font5x7, 443, 0x28)
+  u8_write(ka_font5x7, 444, 0x44)
+  u8_write(ka_font5x7, 445, 0x0C)
+  u8_write(ka_font5x7, 446, 0x50)
+  u8_write(ka_font5x7, 447, 0x50)
+  u8_write(ka_font5x7, 448, 0x50)
+  u8_write(ka_font5x7, 449, 0x3C)
+  u8_write(ka_font5x7, 450, 0x44)
+  u8_write(ka_font5x7, 451, 0x64)
+  u8_write(ka_font5x7, 452, 0x54)
+  u8_write(ka_font5x7, 453, 0x4C)
+  u8_write(ka_font5x7, 454, 0x44)
+  u8_write(ka_font5x7, 455, 0x00)
+  u8_write(ka_font5x7, 456, 0x08)
+  u8_write(ka_font5x7, 457, 0x36)
+  u8_write(ka_font5x7, 458, 0x41)
+  u8_write(ka_font5x7, 459, 0x00)
+  u8_write(ka_font5x7, 460, 0x00)
+  u8_write(ka_font5x7, 461, 0x00)
+  u8_write(ka_font5x7, 462, 0x7F)
+  u8_write(ka_font5x7, 463, 0x00)
+  u8_write(ka_font5x7, 464, 0x00)
+  u8_write(ka_font5x7, 465, 0x00)
+  u8_write(ka_font5x7, 466, 0x41)
+  u8_write(ka_font5x7, 467, 0x36)
+  u8_write(ka_font5x7, 468, 0x08)
+  u8_write(ka_font5x7, 469, 0x00)
+  u8_write(ka_font5x7, 470, 0x10)
+  u8_write(ka_font5x7, 471, 0x08)
+  u8_write(ka_font5x7, 472, 0x08)
+  u8_write(ka_font5x7, 473, 0x10)
+  u8_write(ka_font5x7, 474, 0x08)
+  u8_write(ka_font5x7, 475, 0x7F)
+  u8_write(ka_font5x7, 476, 0x7F)
+  u8_write(ka_font5x7, 477, 0x7F)
+  u8_write(ka_font5x7, 478, 0x7F)
+  u8_write(ka_font5x7, 479, 0x7F)
+  return 0
+end

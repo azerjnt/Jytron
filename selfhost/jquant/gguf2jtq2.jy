@@ -1,0 +1,1321 @@
+# selfhost/jquant/gguf2jtq2.jy — Pure-Jytron GGUF v2/v3 -> JTQ2 v3 (VQ2D-K16) Converter
+# ======================================================================================
+# Zero C, zero Python, zero libc. Replaces native/jquant/gguf2jtq2.c for JTQ2 v3 presets:
+#   j2  (sub32, 2.188 bpw, 70 B/256)
+#   j2h (sub16, 2.313 bpw, 74 B/256)
+#   j2+ (sub16 + 0.2% sparse FP16 outliers)
+# Also supports --esc F, --gptq, --keep-embd | --quant-embd, --no-sqnr, --dimp <f32>.
+#
+# Supports all 14 GGUF input weight types:
+#   F32(0), F16(1), Q4_0(2), Q4_1(3), Q5_0(6), Q5_1(7), Q8_0(8),
+#   Q2_K(10), Q3_K(11), Q4_K(12), Q5_K(13), Q6_K(14), IQ4_NL(20), IQ4_XS(23)
+
+include "vq2d.jy"
+
+# ---------- Global buffers ----------
+pack8 g2_in_path[4096]
+pack8 g2_out_path[4096]
+pack8 g2_dimp_path[4096]
+pack8 g2_arg[4096]
+pack8 g2_io[65536]
+array g2_er_mm[4]
+array g2_ec_mm[4]
+array g2_ed_mm[4]
+array g2_worig_mm[4]
+array g2_iq4nl[16]
+array g2_q3sc[16]
+array g2_q4sc[8]
+array g2_q4mn[8]
+
+# Tensor metadata (up to 4096 tensors)
+array g2_t_noff[4096]
+array g2_t_nlen[4096]
+array g2_t_nd[4096]
+array g2_t_d0[4096]
+array g2_t_d1[4096]
+array g2_t_d2[4096]
+array g2_t_d3[4096]
+array g2_t_typ[4096]
+array g2_t_ooff[4096]
+array g2_t_obyt[4096]
+array g2_t_ntyp[4096]
+array g2_t_noff_out[4096]
+array g2_t_conv[4096]
+array g2_t_info_pos[4096]
+pack8 g2_names[262144]
+
+# ESC working arrays (bounded per-row top-k candidates; f64 bits stored in array for exact double tie-break)
+array g2_esc_roff[65537]
+f32 g2_esc_e2_cap[16]
+array g2_top_e2[4096]
+array g2_top_c[4096]
+f32 g2_top_d[4096]
+
+# ---------- Helpers ----------
+
+fn g2_init_iq4nl()
+  g2_iq4nl[0] = -127
+  g2_iq4nl[1] = -104
+  g2_iq4nl[2] = -83
+  g2_iq4nl[3] = -65
+  g2_iq4nl[4] = -49
+  g2_iq4nl[5] = -35
+  g2_iq4nl[6] = -22
+  g2_iq4nl[7] = -10
+  g2_iq4nl[8] = 1
+  g2_iq4nl[9] = 13
+  g2_iq4nl[10] = 25
+  g2_iq4nl[11] = 38
+  g2_iq4nl[12] = 53
+  g2_iq4nl[13] = 69
+  g2_iq4nl[14] = 89
+  g2_iq4nl[15] = 113
+  return 0
+end
+
+
+fn g2_mm_u16(off)
+  return mm_u8_read(jq_src_mm, off) | (mm_u8_read(jq_src_mm, off + 1) << 8)
+end
+
+fn g2_mm_u32(off)
+  return mm_u8_read(jq_src_mm, off) | (mm_u8_read(jq_src_mm, off + 1) << 8) | (mm_u8_read(jq_src_mm, off + 2) << 16) | (mm_u8_read(jq_src_mm, off + 3) << 24)
+end
+
+fn g2_mm_u64(off)
+  return g2_mm_u32( off) | (g2_mm_u32( off + 4) << 32)
+end
+
+fn g2_val_size(vt)
+  if vt == 0
+    return 1
+  elif vt == 1
+    return 1
+  elif vt == 7
+    return 1
+  elif vt == 2
+    return 2
+  elif vt == 3
+    return 2
+  elif vt == 4
+    return 4
+  elif vt == 5
+    return 4
+  elif vt == 6
+    return 4
+  elif vt == 10
+    return 8
+  elif vt == 11
+    return 8
+  elif vt == 12
+    return 8
+  end
+  return 0 - 1
+end
+
+fn g2_tensor_bytes(typ, nelem)
+  if typ == 0
+    return nelem * 4
+  elif typ == 1
+    return nelem * 2
+  elif typ == 2
+    return (nelem / 32) * 18
+  elif typ == 3
+    return (nelem / 32) * 20
+  elif typ == 6
+    return (nelem / 32) * 22
+  elif typ == 7
+    return (nelem / 32) * 24
+  elif typ == 8
+    return (nelem / 32) * 34
+  elif typ == 10
+    return (nelem / 256) * 84
+  elif typ == 11
+    return (nelem / 256) * 110
+  elif typ == 12
+    return (nelem / 256) * 144
+  elif typ == 13
+    return (nelem / 256) * 176
+  elif typ == 14
+    return (nelem / 256) * 210
+  elif typ == 20
+    return (nelem / 32) * 18
+  elif typ == 23
+    return (nelem / 256) * 136
+  end
+  return 0
+end
+
+fn g2_dequant_supported(typ)
+  if typ == 0
+    return 1
+  elif typ == 1
+    return 1
+  elif typ == 2
+    return 1
+  elif typ == 3
+    return 1
+  elif typ == 6
+    return 1
+  elif typ == 7
+    return 1
+  elif typ == 8
+    return 1
+  elif typ == 10
+    return 1
+  elif typ == 11
+    return 1
+  elif typ == 12
+    return 1
+  elif typ == 13
+    return 1
+  elif typ == 14
+    return 1
+  elif typ == 20
+    return 1
+  elif typ == 23
+    return 1
+  end
+  return 0
+end
+
+
+
+fn g2_should_convert(idx, quant_embd)
+  if g2_t_nd[idx] != 2
+    return 0
+  end
+  if g2_dequant_supported(g2_t_typ[idx]) == 0
+    return 0
+  end
+  cols = g2_t_d0[idx]
+  rows = g2_t_d1[idx]
+  if rows < 4
+    return 0
+  end
+  if cols < 256
+    return 0
+  end
+  if (cols % 256) != 0
+    return 0
+  end
+  if quant_embd == 0
+    noff = g2_t_noff[idx]
+    nlen = g2_t_nlen[idx]
+    if str_eq(g2_names, noff, nlen, "token_embd.weight") == 1
+      return 0
+    end
+    if str_eq(g2_names, noff, nlen, "output.weight") == 1
+      return 0
+    end
+  end
+  return 1
+end
+
+# Dequantize one row from mmap handle src_mm at byte offset rp into float32 w_mm[0..cols-1]
+fn g2_dequant_row(typ, rp, cols)
+  vq2d_init_tables()
+  if typ == 0
+    i = 0
+    while i < cols
+      mm_f32_write(jq_w_mm, i, jq_f32_bits_to_f64(g2_mm_u32( rp + i * 4)))
+      i = i + 1
+    end
+  elif typ == 1
+    i = 0
+    while i < cols
+      mm_f32_write(jq_w_mm, i, jq_f16_lut[g2_mm_u16( rp + i * 2)])
+      i = i + 1
+    end
+  elif typ == 8
+    nb = cols >> 5
+    b = 0
+    while b < nb
+      bp = rp + b * 34
+      d = jq_f16_lut[g2_mm_u16( bp)]
+      ob = b << 5
+      l = 0
+      while l < 32
+        mm_f32_write(jq_w_mm, ob + l, d * float(jq_s8(mm_u8_read(jq_src_mm, bp + 2 + l))))
+        l = l + 1
+      end
+      b = b + 1
+    end
+  elif typ == 2
+    nb = cols >> 5
+    b = 0
+    while b < nb
+      bp = rp + b * 18
+      d = jq_f16_lut[g2_mm_u16( bp)]
+      ob = b << 5
+      l = 0
+      while l < 16
+        bv = mm_u8_read(jq_src_mm, bp + 2 + l)
+        mm_f32_write(jq_w_mm, ob + l, d * float((bv & 15) - 8))
+        mm_f32_write(jq_w_mm, ob + 16 + l, d * float((bv >> 4) - 8))
+        l = l + 1
+      end
+      b = b + 1
+    end
+  elif typ == 3
+    nb = cols >> 5
+    b = 0
+    while b < nb
+      bp = rp + b * 20
+      d = jq_f16_lut[g2_mm_u16( bp)]
+      m = jq_f16_lut[g2_mm_u16( bp + 2)]
+      ob = b << 5
+      l = 0
+      while l < 16
+        bv = mm_u8_read(jq_src_mm, bp + 4 + l)
+        mm_f32_write(jq_w_mm, ob + l, d * float(bv & 15) + m)
+        mm_f32_write(jq_w_mm, ob + 16 + l, d * float(bv >> 4) + m)
+        l = l + 1
+      end
+      b = b + 1
+    end
+  elif typ == 6
+    nb = cols >> 5
+    b = 0
+    while b < nb
+      bp = rp + b * 22
+      d = jq_f16_lut[g2_mm_u16( bp)]
+      qh = g2_mm_u32( bp + 2)
+      ob = b << 5
+      l = 0
+      while l < 16
+        bv = mm_u8_read(jq_src_mm, bp + 6 + l)
+        xh0 = ((qh >> l) & 1) << 4
+        xh1 = ((qh >> (l + 16)) & 1) << 4
+        mm_f32_write(jq_w_mm, ob + l, d * float(((bv & 15) | xh0) - 16))
+        mm_f32_write(jq_w_mm, ob + 16 + l, d * float(((bv >> 4) | xh1) - 16))
+        l = l + 1
+      end
+      b = b + 1
+    end
+  elif typ == 7
+    nb = cols >> 5
+    b = 0
+    while b < nb
+      bp = rp + b * 24
+      d = jq_f16_lut[g2_mm_u16( bp)]
+      m = jq_f16_lut[g2_mm_u16( bp + 2)]
+      qh = g2_mm_u32( bp + 4)
+      ob = b << 5
+      l = 0
+      while l < 16
+        bv = mm_u8_read(jq_src_mm, bp + 8 + l)
+        q0 = (bv & 15) | (((qh >> l) & 1) << 4)
+        q1 = (bv >> 4) | (((qh >> (l + 16)) & 1) << 4)
+        mm_f32_write(jq_w_mm, ob + l, d * float(q0) + m)
+        mm_f32_write(jq_w_mm, ob + 16 + l, d * float(q1) + m)
+        l = l + 1
+      end
+      b = b + 1
+    end
+  elif typ == 20
+    nb = cols >> 5
+    b = 0
+    while b < nb
+      bp = rp + b * 18
+      d = jq_f16_lut[g2_mm_u16( bp)]
+      ob = b << 5
+      l = 0
+      while l < 16
+        bv = mm_u8_read(jq_src_mm, bp + 2 + l)
+        mm_f32_write(jq_w_mm, ob + l, d * float(g2_iq4nl[bv & 15]))
+        mm_f32_write(jq_w_mm, ob + 16 + l, d * float(g2_iq4nl[bv >> 4]))
+        l = l + 1
+      end
+      b = b + 1
+    end
+  elif typ == 23
+    nb = cols >> 8
+    b = 0
+    while b < nb
+      bp = rp + b * 136
+      d = jq_f16_lut[g2_mm_u16( bp)]
+      sc_h = g2_mm_u16( bp + 2)
+      ib = 0
+      while ib < 8
+        sl_b = mm_u8_read(jq_src_mm, bp + 4 + (ib >> 1))
+        ls = ((sl_b >> (4 * (ib & 1))) & 15) | (((sc_h >> (2 * ib)) & 3) << 4)
+        dl = d * float(ls - 32)
+        qp = bp + 8 + ib * 16
+        ob = (b << 8) + ib * 32
+        l = 0
+        while l < 16
+          bv = mm_u8_read(jq_src_mm, qp + l)
+          mm_f32_write(jq_w_mm, ob + l, dl * float(g2_iq4nl[bv & 15]))
+          mm_f32_write(jq_w_mm, ob + 16 + l, dl * float(g2_iq4nl[bv >> 4]))
+          l = l + 1
+        end
+        ib = ib + 1
+      end
+      b = b + 1
+    end
+  elif typ == 10
+    nb = cols >> 8
+    b = 0
+    while b < nb
+      bp = rp + b * 84
+      d = jq_f16_lut[g2_mm_u16( bp + 80)]
+      dm = jq_f16_lut[g2_mm_u16( bp + 82)]
+      is_idx = 0
+      ob = b << 8
+      n = 0
+      while n < 2
+        qp = bp + 16 + n * 32
+        sh = 0
+        while sh < 8
+          sc = mm_u8_read(jq_src_mm, bp + is_idx)
+          is_idx = is_idx + 1
+          dl = d * float(sc & 15)
+          ml = dm * float(sc >> 4)
+          l = 0
+          while l < 16
+            mm_f32_write(jq_w_mm, ob + l, dl * float((mm_u8_read(jq_src_mm, qp + l) >> sh) & 3) - ml)
+            l = l + 1
+          end
+          sc = mm_u8_read(jq_src_mm, bp + is_idx)
+          is_idx = is_idx + 1
+          dl = d * float(sc & 15)
+          ml = dm * float(sc >> 4)
+          l = 0
+          while l < 16
+            mm_f32_write(jq_w_mm, ob + 16 + l, dl * float((mm_u8_read(jq_src_mm, qp + 16 + l) >> sh) & 3) - ml)
+            l = l + 1
+          end
+          ob = ob + 32
+          sh = sh + 2
+        end
+        n = n + 1
+      end
+      b = b + 1
+    end
+  elif typ == 11
+    nb = cols >> 8
+    b = 0
+    while b < nb
+      bp = rp + b * 110
+      d = jq_f16_lut[g2_mm_u16( bp + 108)]
+      hm = bp
+      qs = bp + 32
+      a0 = g2_mm_u32( bp + 96)
+      a1 = g2_mm_u32( bp + 100)
+      tmp = g2_mm_u32( bp + 104)
+      km1 = 0x0F0F0F0F
+      km2 = 0x03030303
+      s0 = (a0 & km1) | (((tmp >> 0) & km2) << 4)
+      s1 = (a1 & km1) | (((tmp >> 2) & km2) << 4)
+      s2 = ((a0 >> 4) & km1) | (((tmp >> 4) & km2) << 4)
+      s3 = ((a1 >> 4) & km1) | (((tmp >> 6) & km2) << 4)
+      j = 0
+      while j < 4
+        g2_q3sc[j] = jq_s8((s0 >> (j * 8)) & 255)
+        g2_q3sc[j + 4] = jq_s8((s1 >> (j * 8)) & 255)
+        g2_q3sc[j + 8] = jq_s8((s2 >> (j * 8)) & 255)
+        g2_q3sc[j + 12] = jq_s8((s3 >> (j * 8)) & 255)
+        j = j + 1
+      end
+      is_idx = 0
+      m = 1
+      ob = b << 8
+      n = 0
+      while n < 2
+        qp = qs + n * 32
+        sh = 0
+        while sh < 8
+          dl = d * float(g2_q3sc[is_idx] - 32)
+          is_idx = is_idx + 1
+          l = 0
+          while l < 16
+            hb = 4
+            if (mm_u8_read(jq_src_mm, hm + l) & m) != 0
+              hb = 0
+            end
+            q2 = (mm_u8_read(jq_src_mm, qp + l) >> sh) & 3
+            mm_f32_write(jq_w_mm, ob + l, dl * float(q2 - hb))
+            l = l + 1
+          end
+          dl = d * float(g2_q3sc[is_idx] - 32)
+          is_idx = is_idx + 1
+          l = 0
+          while l < 16
+            hb = 4
+            if (mm_u8_read(jq_src_mm, hm + 16 + l) & m) != 0
+              hb = 0
+            end
+            q2 = (mm_u8_read(jq_src_mm, qp + 16 + l) >> sh) & 3
+            mm_f32_write(jq_w_mm, ob + 16 + l, dl * float(q2 - hb))
+            l = l + 1
+          end
+          ob = ob + 32
+          m = m << 1
+          sh = sh + 2
+        end
+        n = n + 1
+      end
+      b = b + 1
+    end
+  elif typ == 12
+    nb = cols >> 8
+    b = 0
+    while b < nb
+      bp = rp + b * 144
+      d = jq_f16_lut[g2_mm_u16( bp)]
+      dm = jq_f16_lut[g2_mm_u16( bp + 2)]
+      g2_unpack_k_sc( bp + 4)
+      qs = bp + 16
+      ob = b << 8
+      is_idx = 0
+      j = 0
+      while j < 4
+        d1 = d * float(g2_q4sc[is_idx])
+        m1 = dm * float(g2_q4mn[is_idx])
+        d2 = d * float(g2_q4sc[is_idx + 1])
+        m2 = dm * float(g2_q4mn[is_idx + 1])
+        l = 0
+        while l < 32
+          bv = mm_u8_read(jq_src_mm, qs + j * 32 + l)
+          mm_f32_write(jq_w_mm, ob + l, d1 * float(bv & 15) - m1)
+          mm_f32_write(jq_w_mm, ob + 32 + l, d2 * float(bv >> 4) - m2)
+          l = l + 1
+        end
+        ob = ob + 64
+        is_idx = is_idx + 2
+        j = j + 1
+      end
+      b = b + 1
+    end
+  elif typ == 13
+    nb = cols >> 8
+    b = 0
+    while b < nb
+      bp = rp + b * 176
+      d = jq_f16_lut[g2_mm_u16( bp)]
+      dm = jq_f16_lut[g2_mm_u16( bp + 2)]
+      g2_unpack_k_sc( bp + 4)
+      qh = bp + 16
+      qs = bp + 48
+      ob = b << 8
+      is_idx = 0
+      u1 = 1
+      u2 = 2
+      j = 0
+      while j < 4
+        d1 = d * float(g2_q4sc[is_idx])
+        m1 = dm * float(g2_q4mn[is_idx])
+        d2 = d * float(g2_q4sc[is_idx + 1])
+        m2 = dm * float(g2_q4mn[is_idx + 1])
+        l = 0
+        while l < 32
+          bv = mm_u8_read(jq_src_mm, qs + j * 32 + l)
+          hv = mm_u8_read(jq_src_mm, qh + l)
+          h1 = 0
+          h2 = 0
+          if (hv & u1) != 0
+            h1 = 16
+          end
+          if (hv & u2) != 0
+            h2 = 16
+          end
+          mm_f32_write(jq_w_mm, ob + l, d1 * float((bv & 15) + h1) - m1)
+          mm_f32_write(jq_w_mm, ob + 32 + l, d2 * float((bv >> 4) + h2) - m2)
+          l = l + 1
+        end
+        ob = ob + 64
+        is_idx = is_idx + 2
+        u1 = u1 << 2
+        u2 = u2 << 2
+        j = j + 1
+      end
+      b = b + 1
+    end
+  elif typ == 14
+    nb = cols >> 8
+    b = 0
+    while b < nb
+      bp = rp + b * 210
+      ql = bp
+      qh = bp + 128
+      sc = bp + 192
+      d = jq_f16_lut[g2_mm_u16( bp + 208)]
+      n = 0
+      while n < 2
+        qlp = ql + n * 64
+        qhp = qh + n * 32
+        scp = sc + n * 8
+        ob = (b << 8) + n * 128
+        l = 0
+        while l < 32
+          is_b = l >> 4
+          hv = mm_u8_read(jq_src_mm, qhp + l)
+          b0 = mm_u8_read(jq_src_mm, qlp + l)
+          b32 = mm_u8_read(jq_src_mm, qlp + l + 32)
+          q1 = ((b0 & 15) | (((hv >> 0) & 3) << 4)) - 32
+          q2 = ((b32 & 15) | (((hv >> 2) & 3) << 4)) - 32
+          q3 = ((b0 >> 4) | (((hv >> 4) & 3) << 4)) - 32
+          q4 = ((b32 >> 4) | (((hv >> 6) & 3) << 4)) - 32
+          mm_f32_write(jq_w_mm, ob + l, d * float(jq_s8(mm_u8_read(jq_src_mm, scp + is_b + 0))) * float(q1))
+          mm_f32_write(jq_w_mm, ob + l + 32, d * float(jq_s8(mm_u8_read(jq_src_mm, scp + is_b + 2))) * float(q2))
+          mm_f32_write(jq_w_mm, ob + l + 64, d * float(jq_s8(mm_u8_read(jq_src_mm, scp + is_b + 4))) * float(q3))
+          mm_f32_write(jq_w_mm, ob + l + 96, d * float(jq_s8(mm_u8_read(jq_src_mm, scp + is_b + 6))) * float(q4))
+          l = l + 1
+        end
+        n = n + 1
+      end
+      b = b + 1
+    end
+  end
+  return 0
+end
+
+fn g2_unpack_k_sc(off)
+  j = 0
+  while j < 4
+    g2_q4sc[j] = mm_u8_read(jq_src_mm, off + j) & 63
+    g2_q4mn[j] = mm_u8_read(jq_src_mm, off + j + 4) & 63
+    j = j + 1
+  end
+  j = 4
+  while j < 8
+    g2_q4sc[j] = (mm_u8_read(jq_src_mm, off + j + 4) & 15) | ((mm_u8_read(jq_src_mm, off + j - 4) >> 6) << 4)
+    g2_q4mn[j] = (mm_u8_read(jq_src_mm, off + j + 4) >> 4) | ((mm_u8_read(jq_src_mm, off + j) >> 6) << 4)
+    j = j + 1
+  end
+  return 0
+end
+
+# ---------- File output helpers ----------
+
+fn g2_wr_bytes(fd, off, ln)
+  w = file_write_at(g2_io, fd, off, ln)
+  return off + ln
+end
+
+fn g2_wr_u32(fd, off, v)
+  u32_write(g2_io, 0, v & 0xFFFFFFFF)
+  return g2_wr_bytes(fd, off, 4)
+end
+
+fn g2_wr_u64(fd, off, v)
+  u64_write(g2_io, 0, v)
+  return g2_wr_bytes(fd, off, 8)
+end
+
+fn g2_wr_zeros(fd, off, cnt)
+  i = 0
+  lim = cnt
+  if lim > 65536
+    lim = 65536
+  end
+  while i < lim
+    u8_write(g2_io, i, 0)
+    i = i + 1
+  end
+  rem = cnt
+  cur = off
+  while rem > 0
+    ch = rem
+    if ch > 65536
+      ch = 65536
+    end
+    cur = g2_wr_bytes(fd, cur, ch)
+    rem = rem - ch
+  end
+  return cur
+end
+
+fn g2_copy_mmap_to_fd(src_off, fd, dst_off, cnt)
+  rem = cnt
+  so = src_off
+  doff = dst_off
+  while rem > 0
+    ch = rem
+    if ch > 65536
+      ch = 65536
+    end
+    mmap_copy(g2_io, jq_src_mm, 0, so, ch)
+    doff = g2_wr_bytes(fd, doff, ch)
+    so = so + ch
+    rem = rem - ch
+  end
+  return doff
+end
+
+fn g2_wr_mm_to_fd(src_off, fd, dst_off, cnt)
+  rem = cnt
+  so = src_off
+  doff = dst_off
+  while rem > 0
+    ch = rem
+    if ch > 65536
+      ch = 65536
+    end
+    i = 0
+    while i < ch
+      u8_write(g2_io, i, mm_u8_read(jq_dst_mm, so + i))
+      i = i + 1
+    end
+    doff = g2_wr_bytes(fd, doff, ch)
+    so = so + ch
+    rem = rem - ch
+  end
+  return doff
+end
+
+# ---------- Encode one tensor streaming to fd (returns encoded length) ----------
+
+fn g2_wr_ed_to_fd(src_off, fd, dst_off, cnt)
+  rem = cnt
+  so = src_off
+  doff = dst_off
+  while rem > 0
+    ch = rem
+    if ch > 65536
+      ch = 65536
+    end
+    i = 0
+    while i < ch
+      u8_write(g2_io, i, mm_u8_read(g2_ed_mm, so + i))
+      i = i + 1
+    end
+    doff = g2_wr_bytes(fd, doff, ch)
+    so = so + ch
+    rem = rem - ch
+  end
+  return doff
+end
+
+fn g2_encode_tensor_vq2d(idx, data_start, fd, out_pos, sub16, esc_frac, use_gptq, use_dimp, dimp_cols, calc_sqnr)
+  cols = g2_t_d0[idx]
+  rows = g2_t_d1[idx]
+  typ = g2_t_typ[idx]
+  orig_off = data_start + g2_t_ooff[idx]
+  row_in_b = g2_t_obyt[idx] / rows
+
+  rows_pad = (rows + 3) & (0 - 4)
+  cols_pad = (cols + 255) & (0 - 256)
+  flags = 8
+  if sub16 != 0
+    flags = flags | 32
+  end
+  if use_gptq != 0
+    flags = flags | 2
+  end
+  blk_bytes = vq2d_blk_bytes(flags)
+  nb = cols_pad >> 8
+  row_enc_b = nb * blk_bytes
+
+  tdimp = 0
+  if use_dimp != 0
+    if dimp_cols == cols
+      tdimp = 1
+    end
+  end
+
+  # Sample up to 49152 weight pairs for K=16 2D codebook training
+  n_pairs = (rows * cols) >> 1
+  step = 1
+  if n_pairs > 49152
+    step = n_pairs / 49152
+  end
+  ns = 0
+  pidx = 0
+  r = 0
+  while r < rows
+    if ns >= 49154
+      r = rows
+    else
+      g2_dequant_row(typ, orig_off + r * row_in_b, cols)
+      c = 0
+      while c + 1 < cols
+        if (pidx % step) == 0
+          if ns < 49154
+            b0 = (c >> 8) << 8
+            be = b0 + 256
+            if be > cols
+              be = cols
+            end
+            e = 0.0
+            l = b0
+            while l < be
+              wl = mm_f32_read(jq_w_mm, l)
+              e = e + wl * wl
+              l = l + 1
+            end
+            rms = jq_sqrt(e / float(be - b0) + bits_f64(0x3AF357C299A88EA7))
+            jq_px[ns] = mm_f32_read(jq_w_mm, c) / rms
+            jq_py[ns] = mm_f32_read(jq_w_mm, c + 1) / rms
+            wt = 1.0
+            if tdimp != 0
+              d0 = mm_f32_read(jq_dimp_mm, c)
+              d1 = mm_f32_read(jq_dimp_mm, c + 1)
+              wt = 0.5 * (d0 * d0 + d1 * d1)
+              if wt > 16.0
+                wt = 16.0
+              end
+            end
+            jq_wt[ns] = wt
+            ns = ns + 1
+          end
+        end
+        pidx = pidx + 1
+        c = c + 2
+      end
+      r = r + 1
+    end
+  end
+
+  vq2d_train_cb_from_samples(ns)
+
+  # Optional sparse FP16 outlier residual list (per-row top k_esc, matches gguf2jtq2.c:474)
+  k_esc = 0
+  if esc_frac > 0.0
+    if cols <= 65536
+      k_esc = int(float(cols) * esc_frac)
+      if k_esc < 1
+        k_esc = 1
+      end
+      flags = flags | 16
+    end
+  end
+
+  # Encode row-by-row streaming into fd; collect per-row top-k_esc residuals sorted by col
+  hdr_pos = out_pos
+  cur = g2_wr_zeros(fd, out_pos, 72)
+
+  mm_alloc_rw(jq_dst_mm, row_enc_b + 64)
+  if k_esc > 0
+    max_esc_tot = rows * k_esc
+    mm_alloc_rw(g2_ed_mm, (max_esc_tot + 1) * 4)
+  end
+
+  n_esc_out = 0
+  tot_sig = 0.0
+  tot_err = 0.0
+  write_rec = 0
+  if calc_sqnr != 0
+    write_rec = 1
+  end
+  if k_esc > 0
+    write_rec = 1
+  end
+
+  r = 0
+  while r < rows
+    if k_esc > 0
+      g2_esc_roff[r] = n_esc_out
+    end
+    g2_dequant_row(typ, orig_off + r * row_in_b, cols)
+    if use_gptq != 0
+      if write_rec != 0
+        c = 0
+        while c < cols
+          mm_f32_write(g2_worig_mm, c, mm_f32_read(jq_w_mm, c))
+          c = c + 1
+        end
+      end
+    end
+    vq2d_encode_row_mm(0, cols, cols_pad, sub16, use_gptq, tdimp, write_rec)
+    if k_esc > 0
+      kn = 0
+      min_i = 0
+      c = 0
+      while c < cols
+        wi = 1.0
+        if tdimp != 0
+          di = mm_f32_read(jq_dimp_mm, c)
+          wi = di * di
+        end
+        wv = mm_f32_read(jq_w_mm, c)
+        if use_gptq != 0
+          wv = mm_f32_read(g2_worig_mm, c)
+        end
+        d = wv - mm_f32_read(jq_rec_mm, c)
+        e2 = wi * d * d
+        if e2 > 0.0
+          if kn < k_esc
+            g2_top_e2[kn] = f64_bits(e2)
+            g2_top_c[kn] = c
+            g2_top_d[kn] = d
+            if kn == 0
+              min_i = 0
+            elif e2 < bits_f64(g2_top_e2[min_i])
+              min_i = kn
+            end
+            kn = kn + 1
+          elif e2 > bits_f64(g2_top_e2[min_i])
+            g2_top_e2[min_i] = f64_bits(e2)
+            g2_top_c[min_i] = c
+            g2_top_d[min_i] = d
+            min_i = 0
+            m = 1
+            while m < k_esc
+              if bits_f64(g2_top_e2[m]) < bits_f64(g2_top_e2[min_i])
+                min_i = m
+              end
+              m = m + 1
+            end
+          end
+        end
+        c = c + 1
+      end
+      a = 0
+      while a < kn
+        b = a + 1
+        while b < kn
+          if g2_top_c[b] < g2_top_c[a]
+            tc = g2_top_c[a]
+            g2_top_c[a] = g2_top_c[b]
+            g2_top_c[b] = tc
+            td = g2_top_d[a]
+            g2_top_d[a] = g2_top_d[b]
+            g2_top_d[b] = td
+          end
+          b = b + 1
+        end
+        a = a + 1
+      end
+      m = 0
+      while m < kn
+        df16 = jq_f64_to_f16(g2_top_d[m])
+        cm = g2_top_c[m]
+        eo = n_esc_out * 4
+        mm_u8_write(g2_ed_mm, eo, cm & 255)
+        mm_u8_write(g2_ed_mm, eo + 1, (cm >> 8) & 255)
+        mm_u8_write(g2_ed_mm, eo + 2, df16 & 255)
+        mm_u8_write(g2_ed_mm, eo + 3, (df16 >> 8) & 255)
+        mm_f32_write(jq_rec_mm, cm, mm_f32_read(jq_rec_mm, cm) + jq_f16_lut[df16])
+        n_esc_out = n_esc_out + 1
+        m = m + 1
+      end
+    end
+    if calc_sqnr != 0
+      c = 0
+      while c < cols
+        wv = mm_f32_read(jq_w_mm, c)
+        if use_gptq != 0
+          wv = mm_f32_read(g2_worig_mm, c)
+        end
+        rv = mm_f32_read(jq_rec_mm, c)
+        df = wv - rv
+        tot_sig = tot_sig + wv * wv
+        tot_err = tot_err + df * df
+        c = c + 1
+      end
+    end
+    cur = g2_wr_mm_to_fd(0, fd, cur, row_enc_b)
+    r = r + 1
+  end
+  if k_esc > 0
+    r = rows
+    while r <= rows_pad
+      g2_esc_roff[r] = n_esc_out
+      r = r + 1
+    end
+    if n_esc_out == 0
+      flags = flags & (0 - 17)
+    end
+  end
+
+  mm_free(jq_dst_mm)
+
+  raw_blks = rows * row_enc_b
+  esc_rel = vq2d_esc_rel_off(rows_pad, cols_pad, flags)
+  cur = g2_wr_zeros(fd, cur, esc_rel - raw_blks)
+
+  esc_bytes = 0
+  if (flags & 16) != 0
+    roff_raw = (rows_pad + 1) * 4
+    roff_bytes = (roff_raw + 7) & (0 - 8)
+    r = 0
+    while r <= rows_pad
+      cur = g2_wr_u32(fd, cur, g2_esc_roff[r])
+      r = r + 1
+    end
+    if roff_bytes > roff_raw
+      cur = g2_wr_zeros(fd, cur, roff_bytes - roff_raw)
+    end
+    cur = g2_wr_ed_to_fd(0, fd, cur, n_esc_out * 4)
+    esc_bytes = roff_bytes + n_esc_out * 4
+  end
+
+  if k_esc > 0
+    mm_free(g2_ed_mm)
+  end
+
+  cur = g2_wr_zeros(fd, cur, 16)
+  blob_bytes = esc_rel + esc_bytes + 16
+
+  # Patch 40-byte JTQ2TensorHdr + 32-byte cb0/cb1 back at hdr_pos
+  mm_alloc_rw(jq_dst_mm, 72)
+  vq2d_write_hdr_mm( rows, cols, rows_pad, cols_pad, flags, n_esc_out, blob_bytes)
+  g2_wr_mm_to_fd( 0, fd, hdr_pos, 72)
+  mm_free(jq_dst_mm)
+
+  if calc_sqnr != 0
+    sqnr = 99.9
+    if tot_err > 0.0
+      sqnr = 10.0 * jq_log10(tot_sig / tot_err)
+    end
+    g2_esc_e2_cap[0] = sqnr
+  end
+  return 72 + blob_bytes
+end
+
+# ---------- Main CLI ----------
+
+
+fn g2_parse_f64(ln)
+  val = 0.0
+  frac = 0.0
+  div = 1.0
+  seen_dot = 0
+  i = 0
+  while i < ln
+    ch = u8_read(g2_arg, i)
+    if ch == 46
+      seen_dot = 1
+    elif ch >= 48
+      if ch <= 57
+        d = float(ch - 48)
+        if seen_dot == 0
+          val = val * 10.0 + d
+        else
+          div = div * 10.0
+          frac = frac + d / div
+        end
+      end
+    end
+    i = i + 1
+  end
+  return val + frac
+end
+
+
+fn g2_main()
+  g2_init_iq4nl()
+  vq2d_init_tables()
+  na = argc()
+  if na < 3
+    print("usage: gguf2jtq2 <in.gguf> <out.gguf> [--preset j2|j2h|j2+] [--esc F] [--gptq] [--keep-embd|--quant-embd] [--no-sqnr] [--dimp file.f32]")
+    return 1
+  end
+  in_len = argv(g2_in_path, 1)
+  out_len = argv(g2_out_path, 2)
+  sub16 = 0
+  esc_frac = 0.0
+  esc_override = 0 - 1.0
+  use_gptq = 0
+  quant_embd = 0
+  calc_sqnr = 1
+  use_dimp = 0
+  dimp_len = 0
+  dimp_cols = 0
+
+  ai = 3
+  while ai < na
+    al = argv(g2_arg, ai)
+    if str_eq(g2_arg, 0, al, "--preset") == 1
+      ai = ai + 1
+      pl = argv(g2_arg, ai)
+      if str_eq(g2_arg, 0, pl, "j2") == 1
+        sub16 = 0
+        esc_frac = 0.0
+      elif str_eq(g2_arg, 0, pl, "j2vq") == 1
+        sub16 = 0
+        esc_frac = 0.0
+      elif str_eq(g2_arg, 0, pl, "vq2d32") == 1
+        sub16 = 0
+        esc_frac = 0.0
+      elif str_eq(g2_arg, 0, pl, "j2h") == 1
+        sub16 = 1
+        esc_frac = 0.0
+      elif str_eq(g2_arg, 0, pl, "j2vq16") == 1
+        sub16 = 1
+        esc_frac = 0.0
+      elif str_eq(g2_arg, 0, pl, "j2+") == 1
+        sub16 = 1
+        esc_frac = 0.002
+      elif str_eq(g2_arg, 0, pl, "j2vq+") == 1
+        sub16 = 1
+        esc_frac = 0.002
+      else
+        print("gguf2jtq2: unsupported preset (use j2, j2h, j2+)")
+        return 1
+      end
+    elif str_eq(g2_arg, 0, al, "--esc") == 1
+      ai = ai + 1
+      el = argv(g2_arg, ai)
+      esc_override = g2_parse_f64(el)
+    elif str_eq(g2_arg, 0, al, "--gptq") == 1
+      use_gptq = 1
+    elif str_eq(g2_arg, 0, al, "--no-sqnr") == 1
+      calc_sqnr = 0
+    elif str_eq(g2_arg, 0, al, "--quant-embd") == 1
+      quant_embd = 1
+    elif str_eq(g2_arg, 0, al, "--keep-embd") == 1
+      quant_embd = 0
+    elif str_eq(g2_arg, 0, al, "--threads") == 1
+      ai = ai + 1
+    elif str_eq(g2_arg, 0, al, "--dimp") == 1
+      ai = ai + 1
+      dimp_len = argv(g2_dimp_path, ai)
+      use_dimp = 1
+    end
+    ai = ai + 1
+  end
+  if esc_override >= 0.0
+    esc_frac = esc_override
+  end
+
+  if use_dimp != 0
+    d_sz = file_mmap_open(g2_dimp_path, jq_dimp_mm, dimp_len)
+    if d_sz < 0
+      print("gguf2jtq2: failed to open dimp")
+      return 1
+    end
+    dimp_cols = jq_dimp_mm[1] / 4
+  end
+
+  ok = file_mmap_open(g2_in_path, jq_src_mm, in_len)
+  if ok < 0
+    print("gguf2jtq2: failed to mmap input")
+    return 1
+  end
+  magic = g2_mm_u32( 0)
+  ver = g2_mm_u32( 4)
+  if magic != 0x46554747
+    print("gguf2jtq2: not a GGUF file")
+    file_mmap_close(jq_src_mm)
+    return 1
+  end
+  if ver != 2
+    if ver != 3
+      print("gguf2jtq2: unsupported GGUF version")
+      file_mmap_close(jq_src_mm)
+      return 1
+    end
+  end
+
+  n_tensors = g2_mm_u64( 8)
+  n_kv = g2_mm_u64( 16)
+  align = 32
+  pos = 24
+  k = 0
+  while k < n_kv
+    kl = g2_mm_u64( pos)
+    pos = pos + 8
+    is_align = 0
+    if kl == 17
+      mmap_copy(g2_io, jq_src_mm, 0, pos, 17)
+      if str_eq(g2_io, 0, 17, "general.alignment") == 1
+        is_align = 1
+      end
+    end
+    pos = pos + kl
+    vt = g2_mm_u32( pos)
+    pos = pos + 4
+    if vt == 8
+      sl = g2_mm_u64( pos)
+      pos = pos + 8 + sl
+    elif vt == 9
+      et = g2_mm_u32( pos)
+      cnt = g2_mm_u64( pos + 4)
+      pos = pos + 12
+      if et == 8
+        j = 0
+        while j < cnt
+          sl = g2_mm_u64( pos)
+          pos = pos + 8 + sl
+          j = j + 1
+        end
+      else
+        pos = pos + cnt * g2_val_size(et)
+      end
+    else
+      if is_align == 1
+        if vt == 4
+          av = g2_mm_u32( pos)
+          if av > 0
+            align = av
+          end
+        end
+      end
+      pos = pos + g2_val_size(vt)
+    end
+    k = k + 1
+  end
+  kv_end = pos
+
+  name_cur = 0
+  max_cols = 256
+  i = 0
+  while i < n_tensors
+    nl = g2_mm_u64( pos)
+    pos = pos + 8
+    g2_t_noff[i] = name_cur
+    g2_t_nlen[i] = nl
+    mmap_copy(g2_io, jq_src_mm, 0, pos, nl)
+    j = 0
+    while j < nl
+      u8_write(g2_names, name_cur + j, u8_read(g2_io, j))
+      j = j + 1
+    end
+    name_cur = name_cur + nl
+    pos = pos + nl
+    nd = g2_mm_u32( pos)
+    pos = pos + 4
+    g2_t_nd[i] = nd
+    g2_t_d0[i] = 1
+    g2_t_d1[i] = 1
+    g2_t_d2[i] = 1
+    g2_t_d3[i] = 1
+    nelem = 1
+    d = 0
+    while d < nd
+      dv = g2_mm_u64( pos)
+      pos = pos + 8
+      if d == 0
+        g2_t_d0[i] = dv
+      elif d == 1
+        g2_t_d1[i] = dv
+      elif d == 2
+        g2_t_d2[i] = dv
+      elif d == 3
+        g2_t_d3[i] = dv
+      end
+      nelem = nelem * dv
+      d = d + 1
+    end
+    typ = g2_mm_u32( pos)
+    ooff = g2_mm_u64( pos + 4)
+    pos = pos + 12
+    obyt = g2_tensor_bytes(typ, nelem)
+    g2_t_typ[i] = typ
+    g2_t_ooff[i] = ooff
+    g2_t_obyt[i] = obyt
+    g2_t_ntyp[i] = typ
+    conv = g2_should_convert(i, quant_embd)
+    g2_t_conv[i] = conv
+    if conv != 0
+      cols_pad = (g2_t_d0[i] + 255) & (0 - 256)
+      if cols_pad > max_cols
+        max_cols = cols_pad
+      end
+    end
+    i = i + 1
+  end
+  data_start = vq2d_align_up(pos, align)
+
+  # Open output & copy KV header verbatim
+  fd = file_open_wr(g2_out_path, out_len)
+  if fd < 0
+    print("gguf2jtq2: failed to open output")
+    file_mmap_close(jq_src_mm)
+    return 1
+  end
+  out_pos = g2_copy_mmap_to_fd( 0, fd, 0, kv_end)
+
+  # Write placeholder tensor info table (patch new_type & new_off at end)
+  i = 0
+  while i < n_tensors
+    nl = g2_t_nlen[i]
+    noff = g2_t_noff[i]
+    out_pos = g2_wr_u64(fd, out_pos, nl)
+    j = 0
+    while j < nl
+      u8_write(g2_io, j, u8_read(g2_names, noff + j))
+      j = j + 1
+    end
+    out_pos = g2_wr_bytes(fd, out_pos, nl)
+    nd = g2_t_nd[i]
+    out_pos = g2_wr_u32(fd, out_pos, nd)
+    d = 0
+    while d < nd
+      dv = g2_t_d0[i]
+      if d == 1
+        dv = g2_t_d1[i]
+      elif d == 2
+        dv = g2_t_d2[i]
+      elif d == 3
+        dv = g2_t_d3[i]
+      end
+      out_pos = g2_wr_u64(fd, out_pos, dv)
+      d = d + 1
+    end
+    g2_t_info_pos[i] = out_pos
+    out_pos = g2_wr_u32(fd, out_pos, g2_t_typ[i])
+    out_pos = g2_wr_u64(fd, out_pos, 0)
+    i = i + 1
+  end
+
+  out_data_start = vq2d_align_up(out_pos, align)
+  out_pos = g2_wr_zeros(fd, out_pos, out_data_start - out_pos)
+
+  mm_alloc_rw(jq_w_mm, max_cols * 4)
+  mm_alloc_rw(g2_worig_mm, max_cols * 4)
+  mm_alloc_rw(jq_rec_mm, max_cols * 4)
+
+  cur_off = 0
+  tot_orig = 0
+  tot_new = 0
+  converted = 0
+  i = 0
+  while i < n_tensors
+    aligned = vq2d_align_up(cur_off, align)
+    if aligned > cur_off
+      out_pos = g2_wr_zeros(fd, out_pos, aligned - cur_off)
+      cur_off = aligned
+    end
+    g2_t_noff_out[i] = cur_off
+    obyt = g2_t_obyt[i]
+    tot_orig = tot_orig + obyt
+    if g2_t_conv[i] != 0
+      nbyt = g2_encode_tensor_vq2d(i, data_start, fd, out_pos, sub16, esc_frac, use_gptq, use_dimp, dimp_cols, calc_sqnr)
+      out_pos = out_pos + nbyt
+      cur_off = cur_off + nbyt
+      tot_new = tot_new + nbyt
+      g2_t_ntyp[i] = 100
+      converted = converted + 1
+    else
+      out_pos = g2_copy_mmap_to_fd( data_start + g2_t_ooff[i], fd, out_pos, obyt)
+      cur_off = cur_off + obyt
+      tot_new = tot_new + obyt
+    end
+    i = i + 1
+  end
+
+  # Patch tensor info types & offsets
+  i = 0
+  while i < n_tensors
+    ip = g2_t_info_pos[i]
+    ip = g2_wr_u32(fd, ip, g2_t_ntyp[i])
+    g2_wr_u64(fd, ip, g2_t_noff_out[i])
+    i = i + 1
+  end
+
+  mm_free(jq_w_mm)
+  mm_free(g2_worig_mm)
+  mm_free(jq_rec_mm)
+  file_close(fd)
+  file_mmap_close(jq_src_mm)
+  if use_dimp != 0
+    file_mmap_close(jq_dimp_mm)
+  end
+
+  print("gguf2jtq2.jy done:")
+  print(converted)
+  print(tot_orig)
+  print(tot_new)
+  if calc_sqnr != 0
+    if converted > 0
+      print(g2_esc_e2_cap[0])
+    end
+  end
+  return 0
+end
+
+g2_rc = g2_main()

@@ -34,17 +34,17 @@ array seg_s[128]
 array seg_l[128]
 
 # Token stream: tag 0=END, 1=INT, 2=FLT(f64 bits), 3=ID, 4=STR, 5=SYM, 6=NL
-array tok_tag[65536]
-array tok_off[65536]
-array tok_len[65536]
-array tok_val[65536]
-array tok_line[65536]
+array tok_tag[131072]
+array tok_off[131072]
+array tok_len[131072]
+array tok_val[131072]
+array tok_line[131072]
 
 # Labels and branch fixups (kind: 0=B, 1=BL, 2=BCOND, 3=CBZ/CBNZ)
-array lbl_pos[32768]
-array fix_idx[65536]
-array fix_kind[65536]
-array fix_lbl[65536]
+array lbl_pos[65536]
+array fix_idx[131072]
+array fix_kind[131072]
+array fix_lbl[131072]
 
 # Symbol tables (offsets/lengths into pool[])
 array glob_off[4096]
@@ -57,15 +57,15 @@ array arr_elem[1024]
 array arr_bytes[1024]
 array arr_aoff[1024]
 
-array fn_off[512]
-array fn_len[512]
-array fn_np[512]
-array fn_lbl[512]
-array fn_nloc[512]
-array fn_lbase[512]
-array fn_start_tok[512]
-array all_loc_off[8192]
-array all_loc_len[8192]
+array fn_off[1024]
+array fn_len[1024]
+array fn_np[1024]
+array fn_lbl[1024]
+array fn_nloc[1024]
+array fn_lbase[1024]
+array fn_start_tok[1024]
+array all_loc_off[16384]
+array all_loc_len[16384]
 
 # Block stack (kind: 0=IF, 1=ELSE, 2=WHILE, 3=FN)
 array blk_kind[256]
@@ -91,8 +91,18 @@ array blk_fn[256]
 # st[47] = need_mv   st[48] = mv_pool_lbl  st[49] = mv_dyn_lbl
 # st[50] = mv_q8_lbl st[51] = mv_q4k_lbl   st[52] = mv_f16_lbl  st[53] = mt_worker_lbl
 # st[54] = mv_q5_lbl st[55] = mv_q6k_lbl st[56..64] = q40/q2k/q3k/iq4xs/iq4nl/q41/q51/q5k/iq3xxs st[65] = quant_x_for_mv
-array st[80]
+# st[78] = need_jtq2 st[79] = jtq2_pool_lbl st[80] = jtq2_vq2d_prep_lbl
+# st[81] = jtq2_vq2d_4tile_lbl st[82] = jtq2_vq2d_gemm_4tile_lbl st[83] = jtq2_vq2d_gemm_run_lbl
+# st[84] = loc_cur_gen st[85] = loc_cur_base
+array st[96]
 array mv_lbl[256]
+
+# O(1) FNV-1a open-addressing symbol hash tables (0 = empty, idx + 1 = occupied)
+array glob_ht[8192]
+array arr_ht[2048]
+array fn_ht[2048]
+array loc_ht[512]
+array loc_ht_gen[512]
 
 # ---------------- Utility helpers ----------------
 fn align16(v)
@@ -181,7 +191,7 @@ end
 
 fn lbl_new()
   id = st[6]
-  if id >= 32768
+  if id >= 65536
     fail(905)
     return 0
   end
@@ -198,7 +208,7 @@ end
 fn add_fix(kind, lbl_id)
   idx = emit(0)
   f = st[7]
-  if f >= 65536
+  if f >= 131072
     fail(906)
     return 0
   end
@@ -675,6 +685,111 @@ end
 
 fn ja_str_s_o(t, n, off)
   return 0xBD000000 | (((off >> 2) & 4095) << 10) | ((n & 31) << 5) | (t & 31)
+end
+
+# ---- Extra ARM64 NEON/SIMD/atomic encoders for JTQ2 v3 (VQ2D-K16) ----
+fn ja_and_ff(d, n)
+  return 0x92401C00 | ((n & 31) << 5) | (d & 31)
+end
+
+fn ja_and_7(d, n)
+  return 0x92400800 | ((n & 31) << 5) | (d & 31)
+end
+
+fn ja_and_not7(d, n)
+  return 0x927DF000 | ((n & 31) << 5) | (d & 31)
+end
+
+fn ja_ldr_w_o(t, n, off)
+  return 0xB9400000 | (((off >> 2) & 4095) << 10) | ((n & 31) << 5) | (t & 31)
+end
+
+fn ja_ldrh_o(t, n, off)
+  return 0x79400000 | (((off >> 1) & 4095) << 10) | ((n & 31) << 5) | (t & 31)
+end
+
+fn ja_ldrh_s(t, n, m)
+  return 0x78607800 | ((m & 31) << 16) | ((n & 31) << 5) | (t & 31)
+end
+
+fn ja_ldr_q(t, n, off)
+  return 0x3DC00000 | (((off >> 4) & 4095) << 10) | ((n & 31) << 5) | (t & 31)
+end
+
+fn ja_str_q(t, n, off)
+  return 0x3D800000 | (((off >> 4) & 4095) << 10) | ((n & 31) << 5) | (t & 31)
+end
+
+fn ja_add4s(d, n, m)
+  return 0x4EA08400 | ((m & 31) << 16) | ((n & 31) << 5) | (d & 31)
+end
+
+fn ja_addv_4s(d, n)
+  return 0x4EB1B800 | ((n & 31) << 5) | (d & 31)
+end
+
+fn ja_tbl_16b(d, n, m)
+  return 0x4E000000 | ((m & 31) << 16) | ((n & 31) << 5) | (d & 31)
+end
+
+fn ja_and_16b(d, n, m)
+  return 0x4E201C00 | ((m & 31) << 16) | ((n & 31) << 5) | (d & 31)
+end
+
+fn ja_ushr_16b(d, n, sh)
+  return 0x6F000400 | (((16 - sh) & 31) << 16) | ((n & 31) << 5) | (d & 31)
+end
+
+fn ja_movi_16b(d, imm8)
+  return 0x4F00E400 | (((imm8 >> 5) & 7) << 16) | ((imm8 & 31) << 5) | (d & 31)
+end
+
+fn ja_fmla_4s(d, n, m)
+  return 0x4E20CC00 | ((m & 31) << 16) | ((n & 31) << 5) | (d & 31)
+end
+
+fn ja_addp_4s(d, n, m)
+  return 0x4EA0BC00 | ((m & 31) << 16) | ((n & 31) << 5) | (d & 31)
+end
+
+fn ja_mul_4s(d, n, m)
+  return 0x4EA09C00 | ((m & 31) << 16) | ((n & 31) << 5) | (d & 31)
+end
+
+fn ja_scvtf_4s(d, n)
+  return 0x4E21D800 | ((n & 31) << 5) | (d & 31)
+end
+
+fn ja_dup_4s_s0(d, n)
+  return 0x4E040400 | ((n & 31) << 5) | (d & 31)
+end
+
+fn ja_ins_s_w(d, n, lane)
+  return 0x4E041C00 | ((lane & 3) << 19) | ((n & 31) << 5) | (d & 31)
+end
+
+fn ja_ins_s_s(d, n, dst, src)
+  return 0x6E040400 | ((dst & 3) << 19) | ((src & 3) << 13) | ((n & 31) << 5) | (d & 31)
+end
+
+fn ja_csel_x(d, n, m, cond)
+  return 0x9A800000 | ((m & 31) << 16) | ((cond & 15) << 12) | ((n & 31) << 5) | (d & 31)
+end
+
+fn ja_csel_w(d, n, m, cond)
+  return 0x1A800000 | ((m & 31) << 16) | ((cond & 15) << 12) | ((n & 31) << 5) | (d & 31)
+end
+
+fn ja_ldaxr_x(t, n)
+  return 0xC85FFC00 | ((n & 31) << 5) | (t & 31)
+end
+
+fn ja_stlxr_w(s, t, n)
+  return 0xC800FC00 | ((s & 31) << 16) | ((n & 31) << 5) | (t & 31)
+end
+
+fn ja_prfm_pldl1keep(n)
+  return 0xF9800000 | (21 << 10) | ((n & 31) << 5)
 end
 
 fn emit_load_f32_bits(sd, bits, tr)
@@ -2585,6 +2700,1468 @@ fn emit_sh_p7_helpers()
   emit_sh_q8_mv_call()
   return 0
 end
+
+# ============================================================================
+# JTQ2 v3 (VQ2D-K16) ARM64 NEON / SDOT / Batched GEMM / Tile-Stealing Helpers
+# Mirrors native/jytronc.h jc_jtq2_vq2d_* + ADDP.4s/SDOT.4s/fmla.4s/prfm opt.
+# Uses isolated 192 KiB slab at [x28 + 64] so it never collides with mv_pool.
+# ============================================================================
+fn j2_pick4(i, a, b, c, d)
+  if i == 0
+    return a
+  end
+  if i == 1
+    return b
+  end
+  if i == 2
+    return c
+  end
+  return d
+end
+
+fn emit_jtq2_vq2d_prep()
+  l_g = lbl_new()
+  l_max = lbl_new()
+  l_max_d = lbl_new()
+  l_sc_p = lbl_new()
+  l_sc_ok = lbl_new()
+  l_q = lbl_new()
+  l_qe_st = lbl_new()
+  l_qo_st = lbl_new()
+  l_g_nxt = lbl_new()
+  l_done = lbl_new()
+  lbl_bind(st[80])
+  emit(ja_add_i_lsl12(13, 2, 4))
+  emit(ja_lsr_i(6, 5, 5))
+  emit(ja_movz(7, 0, 0))
+  emit(ja_movz(14, 127, 0))
+  emit(ja_scvtf_sw(7, 14))
+  emit(ja_movz(14, 1, 0))
+  emit(ja_scvtf_sw(6, 14))
+  emit(ja_movz(14, 0, 0))
+  emit(ja_scvtf_sw(5, 14))
+  emit(ja_movz(15, 0x7F, 0))
+  emit(ja_movz(16, 0xFF81, 0))
+  emit(ja_movk(16, 0xFFFF, 1))
+  emit(ja_sxtw(16, 16))
+  lbl_bind(l_g)
+  emit(ja_cmp_r(7, 6))
+  emit_bcond(10, l_done)
+  emit(ja_lsl_i(8, 7, 5))
+  emit(ja_fmov_s(0, 5))
+  emit(ja_movz(9, 0, 0))
+  lbl_bind(l_max)
+  emit(ja_cmp_i(9, 32))
+  emit_bcond(10, l_max_d)
+  emit(ja_add_r(10, 8, 9))
+  emit(ja_cmp_r(10, 4))
+  emit_bcond(10, l_max_d)
+  emit(ja_lsl_i(11, 10, 2))
+  emit(ja_ldr_s_r(1, 0, 11))
+  emit(ja_fabs_s(1, 1))
+  emit(ja_fmax_s(0, 0, 1))
+  emit(ja_add_i(9, 9, 1))
+  emit_b(l_max)
+  lbl_bind(l_max_d)
+  emit(ja_fcmp0_s(0))
+  emit_bcond(12, l_sc_p)
+  emit(ja_fmov_s(2, 6))
+  emit_b(l_sc_ok)
+  lbl_bind(l_sc_p)
+  emit(ja_fdiv_s(2, 0, 7))
+  lbl_bind(l_sc_ok)
+  emit(ja_lsl_i(11, 7, 2))
+  emit(ja_str_s_r(2, 3, 11))
+  emit(ja_fdiv_s(3, 6, 2))
+  emit(ja_lsl_i(12, 7, 4))
+  emit(ja_movz(9, 0, 0))
+  lbl_bind(l_q)
+  emit(ja_cmp_i(9, 16))
+  emit_bcond(10, l_g_nxt)
+  emit(ja_lsl_i(10, 9, 1))
+  emit(ja_add_r(10, 8, 10))
+  emit(ja_movz(14, 0, 0))
+  emit(ja_cmp_r(10, 4))
+  emit_bcond(10, l_qe_st)
+  emit(ja_lsl_i(11, 10, 2))
+  emit(ja_ldr_s_r(1, 0, 11))
+  emit(ja_fmul_s(1, 1, 3))
+  emit(ja_fcvtns_ws(14, 1))
+  emit(ja_sxtw(14, 14))
+  emit(ja_cmp_r(14, 15))
+  emit(ja_csel_w(14, 14, 15, 13))
+  emit(ja_cmp_r(14, 16))
+  emit(ja_csel_w(14, 14, 16, 10))
+  lbl_bind(l_qe_st)
+  emit(ja_add_r(11, 12, 9))
+  emit(ja_strb_r(14, 2, 11))
+  emit(ja_add_i(10, 10, 1))
+  emit(ja_movz(14, 0, 0))
+  emit(ja_cmp_r(10, 4))
+  emit_bcond(10, l_qo_st)
+  emit(ja_lsl_i(11, 10, 2))
+  emit(ja_ldr_s_r(1, 0, 11))
+  emit(ja_fmul_s(1, 1, 3))
+  emit(ja_fcvtns_ws(14, 1))
+  emit(ja_sxtw(14, 14))
+  emit(ja_cmp_r(14, 15))
+  emit(ja_csel_w(14, 14, 15, 13))
+  emit(ja_cmp_r(14, 16))
+  emit(ja_csel_w(14, 14, 16, 10))
+  lbl_bind(l_qo_st)
+  emit(ja_add_r(11, 12, 9))
+  emit(ja_strb_r(14, 13, 11))
+  emit(ja_add_i(9, 9, 1))
+  emit_b(l_q)
+  lbl_bind(l_g_nxt)
+  emit(ja_add_i(7, 7, 1))
+  emit_b(l_g)
+  lbl_bind(l_done)
+  emit(0xD65F03C0)
+  return 0
+end
+
+fn emit_j2_v80_dot_pair(d_lo, d_hi)
+  emit(ja_smull_8h(d_lo, 3, 16))
+  emit(ja_smull2_8h(9, 3, 16))
+  emit(ja_saddlp_4s(d_lo, d_lo))
+  emit(ja_saddlp_4s(9, 9))
+  emit(ja_addp_4s(d_lo, d_lo, 9))
+  emit(ja_smull_8h(9, 4, 17))
+  emit(ja_smull2_8h(31, 4, 17))
+  emit(ja_saddlp_4s(9, 9))
+  emit(ja_saddlp_4s(31, 31))
+  emit(ja_addp_4s(9, 9, 31))
+  emit(ja_add4s(d_lo, d_lo, 9))
+  emit(ja_smull_8h(d_hi, 5, 18))
+  emit(ja_smull2_8h(9, 5, 18))
+  emit(ja_saddlp_4s(d_hi, d_hi))
+  emit(ja_saddlp_4s(9, 9))
+  emit(ja_addp_4s(d_hi, d_hi, 9))
+  emit(ja_smull_8h(9, 6, 19))
+  emit(ja_smull2_8h(31, 6, 19))
+  emit(ja_saddlp_4s(9, 9))
+  emit(ja_saddlp_4s(31, 31))
+  emit(ja_addp_4s(9, 9, 31))
+  emit(ja_add4s(d_hi, d_hi, 9))
+  return 0
+end
+
+fn emit_j2_decode_16b(rp, qoff)
+  emit(ja_ldr_q_r(0, rp, qoff))
+  emit(ja_and_16b(1, 0, 26))
+  emit(ja_ushr_16b(2, 0, 4))
+  emit(ja_tbl_16b(3, 24, 1))
+  emit(ja_tbl_16b(4, 25, 1))
+  emit(ja_tbl_16b(5, 24, 2))
+  emit(ja_tbl_16b(6, 25, 2))
+  return 0
+end
+
+fn emit_jtq2_vq2d_4tile()
+  l_s32_b = lbl_new()
+  l_s32_e = lbl_new()
+  l_s32_v8 = lbl_new()
+  l_s16_b = lbl_new()
+  l_s16_sd = lbl_new()
+  l_s16_v8 = lbl_new()
+  l_esc = lbl_new()
+  l_store = lbl_new()
+  lbl_bind(st[81])
+  emit(ja_sub_i(31, 31, 160))
+  emit(ja_stp_x(19, 20, 31, 0))
+  emit(ja_stp_x(21, 22, 31, 16))
+  emit(ja_stp_x(23, 24, 31, 32))
+  emit(ja_stp_x(25, 26, 31, 48))
+  emit(ja_stp_x(27, 28, 31, 64))
+  emit(ja_stp_x(29, 30, 31, 80))
+  emit(ja_str_q(8, 31, 96))
+  emit(ja_str_q(9, 31, 112))
+  emit(ja_str_q(10, 31, 128))
+  emit(ja_str_q(11, 31, 144))
+  emit(ja_mov(19, 0))
+  emit(ja_mov(20, 1))
+  emit(ja_mov(21, 2))
+  emit(ja_add_i_lsl12(22, 2, 4))
+  emit(ja_mov(23, 3))
+  emit(ja_mov(24, 6))
+  emit(ja_lsl_i(25, 5, 2))
+  emit(ja_mov(26, 4))
+  emit(ja_ldr_w_o(8, 20, 0x10))
+  emit(ja_ldr_w_o(27, 20, 0x0C))
+  emit(ja_lsr_i(27, 27, 8))
+  emit(ja_lsr_i(9, 7, 20))
+  emit(ja_and_1(9, 9))
+  emit(ja_lsr_i(10, 8, 5))
+  emit(ja_and_1(10, 10))
+  emit(ja_movz(11, 70, 0))
+  emit(ja_movz(29, 74, 0))
+  emit(ja_cmp_i(10, 0))
+  emit(ja_csel_x(11, 11, 29, 0))
+  emit(ja_mul(28, 27, 11))
+  emit(ja_add_i(29, 20, 0x48))
+  emit(ja_mul(12, 25, 28))
+  emit(ja_add_r(12, 29, 12))
+  emit(ja_add_i(30, 25, 1))
+  emit(ja_cmp_r(30, 26))
+  emit(ja_add_r(13, 12, 28))
+  emit(ja_csel_x(13, 13, 12, 11))
+  emit(ja_add_i(30, 25, 2))
+  emit(ja_cmp_r(30, 26))
+  emit(ja_add_r(14, 13, 28))
+  emit(ja_csel_x(14, 14, 12, 11))
+  emit(ja_add_i(30, 25, 3))
+  emit(ja_cmp_r(30, 26))
+  emit(ja_add_r(15, 14, 28))
+  emit(ja_csel_x(15, 15, 12, 11))
+  emit(ja_add_i(29, 20, 0x28))
+  emit(ja_ldr_q(24, 29, 0))
+  emit(ja_ldr_q(25, 29, 16))
+  emit(ja_movi_16b(26, 0x0F))
+  emit(ja_movz(29, 0, 0))
+  emit(ja_scvtf_sw(20, 29))
+  emit(ja_scvtf_sw(21, 29))
+  emit(ja_scvtf_sw(22, 29))
+  emit(ja_scvtf_sw(23, 29))
+  emit(ja_movz(17, 0, 0))
+  emit_cbnz(10, l_s16_b)
+  emit_cbz(9, l_s32_v8)
+
+  # ---- FAST PATH: sub32 + SDOT.4s + ADDP.4s + fmla.4s + PRFM (70 B/256) ----
+  lbl_bind(l_s32_b)
+  emit(ja_cmp_r(17, 27))
+  emit_bcond(10, l_s32_e)
+  emit(ja_prfm_pldl1keep(12))
+  emit(ja_prfm_pldl1keep(13))
+  emit(ja_prfm_pldl1keep(14))
+  emit(ja_prfm_pldl1keep(15))
+  emit(ja_movi_16b(21, 0))
+  emit(ja_ldr_w_o(4, 12, 64))
+  emit(ja_ldr_w_o(5, 13, 64))
+  emit(ja_ldr_w_o(6, 14, 64))
+  emit(ja_ldr_w_o(7, 15, 64))
+  ck = 0
+  while ck < 4
+    qoff = ck * 16
+    eoff = ck * 32
+    emit(ja_ldr_q(16, 21, eoff))
+    emit(ja_ldr_q(17, 22, eoff))
+    emit(ja_ldr_q(18, 21, eoff + 16))
+    emit(ja_ldr_q(19, 22, eoff + 16))
+    emit(ja_ldr_s_o(30, 23, ck * 8))
+    emit(ja_ldr_s_o(31, 23, ck * 8 + 4))
+    emit(ja_dup_4s_s0(30, 30))
+    emit(ja_dup_4s_s0(31, 31))
+    rr = 0
+    while rr < 4
+      rp = j2_pick4(rr, 12, 13, 14, 15)
+      sr = j2_pick4(rr, 4, 5, 6, 7)
+      lr = j2_pick4(rr, 7, 8, 9, 10)
+      hr = j2_pick4(rr, 11, 22, 23, 27)
+      emit(ja_ldr_q(0, rp, qoff))
+      emit(ja_and_16b(1, 0, 26))
+      emit(ja_ushr_16b(2, 0, 4))
+      emit(ja_tbl_16b(3, 24, 1))
+      emit(ja_tbl_16b(4, 25, 1))
+      emit(ja_tbl_16b(5, 24, 2))
+      emit(ja_tbl_16b(6, 25, 2))
+      emit(ja_movi_16b(lr, 0))
+      emit(ja_movi_16b(hr, 0))
+      emit(ja_sdot_4s(lr, 3, 16))
+      emit(ja_sdot_4s(lr, 4, 17))
+      emit(ja_sdot_4s(hr, 5, 18))
+      emit(ja_sdot_4s(hr, 6, 19))
+      if ck == 0
+        emit(ja_and_15(16, sr))
+        emit(ja_lsr_i(11, sr, 4))
+        emit(ja_and_15(11, 11))
+      else
+        emit(ja_lsr_i(16, sr, ck * 8))
+        emit(ja_and_15(16, 16))
+        emit(ja_lsr_i(11, sr, ck * 8 + 4))
+        emit(ja_and_15(11, 11))
+      end
+      emit(ja_ins_s_w(28, 16, rr))
+      emit(ja_ins_s_w(29, 11, rr))
+      rr = rr + 1
+    end
+    emit(ja_addp_4s(0, 7, 8))
+    emit(ja_addp_4s(1, 9, 10))
+    emit(ja_addp_4s(0, 0, 1))
+    emit(ja_addp_4s(2, 11, 22))
+    emit(ja_addp_4s(3, 23, 27))
+    emit(ja_addp_4s(2, 2, 3))
+    emit(ja_mul_4s(0, 0, 28))
+    emit(ja_mul_4s(2, 2, 29))
+    emit(ja_scvtf_4s(0, 0))
+    emit(ja_scvtf_4s(2, 2))
+    emit(ja_fmla_4s(21, 0, 30))
+    emit(ja_fmla_4s(21, 2, 31))
+    ck = ck + 1
+  end
+  rr = 0
+  while rr < 4
+    rp = j2_pick4(rr, 12, 13, 14, 15)
+    emit(ja_ldrh_o(29, rp, 68))
+    emit(ja_fmov_sw(30, 29))
+    emit(ja_fcvts_h(30, 30))
+    emit(ja_ins_s_s(27, 30, rr, 0))
+    emit(ja_add_i(rp, rp, 70))
+    rr = rr + 1
+  end
+  emit(ja_fmla_4s(20, 21, 27))
+  emit(ja_add_i(21, 21, 128))
+  emit(ja_add_i(22, 22, 128))
+  emit(ja_add_i(23, 23, 32))
+  emit(ja_add_i(17, 17, 1))
+  emit_b(l_s32_b)
+  lbl_bind(l_s32_e)
+  emit(ja_ins_s_s(23, 20, 0, 3))
+  emit(ja_ins_s_s(22, 20, 0, 2))
+  emit(ja_ins_s_s(21, 20, 0, 1))
+  emit_b(l_esc)
+
+  # ---- sub32 ARMv8.0 fallback ----
+  lbl_bind(l_s32_v8)
+  emit(ja_cmp_r(17, 27))
+  emit_bcond(10, l_esc)
+  emit(ja_scvtf_sw(27, 29))
+  emit(ja_scvtf_sw(28, 29))
+  emit(ja_scvtf_sw(29, 29))
+  emit(ja_scvtf_sw(30, 29))
+  emit(ja_ldr_w_o(4, 12, 64))
+  emit(ja_ldr_w_o(5, 13, 64))
+  emit(ja_ldr_w_o(6, 14, 64))
+  emit(ja_ldr_w_o(7, 15, 64))
+  ck = 0
+  while ck < 4
+    qoff = ck * 16
+    eoff = ck * 32
+    emit(ja_ldr_q(16, 21, eoff))
+    emit(ja_ldr_q(17, 22, eoff))
+    emit(ja_ldr_q(18, 21, eoff + 16))
+    emit(ja_ldr_q(19, 22, eoff + 16))
+    emit(ja_ldr_s_o(10, 23, ck * 8))
+    emit(ja_ldr_s_o(11, 23, ck * 8 + 4))
+    rr = 0
+    while rr < 4
+      rp = j2_pick4(rr, 12, 13, 14, 15)
+      sr = j2_pick4(rr, 4, 5, 6, 7)
+      qr = j2_pick4(rr, 27, 28, 29, 30)
+      emit(ja_ldr_q(0, rp, qoff))
+      emit(ja_and_16b(1, 0, 26))
+      emit(ja_ushr_16b(2, 0, 4))
+      emit(ja_tbl_16b(3, 24, 1))
+      emit(ja_tbl_16b(4, 25, 1))
+      emit(ja_tbl_16b(5, 24, 2))
+      emit(ja_tbl_16b(6, 25, 2))
+      emit_j2_v80_dot_pair(7, 8)
+      emit(ja_addv_4s(7, 7))
+      emit(ja_addv_4s(8, 8))
+      emit(ja_fmov_ws(9, 7))
+      emit(ja_fmov_ws(10, 8))
+      emit(ja_lsr_i(16, sr, ck * 8))
+      emit(ja_and_15(16, 16))
+      emit(ja_lsr_i(11, sr, ck * 8 + 4))
+      emit(ja_and_15(11, 11))
+      emit(ja_mul(9, 9, 16))
+      emit(ja_mul(10, 10, 11))
+      emit(ja_scvtf_sw(9, 9))
+      emit(ja_fmul_s(9, 9, 10))
+      emit(ja_fadd_s(qr, qr, 9))
+      emit(ja_scvtf_sw(9, 10))
+      emit(ja_fmul_s(9, 9, 11))
+      emit(ja_fadd_s(qr, qr, 9))
+      rr = rr + 1
+    end
+    ck = ck + 1
+  end
+  rr = 0
+  while rr < 4
+    rp = j2_pick4(rr, 12, 13, 14, 15)
+    ar = j2_pick4(rr, 20, 21, 22, 23)
+    qr = j2_pick4(rr, 27, 28, 29, 30)
+    emit(ja_ldrh_o(9, rp, 68))
+    emit(ja_fmov_sw(9, 9))
+    emit(ja_fcvts_h(9, 9))
+    emit(ja_fmul_s(9, 9, qr))
+    emit(ja_fadd_s(ar, ar, 9))
+    emit(ja_add_i(rp, rp, 70))
+    rr = rr + 1
+  end
+  emit(ja_add_i(21, 21, 128))
+  emit(ja_add_i(22, 22, 128))
+  emit(ja_add_i(23, 23, 32))
+  emit(ja_add_i(17, 17, 1))
+  emit_b(l_s32_v8)
+
+  # ---- sub16 path (74 B/256, SDOT + PRFM & ARMv8.0) ----
+  lbl_bind(l_s16_b)
+  emit_cbz(9, l_s16_v8)
+  pass = 0
+  while pass < 2
+    if pass == 0
+      lbl_bind(l_s16_sd)
+    else
+      lbl_bind(l_s16_v8)
+    end
+    emit(ja_cmp_r(17, 27))
+    emit_bcond(10, l_esc)
+    if pass == 0
+      emit(ja_prfm_pldl1keep(12))
+      emit(ja_prfm_pldl1keep(13))
+      emit(ja_prfm_pldl1keep(14))
+      emit(ja_prfm_pldl1keep(15))
+    end
+    emit(ja_scvtf_sw(27, 29))
+    emit(ja_scvtf_sw(28, 29))
+    emit(ja_scvtf_sw(29, 29))
+    emit(ja_scvtf_sw(30, 29))
+    emit(ja_ldr_o(4, 12, 64))
+    emit(ja_ldr_o(5, 13, 64))
+    emit(ja_ldr_o(6, 14, 64))
+    emit(ja_ldr_o(7, 15, 64))
+    ck = 0
+    while ck < 4
+      qoff = ck * 16
+      eoff = ck * 32
+      emit(ja_ldr_q(16, 21, eoff))
+      emit(ja_ldr_q(17, 22, eoff))
+      emit(ja_ldr_q(18, 21, eoff + 16))
+      emit(ja_ldr_q(19, 22, eoff + 16))
+      emit(ja_ldr_s_o(10, 23, ck * 8))
+      emit(ja_ldr_s_o(11, 23, ck * 8 + 4))
+      rr = 0
+      while rr < 4
+        rp = j2_pick4(rr, 12, 13, 14, 15)
+        sr = j2_pick4(rr, 4, 5, 6, 7)
+        qr = j2_pick4(rr, 27, 28, 29, 30)
+        emit(ja_ldr_q(0, rp, qoff))
+        emit(ja_and_16b(1, 0, 26))
+        emit(ja_ushr_16b(2, 0, 4))
+        emit(ja_tbl_16b(3, 24, 1))
+        emit(ja_tbl_16b(4, 25, 1))
+        emit(ja_tbl_16b(5, 24, 2))
+        emit(ja_tbl_16b(6, 25, 2))
+        if pass == 0
+          emit(ja_movi_16b(7, 0))
+          emit(ja_movi_16b(8, 0))
+          emit(ja_sdot_4s(7, 3, 16))
+          emit(ja_sdot_4s(7, 4, 17))
+          emit(ja_sdot_4s(8, 5, 18))
+          emit(ja_sdot_4s(8, 6, 19))
+        else
+          emit_j2_v80_dot_pair(7, 8)
+        end
+        emit(ja_addp_4s(7, 7, 7))
+        emit(ja_addp_4s(8, 8, 8))
+        emit(ja_umov_w_s(10, 7, 0))
+        emit(ja_umov_w_s(11, 7, 1))
+        emit(ja_lsr_i(16, sr, ck * 16))
+        emit(ja_and_15(16, 16))
+        emit(ja_lsr_i(30, sr, ck * 16 + 4))
+        emit(ja_and_15(30, 30))
+        emit(ja_mul(10, 10, 16))
+        emit(ja_mul(11, 11, 30))
+        emit(ja_add_r(10, 10, 11))
+        emit(ja_scvtf_sw(9, 10))
+        emit(ja_fmul_s(9, 9, 10))
+        emit(ja_fadd_s(qr, qr, 9))
+        emit(ja_umov_w_s(10, 8, 0))
+        emit(ja_umov_w_s(11, 8, 1))
+        emit(ja_lsr_i(16, sr, ck * 16 + 8))
+        emit(ja_and_15(16, 16))
+        emit(ja_lsr_i(30, sr, ck * 16 + 12))
+        emit(ja_and_15(30, 30))
+        emit(ja_mul(10, 10, 16))
+        emit(ja_mul(11, 11, 30))
+        emit(ja_add_r(10, 10, 11))
+        emit(ja_scvtf_sw(9, 10))
+        emit(ja_fmul_s(9, 9, 11))
+        emit(ja_fadd_s(qr, qr, 9))
+        rr = rr + 1
+      end
+      ck = ck + 1
+    end
+    rr = 0
+    while rr < 4
+      rp = j2_pick4(rr, 12, 13, 14, 15)
+      ar = j2_pick4(rr, 20, 21, 22, 23)
+      qr = j2_pick4(rr, 27, 28, 29, 30)
+      emit(ja_ldrh_o(10, rp, 72))
+      emit(ja_fmov_sw(9, 10))
+      emit(ja_fcvts_h(9, 9))
+      emit(ja_fmul_s(9, 9, qr))
+      emit(ja_fadd_s(ar, ar, 9))
+      emit(ja_add_i(rp, rp, 74))
+      rr = rr + 1
+    end
+    emit(ja_add_i(21, 21, 128))
+    emit(ja_add_i(22, 22, 128))
+    emit(ja_add_i(23, 23, 32))
+    emit(ja_add_i(17, 17, 1))
+    if pass == 0
+      emit_b(l_s16_sd)
+    else
+      emit_b(l_s16_v8)
+    end
+    pass = pass + 1
+  end
+
+  # ---- ESC FP16 sparse outlier residuals + store ----
+  lbl_bind(l_esc)
+  emit(ja_lsr_i(9, 8, 4))
+  emit(ja_and_1(9, 9))
+  emit_cbz(9, l_store)
+  emit(ja_ldr_w_o(10, 20, 0x08))
+  emit(ja_mul(11, 10, 28))
+  emit(ja_add_i(11, 11, 7))
+  emit(ja_and_not7(11, 11))
+  emit(ja_add_i(12, 20, 0x48))
+  emit(ja_add_r(12, 12, 11))
+  emit(ja_add_i(13, 10, 1))
+  emit(ja_lsl_i(13, 13, 2))
+  emit(ja_add_i(13, 13, 7))
+  emit(ja_and_not7(13, 13))
+  emit(ja_add_r(13, 12, 13))
+  emit(ja_ldr_w_o(14, 20, 0x04))
+  emit(ja_ldr_w_o(15, 20, 0x1C))
+  rr = 0
+  while rr < 4
+    l_sk = lbl_new()
+    l_lp = lbl_new()
+    emit(ja_add_i(16, 25, rr))
+    emit(ja_cmp_r(16, 26))
+    emit_bcond(10, l_sk)
+    emit(ja_lsl_i(17, 16, 2))
+    emit(ja_ldr_w_r(4, 12, 17))
+    emit(ja_add_i(17, 17, 4))
+    emit(ja_ldr_w_r(5, 12, 17))
+    emit(ja_cmp_r(5, 15))
+    emit(ja_csel_w(5, 5, 15, 9))
+    lbl_bind(l_lp)
+    emit(ja_cmp_r(4, 5))
+    emit_bcond(10, l_sk)
+    emit(ja_lsl_i(6, 4, 2))
+    emit(ja_add_r(6, 13, 6))
+    emit(ja_ldrh_o(7, 6, 0))
+    emit(ja_cmp_r(7, 14))
+    emit_bcond(10, l_sk)
+    emit(ja_ldrh_o(9, 6, 2))
+    emit(ja_fmov_sw(9, 9))
+    emit(ja_fcvts_h(9, 9))
+    emit(ja_lsl_i(7, 7, 2))
+    emit(ja_ldr_s_r(10, 24, 7))
+    emit(ja_fmul_s(9, 9, 10))
+    emit(ja_fadd_s(20 + rr, 20 + rr, 9))
+    emit(ja_add_i(4, 4, 1))
+    emit_b(l_lp)
+    lbl_bind(l_sk)
+    rr = rr + 1
+  end
+
+  lbl_bind(l_store)
+  rr = 0
+  while rr < 4
+    l_sd = lbl_new()
+    emit(ja_add_i(16, 25, rr))
+    emit(ja_cmp_r(16, 26))
+    emit_bcond(10, l_sd)
+    emit(ja_lsl_i(17, 16, 2))
+    emit(ja_str_s_r(20 + rr, 19, 17))
+    lbl_bind(l_sd)
+    rr = rr + 1
+  end
+  emit(ja_ldr_q(8, 31, 96))
+  emit(ja_ldr_q(9, 31, 112))
+  emit(ja_ldr_q(10, 31, 128))
+  emit(ja_ldr_q(11, 31, 144))
+  emit(ja_ldp_x(29, 30, 31, 80))
+  emit(ja_ldp_x(27, 28, 31, 64))
+  emit(ja_ldp_x(25, 26, 31, 48))
+  emit(ja_ldp_x(23, 24, 31, 32))
+  emit(ja_ldp_x(21, 22, 31, 16))
+  emit(ja_ldp_x(19, 20, 31, 0))
+  emit(ja_add_i(31, 31, 160))
+  emit(0xD65F03C0)
+  return 0
+end
+
+fn emit_jtq2_vq2d_gemm_4tile()
+  l_row = lbl_new()
+  l_blk = lbl_new()
+  l_ld64 = lbl_new()
+  l_scok = lbl_new()
+  l_ck = lbl_new()
+  l_m32 = lbl_new()
+  l_m32v = lbl_new()
+  l_m16 = lbl_new()
+  l_m16l = lbl_new()
+  l_m16v = lbl_new()
+  l_m16r = lbl_new()
+  l_ckn = lbl_new()
+  l_bd = lbl_new()
+  l_bd16 = lbl_new()
+  l_bda = lbl_new()
+  l_esc = lbl_new()
+  l_el = lbl_new()
+  l_st = lbl_new()
+  l_dn = lbl_new()
+  lbl_bind(st[82])
+  emit(ja_sub_i(31, 31, 240))
+  emit(ja_stp_x(19, 20, 31, 0))
+  emit(ja_stp_x(21, 22, 31, 16))
+  emit(ja_stp_x(23, 24, 31, 32))
+  emit(ja_stp_x(25, 26, 31, 48))
+  emit(ja_stp_x(27, 28, 31, 64))
+  emit(ja_stp_x(29, 30, 31, 80))
+  emit(ja_str_q(8, 31, 96))
+  emit(ja_str_q(9, 31, 112))
+  emit(ja_str_q(10, 31, 128))
+  emit(ja_str_q(11, 31, 144))
+  emit(ja_mov(19, 0))
+  emit(ja_mov(20, 1))
+  emit(ja_mov(21, 2))
+  emit(ja_mov(22, 3))
+  emit_load_u64(9, 0x48000)
+  emit(ja_add_r(9, 21, 9))
+  emit(ja_ldr_o(23, 9, 0))
+  emit(ja_lsl_i(24, 5, 2))
+  emit(ja_add_i(25, 24, 4))
+  emit(ja_mov(26, 4))
+  emit(ja_cmp_r(25, 26))
+  emit(ja_csel_x(25, 25, 26, 11))
+  emit(ja_ldr_w_o(8, 20, 0x10))
+  emit(ja_str_o(8, 31, 208))
+  emit(ja_lsr_i(9, 7, 20))
+  emit(ja_and_1(9, 9))
+  emit(ja_str_o(9, 31, 192))
+  emit(ja_lsr_i(10, 8, 5))
+  emit(ja_and_1(10, 10))
+  emit(ja_str_o(10, 31, 200))
+  emit(ja_ldr_w_o(9, 20, 0x04))
+  emit(ja_str_o(9, 31, 216))
+  emit(ja_ldr_w_o(27, 20, 0x0C))
+  emit(ja_lsr_i(27, 27, 8))
+  emit(ja_movz(11, 70, 0))
+  emit(ja_movz(12, 74, 0))
+  emit(ja_cmp_i(10, 0))
+  emit(ja_csel_x(11, 11, 12, 0))
+  emit(ja_mul(28, 27, 11))
+  emit(ja_add_i(9, 20, 0x28))
+  emit(ja_ldr_q(24, 9, 0))
+  emit(ja_ldr_q(25, 9, 16))
+  emit(ja_movi_16b(26, 0x0F))
+
+  lbl_bind(l_row)
+  emit(ja_cmp_r(24, 25))
+  emit_bcond(10, l_dn)
+  emit(ja_movi_16b(20, 0))
+  emit(ja_movi_16b(21, 0))
+  emit(ja_add_i(29, 20, 0x48))
+  emit(ja_mul(9, 24, 28))
+  emit(ja_add_r(29, 29, 9))
+  emit(ja_movz(9, 0, 0))
+  emit(ja_str_o(9, 31, 224))
+
+  lbl_bind(l_blk)
+  emit(ja_ldr_o(9, 31, 224))
+  emit(ja_cmp_r(9, 27))
+  emit_bcond(10, l_esc)
+  emit(ja_prfm_pldl1keep(29))
+  emit(ja_ldr_o(10, 31, 200))
+  emit(ja_str_o(31, 31, 160))
+  emit(ja_str_o(31, 31, 168))
+  emit(ja_str_o(31, 31, 176))
+  emit(ja_str_o(31, 31, 184))
+  emit_cbnz(10, l_ld64)
+  emit(ja_ldr_w_o(9, 29, 64))
+  emit_b(l_scok)
+  lbl_bind(l_ld64)
+  emit(ja_ldr_o(9, 29, 64))
+  lbl_bind(l_scok)
+  emit(ja_movz(8, 0, 0))
+
+  lbl_bind(l_ck)
+  emit(ja_cmp_i(8, 4))
+  emit_bcond(10, l_bd)
+  emit(ja_lsl_i(11, 8, 4))
+  emit_j2_decode_16b(29, 11)
+  emit(ja_ldr_o(11, 31, 224))
+  emit(ja_lsl_i(12, 11, 7))
+  emit(ja_lsl_i(13, 8, 5))
+  emit(ja_add_r(12, 12, 13))
+  emit(ja_lsl_i(13, 11, 5))
+  emit(ja_lsl_i(14, 8, 3))
+  emit(ja_add_r(13, 13, 14))
+  emit(ja_add_r(14, 21, 12))
+  emit_load_u64(15, 0x8000)
+  emit(ja_add_r(17, 21, 15))
+  emit(ja_add_r(17, 17, 13))
+  emit(ja_ldr_o(16, 31, 200))
+  emit(ja_ldr_o(13, 31, 192))
+  emit(ja_movz(10, 0, 0))
+  emit_cbnz(16, l_m16)
+
+  # sub32 token loop
+  emit(ja_lsl_i(11, 8, 3))
+  emit(ja_lsrv(4, 9, 11))
+  emit(ja_and_15(4, 4))
+  emit(ja_add_i(11, 11, 4))
+  emit(ja_lsrv(5, 9, 11))
+  emit(ja_and_15(5, 5))
+  emit(ja_scvtf_sw(18, 4))
+  emit(ja_scvtf_sw(19, 5))
+  emit_cbz(13, l_m32v)
+  lbl_bind(l_m32)
+  emit(ja_cmp_r(10, 23))
+  emit_bcond(10, l_ckn)
+  emit(ja_ldr_q(9, 14, 0))
+  emit(ja_ldr_q(11, 14, 16))
+  emit(ja_add_i_lsl12(15, 14, 4))
+  emit(ja_ldr_q(10, 15, 0))
+  emit(ja_ldr_q(27, 15, 16))
+  emit(ja_ldr_s_o(28, 17, 0))
+  emit(ja_ldr_s_o(29, 17, 4))
+  emit(ja_movi_16b(7, 0))
+  emit(ja_movi_16b(8, 0))
+  emit(ja_sdot_4s(7, 3, 9))
+  emit(ja_sdot_4s(7, 4, 10))
+  emit(ja_sdot_4s(8, 5, 11))
+  emit(ja_sdot_4s(8, 6, 27))
+  emit(ja_addv_4s(7, 7))
+  emit(ja_addv_4s(8, 8))
+  emit(ja_fmov_ws(15, 7))
+  emit(ja_scvtf_sw(30, 15))
+  emit(ja_fmul_s(30, 30, 18))
+  emit(ja_fmul_s(30, 30, 28))
+  emit(ja_fmov_ws(15, 8))
+  emit(ja_scvtf_sw(31, 15))
+  emit(ja_fmul_s(31, 31, 19))
+  emit(ja_fmul_s(31, 31, 29))
+  emit(ja_fadd_s(30, 30, 31))
+  emit(ja_add_i(15, 31, 160))
+  emit(ja_lsl_i(12, 10, 2))
+  emit(ja_ldr_s_r(31, 15, 12))
+  emit(ja_fadd_s(31, 31, 30))
+  emit(ja_str_s_r(31, 15, 12))
+  emit(ja_add_i_lsl12(14, 14, 9))
+  emit(ja_add_i_lsl12(17, 17, 9))
+  emit(ja_add_i(10, 10, 1))
+  emit_b(l_m32)
+
+  lbl_bind(l_m32v)
+  emit(ja_cmp_r(10, 23))
+  emit_bcond(10, l_ckn)
+  emit(ja_ldr_q(9, 14, 0))
+  emit(ja_ldr_q(11, 14, 16))
+  emit(ja_add_i_lsl12(15, 14, 4))
+  emit(ja_ldr_q(10, 15, 0))
+  emit(ja_ldr_q(27, 15, 16))
+  emit(ja_ldr_s_o(28, 17, 0))
+  emit(ja_ldr_s_o(29, 17, 4))
+  emit(ja_smull_8h(7, 3, 9))
+  emit(ja_smull2_8h(30, 3, 9))
+  emit(ja_saddlp_4s(7, 7))
+  emit(ja_saddlp_4s(30, 30))
+  emit(ja_addp_4s(7, 7, 30))
+  emit(ja_smull_8h(30, 4, 10))
+  emit(ja_smull2_8h(31, 4, 10))
+  emit(ja_saddlp_4s(30, 30))
+  emit(ja_saddlp_4s(31, 31))
+  emit(ja_addp_4s(30, 30, 31))
+  emit(ja_add4s(7, 7, 30))
+  emit(ja_smull_8h(8, 5, 11))
+  emit(ja_smull2_8h(30, 5, 11))
+  emit(ja_saddlp_4s(8, 8))
+  emit(ja_saddlp_4s(30, 30))
+  emit(ja_addp_4s(8, 8, 30))
+  emit(ja_smull_8h(30, 6, 27))
+  emit(ja_smull2_8h(31, 6, 27))
+  emit(ja_saddlp_4s(30, 30))
+  emit(ja_saddlp_4s(31, 31))
+  emit(ja_addp_4s(30, 30, 31))
+  emit(ja_add4s(8, 8, 30))
+  emit(ja_addv_4s(7, 7))
+  emit(ja_addv_4s(8, 8))
+  emit(ja_fmov_ws(15, 7))
+  emit(ja_scvtf_sw(30, 15))
+  emit(ja_fmul_s(30, 30, 18))
+  emit(ja_fmul_s(30, 30, 28))
+  emit(ja_fmov_ws(15, 8))
+  emit(ja_scvtf_sw(31, 15))
+  emit(ja_fmul_s(31, 31, 19))
+  emit(ja_fmul_s(31, 31, 29))
+  emit(ja_fadd_s(30, 30, 31))
+  emit(ja_add_i(15, 31, 160))
+  emit(ja_lsl_i(12, 10, 2))
+  emit(ja_ldr_s_r(31, 15, 12))
+  emit(ja_fadd_s(31, 31, 30))
+  emit(ja_str_s_r(31, 15, 12))
+  emit(ja_add_i_lsl12(14, 14, 9))
+  emit(ja_add_i_lsl12(17, 17, 9))
+  emit(ja_add_i(10, 10, 1))
+  emit_b(l_m32v)
+
+  # sub16 token loop
+  lbl_bind(l_m16)
+  emit(ja_lsl_i(11, 8, 4))
+  emit(ja_lsrv(4, 9, 11))
+  emit(ja_and_15(4, 4))
+  emit(ja_add_i(11, 11, 4))
+  emit(ja_lsrv(5, 9, 11))
+  emit(ja_and_15(5, 5))
+  emit(ja_add_i(11, 11, 4))
+  emit(ja_lsrv(6, 9, 11))
+  emit(ja_and_15(6, 6))
+  emit(ja_add_i(11, 11, 4))
+  emit(ja_lsrv(7, 9, 11))
+  emit(ja_and_15(7, 7))
+  lbl_bind(l_m16l)
+  emit(ja_cmp_r(10, 23))
+  emit_bcond(10, l_ckn)
+  emit(ja_ldr_q(9, 14, 0))
+  emit(ja_ldr_q(11, 14, 16))
+  emit(ja_add_i_lsl12(15, 14, 4))
+  emit(ja_ldr_q(10, 15, 0))
+  emit(ja_ldr_q(27, 15, 16))
+  emit(ja_ldr_s_o(28, 17, 0))
+  emit(ja_ldr_s_o(29, 17, 4))
+  emit_cbz(13, l_m16v)
+  emit(ja_movi_16b(7, 0))
+  emit(ja_movi_16b(8, 0))
+  emit(ja_sdot_4s(7, 3, 9))
+  emit(ja_sdot_4s(7, 4, 10))
+  emit(ja_sdot_4s(8, 5, 11))
+  emit(ja_sdot_4s(8, 6, 27))
+  emit_b(l_m16r)
+  lbl_bind(l_m16v)
+  emit(ja_smull_8h(7, 3, 9))
+  emit(ja_smull2_8h(30, 3, 9))
+  emit(ja_saddlp_4s(7, 7))
+  emit(ja_saddlp_4s(30, 30))
+  emit(ja_addp_4s(7, 7, 30))
+  emit(ja_smull_8h(30, 4, 10))
+  emit(ja_smull2_8h(31, 4, 10))
+  emit(ja_saddlp_4s(30, 30))
+  emit(ja_saddlp_4s(31, 31))
+  emit(ja_addp_4s(30, 30, 31))
+  emit(ja_add4s(7, 7, 30))
+  emit(ja_smull_8h(8, 5, 11))
+  emit(ja_smull2_8h(30, 5, 11))
+  emit(ja_saddlp_4s(8, 8))
+  emit(ja_saddlp_4s(30, 30))
+  emit(ja_addp_4s(8, 8, 30))
+  emit(ja_smull_8h(30, 6, 27))
+  emit(ja_smull2_8h(31, 6, 27))
+  emit(ja_saddlp_4s(30, 30))
+  emit(ja_saddlp_4s(31, 31))
+  emit(ja_addp_4s(30, 30, 31))
+  emit(ja_add4s(8, 8, 30))
+  lbl_bind(l_m16r)
+  emit(ja_addp_4s(7, 7, 7))
+  emit(ja_addp_4s(8, 8, 8))
+  emit(ja_umov_w_s(15, 7, 0))
+  emit(ja_umov_w_s(16, 7, 1))
+  emit(ja_mul(15, 15, 4))
+  emit(ja_mul(16, 16, 5))
+  emit(ja_add_r(15, 15, 16))
+  emit(ja_scvtf_sw(30, 15))
+  emit(ja_fmul_s(30, 30, 28))
+  emit(ja_umov_w_s(15, 8, 0))
+  emit(ja_umov_w_s(16, 8, 1))
+  emit(ja_mul(15, 15, 6))
+  emit(ja_mul(16, 16, 7))
+  emit(ja_add_r(15, 15, 16))
+  emit(ja_scvtf_sw(31, 15))
+  emit(ja_fmul_s(31, 31, 29))
+  emit(ja_fadd_s(30, 30, 31))
+  emit(ja_add_i(15, 31, 160))
+  emit(ja_lsl_i(12, 10, 2))
+  emit(ja_ldr_s_r(31, 15, 12))
+  emit(ja_fadd_s(31, 31, 30))
+  emit(ja_str_s_r(31, 15, 12))
+  emit(ja_add_i_lsl12(14, 14, 9))
+  emit(ja_add_i_lsl12(17, 17, 9))
+  emit(ja_add_i(10, 10, 1))
+  emit_b(l_m16l)
+  lbl_bind(l_ckn)
+  emit(ja_add_i(8, 8, 1))
+  emit_b(l_ck)
+
+  lbl_bind(l_bd)
+  emit(ja_ldr_o(10, 31, 200))
+  emit_cbnz(10, l_bd16)
+  emit(ja_ldrh_o(9, 29, 68))
+  emit(ja_add_i(29, 29, 70))
+  emit_b(l_bda)
+  lbl_bind(l_bd16)
+  emit(ja_ldrh_o(9, 29, 72))
+  emit(ja_add_i(29, 29, 74))
+  lbl_bind(l_bda)
+  emit(ja_fmov_sw(30, 9))
+  emit(ja_fcvts_h(30, 30))
+  emit(ja_dup_4s_s0(30, 30))
+  emit(ja_ldr_q(31, 31, 160))
+  emit(ja_fmla_4s(20, 31, 30))
+  emit(ja_ldr_q(31, 31, 176))
+  emit(ja_fmla_4s(21, 31, 30))
+  emit(ja_ldr_o(9, 31, 224))
+  emit(ja_add_i(9, 9, 1))
+  emit(ja_str_o(9, 31, 224))
+  emit_b(l_blk)
+
+  lbl_bind(l_esc)
+  emit(ja_ins_s_s(16, 20, 0, 0))
+  emit(ja_ins_s_s(17, 20, 0, 1))
+  emit(ja_ins_s_s(18, 20, 0, 2))
+  emit(ja_ins_s_s(19, 20, 0, 3))
+  emit(ja_ins_s_s(20, 21, 0, 0))
+  emit(ja_ins_s_s(22, 21, 0, 2))
+  emit(ja_ins_s_s(23, 21, 0, 3))
+  emit(ja_ins_s_s(21, 21, 0, 1))
+  emit(ja_ldr_o(8, 31, 208))
+  emit(ja_lsr_i(9, 8, 4))
+  emit(ja_and_1(9, 9))
+  emit_cbz(9, l_st)
+  emit(ja_ldr_w_o(10, 20, 0x08))
+  emit(ja_mul(11, 10, 28))
+  emit(ja_add_i(11, 11, 7))
+  emit(ja_and_not7(11, 11))
+  emit(ja_add_i(12, 20, 0x48))
+  emit(ja_add_r(12, 12, 11))
+  emit(ja_add_i(13, 10, 1))
+  emit(ja_lsl_i(13, 13, 2))
+  emit(ja_add_i(13, 13, 7))
+  emit(ja_and_not7(13, 13))
+  emit(ja_add_r(13, 12, 13))
+  emit(ja_ldr_o(14, 31, 216))
+  emit(ja_ldr_w_o(15, 20, 0x1C))
+  emit(ja_lsl_i(17, 24, 2))
+  emit(ja_ldr_w_r(4, 12, 17))
+  emit(ja_add_i(17, 17, 4))
+  emit(ja_ldr_w_r(5, 12, 17))
+  emit(ja_cmp_r(5, 15))
+  emit(ja_csel_w(5, 5, 15, 9))
+  lbl_bind(l_el)
+  emit(ja_cmp_r(4, 5))
+  emit_bcond(10, l_st)
+  emit(ja_lsl_i(6, 4, 2))
+  emit(ja_add_r(6, 13, 6))
+  emit(ja_ldrh_o(7, 6, 0))
+  emit(ja_cmp_r(7, 14))
+  emit_bcond(10, l_st)
+  emit(ja_ldrh_o(9, 6, 2))
+  emit(ja_fmov_sw(30, 9))
+  emit(ja_fcvts_h(30, 30))
+  mm = 0
+  while mm < 8
+    l_esk = lbl_new()
+    emit(ja_cmp_i(23, mm))
+    emit_bcond(13, l_esk)
+    emit(ja_movz(10, mm, 0))
+    emit(ja_mul(10, 10, 14))
+    emit(ja_add_r(10, 10, 7))
+    emit(ja_lsl_i(10, 10, 2))
+    emit(ja_ldr_s_r(31, 22, 10))
+    emit(ja_fmul_s(31, 31, 30))
+    emit(ja_fadd_s(16 + mm, 16 + mm, 31))
+    lbl_bind(l_esk)
+    mm = mm + 1
+  end
+  emit(ja_add_i(4, 4, 1))
+  emit_b(l_el)
+
+  lbl_bind(l_st)
+  mm = 0
+  while mm < 8
+    l_sk = lbl_new()
+    emit(ja_cmp_i(23, mm))
+    emit_bcond(13, l_sk)
+    emit(ja_movz(10, mm, 0))
+    emit(ja_mul(10, 10, 26))
+    emit(ja_add_r(10, 10, 24))
+    emit(ja_lsl_i(10, 10, 2))
+    emit(ja_str_s_r(16 + mm, 19, 10))
+    lbl_bind(l_sk)
+    mm = mm + 1
+  end
+  emit(ja_add_i(24, 24, 1))
+  emit_b(l_row)
+
+  lbl_bind(l_dn)
+  emit(ja_ldr_q(8, 31, 96))
+  emit(ja_ldr_q(9, 31, 112))
+  emit(ja_ldr_q(10, 31, 128))
+  emit(ja_ldr_q(11, 31, 144))
+  emit(ja_ldp_x(29, 30, 31, 80))
+  emit(ja_ldp_x(27, 28, 31, 64))
+  emit(ja_ldp_x(25, 26, 31, 48))
+  emit(ja_ldp_x(23, 24, 31, 32))
+  emit(ja_ldp_x(21, 22, 31, 16))
+  emit(ja_ldp_x(19, 20, 31, 0))
+  emit(ja_add_i(31, 31, 240))
+  emit(0xD65F03C0)
+  return 0
+end
+
+fn emit_jtq2_vq2d_gemm_run()
+  l_p = lbl_new()
+  l_go = lbl_new()
+  lbl_bind(st[83])
+  emit(ja_sub_i(31, 31, 80))
+  emit(ja_stp_x(19, 20, 31, 0))
+  emit(ja_stp_x(21, 22, 31, 16))
+  emit(ja_stp_x(23, 24, 31, 32))
+  emit(ja_stp_x(25, 26, 31, 48))
+  emit(ja_stp_x(27, 30, 31, 64))
+  emit(ja_mov(19, 0))
+  emit(ja_mov(20, 1))
+  emit(ja_mov(21, 2))
+  emit(ja_mov(22, 3))
+  emit(ja_mov(23, 4))
+  emit(ja_mov(24, 5))
+  emit(ja_mov(25, 6))
+  emit(ja_movz(0, 0, 0))
+  emit_load_u64(1, 0x49000)
+  emit(ja_movz(2, 3, 0))
+  emit(ja_movz(3, 0x22, 0))
+  emit_load_i64(4, 0 - 1)
+  emit(ja_movz(5, 0, 0))
+  emit(ja_movz(8, 222, 0))
+  emit(0xD4000001)
+  emit(ja_cmp_i(0, 0))
+  emit_bcond(11, st[28])
+  emit(ja_mov(26, 0))
+  emit_load_u64(9, 0x48000)
+  emit(ja_add_r(9, 26, 9))
+  emit(ja_str_o(22, 9, 0))
+  emit(ja_movz(27, 0, 0))
+  lbl_bind(l_p)
+  emit(ja_cmp_r(27, 22))
+  emit_bcond(10, l_go)
+  emit(ja_mul(9, 27, 24))
+  emit(ja_lsl_i(9, 9, 2))
+  emit(ja_add_r(0, 21, 9))
+  emit(ja_mov(1, 20))
+  emit_load_u64(10, 0x9000)
+  emit(ja_mul(10, 27, 10))
+  emit(ja_add_r(2, 26, 10))
+  emit_load_u64(11, 0x8000)
+  emit(ja_add_r(3, 2, 11))
+  emit(ja_mov(4, 24))
+  emit(ja_ldr_w_o(5, 20, 0x0C))
+  emit_bl(st[80])
+  emit(ja_add_i(27, 27, 1))
+  emit_b(l_p)
+  lbl_bind(l_go)
+  emit(ja_mov(0, 19))
+  emit(ja_mov(1, 20))
+  emit(ja_mov(2, 26))
+  emit(ja_mov(3, 21))
+  emit(ja_mov(4, 23))
+  emit(ja_mov(5, 24))
+  emit(ja_mov(6, 25))
+  emit(ja_movz(7, 8, 0))
+  emit(ja_movz(8, 32, 0))
+  emit_bl(st[79])
+  emit(ja_mov(0, 26))
+  emit_load_u64(1, 0x49000)
+  emit(ja_movz(8, 215, 0))
+  emit(0xD4000001)
+  emit(ja_ldp_x(27, 30, 31, 64))
+  emit(ja_ldp_x(25, 26, 31, 48))
+  emit(ja_ldp_x(23, 24, 31, 32))
+  emit(ja_ldp_x(21, 22, 31, 16))
+  emit(ja_ldp_x(19, 20, 31, 0))
+  emit(ja_add_i(31, 31, 80))
+  emit(0xD65F03C0)
+  return 0
+end
+
+fn emit_jtq2_pool_run()
+  l_dyn = lbl_new()
+  l_grab = lbl_new()
+  l_loop = lbl_new()
+  l_gm = lbl_new()
+  l_clrex = lbl_new()
+  l_wloop = lbl_new()
+  l_wspin = lbl_new()
+  l_wwait = lbl_new()
+  l_wrun = lbl_new()
+  l_wrk = lbl_new()
+  l_empty = lbl_new()
+  l_have = lbl_new()
+  l_noprep = lbl_new()
+  l_sgl = lbl_new()
+  l_k_ok = lbl_new()
+  l_fill = lbl_new()
+  l_sp_i = lbl_new()
+  l_spawn = lbl_new()
+  l_wake = lbl_new()
+  l_next = lbl_new()
+  l_par = lbl_new()
+  l_join = lbl_new()
+  l_spin = lbl_new()
+  l_wait = lbl_new()
+  l_jd = lbl_new()
+  l_ret = lbl_new()
+
+  # Worker tile-stealing function: x14 = slot ptr
+  lbl_bind(l_dyn)
+  emit(ja_sub_i(31, 31, 80))
+  emit(ja_stp_x(19, 20, 31, 0))
+  emit(ja_stp_x(21, 22, 31, 16))
+  emit(ja_stp_x(23, 24, 31, 32))
+  emit(ja_stp_x(25, 26, 31, 48))
+  emit(ja_stp_x(27, 30, 31, 64))
+  emit(ja_mov(19, 14))
+  emit(ja_ldr_o(20, 19, 0x40))
+  emit(ja_add_i(20, 20, 0x48))
+  emit(ja_ldr_o(21, 19, 0x58))
+  emit(ja_ldr_o(24, 19, 0x50))
+  emit(ja_add_i(22, 21, 3))
+  emit(ja_lsr_i(22, 22, 2))
+  emit(ja_movz(25, 16, 0))
+  emit(ja_cmp_i(22, 128))
+  emit_bcond(10, l_grab)
+  emit(ja_movz(25, 4, 0))
+  emit(ja_cmp_i(22, 32))
+  emit_bcond(10, l_grab)
+  emit(ja_movz(25, 1, 0))
+  lbl_bind(l_grab)
+  emit(ja_ldaxr_x(9, 20))
+  emit_cbz(9, l_clrex)
+  emit(ja_cmp_r(9, 25))
+  emit(ja_sub_r(10, 9, 25))
+  emit(ja_csel_x(10, 10, 31, 12))
+  emit(ja_stlxr_w(11, 10, 20))
+  emit_cbnz(11, l_grab)
+  emit(ja_sub_r(26, 22, 9))
+  emit(ja_sub_r(27, 22, 10))
+  lbl_bind(l_loop)
+  emit(ja_cmp_r(26, 27))
+  emit_bcond(10, l_grab)
+  emit(ja_ldr_o(0, 19, 0x00))
+  emit(ja_ldr_o(1, 19, 0x08))
+  emit(ja_ldr_o(2, 19, 0x10))
+  emit(ja_ldr_o(3, 19, 0x18))
+  emit(ja_mov(4, 21))
+  emit(ja_mov(5, 26))
+  emit(ja_ldr_o(6, 19, 0x80))
+  emit(ja_ldr_o(7, 19, 0x70))
+  emit(ja_cmp_i(24, 32))
+  emit_bcond(0, l_gm)
+  emit_bl(st[81])
+  emit(ja_add_i(26, 26, 1))
+  emit_b(l_loop)
+  lbl_bind(l_gm)
+  emit_bl(st[82])
+  emit(ja_add_i(26, 26, 1))
+  emit_b(l_loop)
+  lbl_bind(l_clrex)
+  emit(0xD5033F5F)
+  emit(ja_ldp_x(27, 30, 31, 64))
+  emit(ja_ldp_x(25, 26, 31, 48))
+  emit(ja_ldp_x(23, 24, 31, 32))
+  emit(ja_ldp_x(21, 22, 31, 16))
+  emit(ja_ldp_x(19, 20, 31, 0))
+  emit(ja_add_i(31, 31, 80))
+  emit(0xD65F03C0)
+
+  # Persistent clone worker thread: x14 = slot ptr
+  lbl_bind(l_wrk)
+  emit(ja_mov(23, 14))
+  emit(ja_movz(25, 0, 0))
+  lbl_bind(l_wloop)
+  emit(ja_add_i(2, 23, 0x28))
+  emit(ja_ldar_w(1, 2))
+  emit(ja_cmp_r(1, 25))
+  emit_bcond(1, l_wrun)
+  emit(ja_ldr_o(12, 23, 0x78))
+  emit_cbz(12, l_wwait)
+  lbl_bind(l_wspin)
+  emit(ja_add_i(2, 23, 0x28))
+  emit(ja_ldar_w(1, 2))
+  emit(ja_cmp_r(1, 25))
+  emit_bcond(1, l_wrun)
+  emit(0xD503203F)
+  emit(ja_sub_i(12, 12, 1))
+  emit_cbnz(12, l_wspin)
+  lbl_bind(l_wwait)
+  emit(ja_add_i(2, 23, 0x30))
+  emit(ja_movz(9, 1, 0))
+  emit(ja_stlr_w(9, 2))
+  emit(ja_add_i(2, 23, 0x28))
+  emit(ja_ldar_w(1, 2))
+  emit(ja_cmp_r(1, 25))
+  emit_bcond(1, l_wrun)
+  emit(ja_mov(0, 2))
+  emit(ja_mov(2, 1))
+  emit(ja_movz(1, 128, 0))
+  emit(ja_movz(3, 0, 0))
+  emit(ja_movz(4, 0, 0))
+  emit(ja_movz(5, 0, 0))
+  emit(ja_movz(8, 98, 0))
+  emit(0xD4000001)
+  emit_b(l_wwait)
+  lbl_bind(l_wrun)
+  emit(ja_add_i(2, 23, 0x30))
+  emit(ja_stlr_w(31, 2))
+  emit(ja_mov(25, 1))
+  emit(ja_mov(14, 23))
+  emit_bl(l_dyn)
+  emit(ja_add_i(2, 23, 0x2C))
+  emit(ja_stlr_w(25, 2))
+  emit(ja_add_i(2, 23, 0x38))
+  emit(ja_ldar_w(9, 2))
+  emit_cbz(9, l_wloop)
+  emit(ja_add_i(0, 23, 0x2C))
+  emit(ja_movz(1, 129, 0))
+  emit(ja_movz(2, 1, 0))
+  emit(ja_movz(3, 0, 0))
+  emit(ja_movz(4, 0, 0))
+  emit(ja_movz(5, 0, 0))
+  emit(ja_movz(8, 98, 0))
+  emit(0xD4000001)
+  emit_b(l_wloop)
+
+  # Entry point: x0=out, x1=w_ptr, x2=act/buf, x3=orig_x, x4=rows, x5=cols, x6=j_bbytes, x7=nt, x8=mode(31|32)
+  lbl_bind(st[79])
+  emit_cbz(4, l_empty)
+  emit(ja_sub_i(31, 31, 160))
+  emit(ja_stp_x(24, 25, 31, 0))
+  emit(ja_stp_x(26, 27, 31, 16))
+  emit(ja_stp_x(29, 30, 31, 32))
+  emit(ja_stp_x(19, 20, 31, 48))
+  emit(ja_stp_x(21, 22, 31, 64))
+  emit(ja_stp_x(23, 28, 31, 80))
+  emit(ja_mov(19, 0))
+  emit(ja_mov(20, 1))
+  emit(ja_mov(21, 2))
+  emit(ja_mov(22, 3))
+  emit(ja_mov(23, 4))
+  emit(ja_mov(25, 7))
+  emit(ja_stp_x(5, 6, 31, 96))
+  emit(ja_str_o(8, 31, 112))
+  emit(ja_str_o(21, 31, 120))
+  emit(ja_ldr_o(24, 28, 64))
+  emit_cbnz(24, l_have)
+  emit(ja_movz(0, 0, 0))
+  emit_load_u64(1, 196608)
+  emit(ja_movz(2, 3, 0))
+  emit(ja_movz(3, 0x22, 0))
+  emit_load_i64(4, 0 - 1)
+  emit(ja_movz(5, 0, 0))
+  emit(ja_movz(8, 222, 0))
+  emit(0xD4000001)
+  emit(ja_cmp_i(0, 0))
+  emit_bcond(11, st[28])
+  emit(ja_mov(24, 0))
+  emit(ja_str_o(24, 28, 64))
+  lbl_bind(l_have)
+  emit(ja_ldp_x(5, 6, 31, 96))
+  emit(ja_ldr_o(8, 31, 112))
+  emit(ja_cmp_i(8, 31))
+  emit_bcond(1, l_noprep)
+  emit(ja_str_o(21, 31, 120))
+  emit(ja_mov(0, 21))
+  emit(ja_mov(1, 20))
+  emit_load_u64(10, 0x20000)
+  emit(ja_add_r(2, 24, 10))
+  emit_load_u64(10, 0x28000)
+  emit(ja_add_r(3, 24, 10))
+  emit(ja_mov(4, 5))
+  emit(ja_ldr_w_o(5, 20, 0x0C))
+  emit_bl(st[80])
+  emit_load_u64(10, 0x20000)
+  emit(ja_add_r(21, 24, 10))
+  emit_load_u64(10, 0x28000)
+  emit(ja_add_r(22, 24, 10))
+  emit(ja_ldp_x(5, 6, 31, 96))
+  emit(ja_ldr_o(8, 31, 112))
+  lbl_bind(l_noprep)
+  emit(ja_cmp_i(25, 2))
+  emit_bcond(11, l_sgl)
+  emit(ja_cmp_i(23, 8))
+  emit_bcond(11, l_sgl)
+  emit_load_u64(11, 1048576)
+  emit(ja_cmp_r(6, 11))
+  emit_bcond(11, l_sgl)
+  emit(ja_cmp_i(25, 8))
+  emit_bcond(13, l_k_ok)
+  emit(ja_movz(25, 8, 0))
+  lbl_bind(l_k_ok)
+  emit(ja_add_i(10, 23, 3))
+  emit(ja_lsr_i(10, 10, 2))
+  emit(ja_str_o(10, 24, 0x48))
+  emit(ja_ldr_o(15, 31, 120))
+  emit(ja_movz(26, 0, 0))
+  lbl_bind(l_fill)
+  emit(ja_cmp_r(26, 25))
+  emit_bcond(10, l_sp_i)
+  emit(ja_lsl_i(11, 26, 14))
+  emit(ja_add_r(27, 24, 11))
+  emit(ja_str_o(19, 27, 0x00))
+  emit(ja_str_o(20, 27, 0x08))
+  emit(ja_str_o(21, 27, 0x10))
+  emit(ja_str_o(22, 27, 0x18))
+  emit(ja_add_i(14, 31, 0))
+  emit(ja_str_o(14, 27, 0x20))
+  emit(ja_str_o(24, 27, 0x40))
+  emit(ja_str_o(8, 27, 0x50))
+  emit(ja_str_o(23, 27, 0x58))
+  emit(ja_str_o(5, 27, 0x60))
+  emit(ja_str_o(6, 27, 0x68))
+  emit(ja_ldr_o(12, 28, 40))
+  emit(ja_str_o(12, 27, 0x70))
+  emit(ja_ldr_o(12, 28, 48))
+  emit(ja_str_o(12, 27, 0x78))
+  emit(ja_str_o(15, 27, 0x80))
+  emit(ja_add_i(26, 26, 1))
+  emit_b(l_fill)
+  lbl_bind(l_sp_i)
+  emit(ja_movz(26, 1, 0))
+  lbl_bind(l_spawn)
+  emit(ja_cmp_r(26, 25))
+  emit_bcond(10, l_par)
+  emit(ja_lsl_i(11, 26, 14))
+  emit(ja_add_r(27, 24, 11))
+  emit(ja_add_i(2, 27, 0x38))
+  emit(ja_stlr_w(31, 2))
+  emit(ja_add_i(2, 27, 0x28))
+  emit(ja_ldar_w(1, 2))
+  emit(ja_add_i(1, 1, 1))
+  emit(ja_stlr_w(1, 2))
+  emit(ja_add_i(12, 27, 0x34))
+  emit(ja_ldar_w(13, 12))
+  emit_cbnz(13, l_wake)
+  emit(ja_movz(13, 1, 0))
+  emit(ja_stlr_w(13, 12))
+  emit(ja_mov(14, 27))
+  emit(ja_movz(0, 0x0F00, 0))
+  emit(ja_movk(0, 0x0005, 1))
+  emit(ja_movz(1, 0x3FF0, 0))
+  emit(ja_add_r(1, 27, 1))
+  emit(ja_movz(2, 0, 0))
+  emit(ja_movz(3, 0, 0))
+  emit(ja_movz(4, 0, 0))
+  emit(ja_movz(8, 220, 0))
+  emit(0xD4000001)
+  emit_cbz(0, l_wrk)
+  emit(ja_cmp_i(0, 0))
+  emit_bcond(10, l_next)
+  emit(ja_add_i(12, 27, 0x34))
+  emit(ja_stlr_w(31, 12))
+  emit(ja_mov(14, 27))
+  emit_bl(l_dyn)
+  emit(ja_add_i(2, 27, 0x28))
+  emit(ja_ldar_w(1, 2))
+  emit(ja_add_i(2, 27, 0x2C))
+  emit(ja_stlr_w(1, 2))
+  emit_b(l_next)
+  lbl_bind(l_wake)
+  emit(ja_add_i(12, 27, 0x30))
+  emit(ja_ldar_w(13, 12))
+  emit_cbz(13, l_next)
+  emit(ja_add_i(0, 27, 0x28))
+  emit(ja_movz(1, 129, 0))
+  emit(ja_movz(2, 1, 0))
+  emit(ja_movz(3, 0, 0))
+  emit(ja_movz(4, 0, 0))
+  emit(ja_movz(5, 0, 0))
+  emit(ja_movz(8, 98, 0))
+  emit(0xD4000001)
+  lbl_bind(l_next)
+  emit(ja_add_i(26, 26, 1))
+  emit_b(l_spawn)
+  lbl_bind(l_par)
+  emit(ja_mov(14, 24))
+  emit_bl(l_dyn)
+  emit(ja_movz(26, 1, 0))
+  lbl_bind(l_join)
+  emit(ja_cmp_r(26, 25))
+  emit_bcond(10, l_ret)
+  emit(ja_lsl_i(11, 26, 14))
+  emit(ja_add_r(27, 24, 11))
+  emit(ja_add_i(2, 27, 0x28))
+  emit(ja_ldar_w(13, 2))
+  emit(ja_ldr_o(12, 27, 0x78))
+  emit_cbz(12, l_wait)
+  lbl_bind(l_spin)
+  emit(ja_add_i(2, 27, 0x2C))
+  emit(ja_ldar_w(1, 2))
+  emit(ja_cmp_r(1, 13))
+  emit_bcond(0, l_jd)
+  emit(0xD503203F)
+  emit(ja_sub_i(12, 12, 1))
+  emit_cbnz(12, l_spin)
+  lbl_bind(l_wait)
+  emit(ja_add_i(2, 27, 0x38))
+  emit(ja_movz(9, 1, 0))
+  emit(ja_stlr_w(9, 2))
+  emit(ja_add_i(2, 27, 0x2C))
+  emit(ja_ldar_w(1, 2))
+  emit(ja_cmp_r(1, 13))
+  emit_bcond(0, l_jd)
+  emit(ja_mov(0, 2))
+  emit(ja_mov(2, 1))
+  emit(ja_movz(1, 128, 0))
+  emit(ja_movz(3, 0, 0))
+  emit(ja_movz(4, 0, 0))
+  emit(ja_movz(5, 0, 0))
+  emit(ja_movz(8, 98, 0))
+  emit(0xD4000001)
+  emit_b(l_wait)
+  lbl_bind(l_jd)
+  emit(ja_add_i(26, 26, 1))
+  emit_b(l_join)
+  lbl_bind(l_sgl)
+  emit(ja_ldr_o(15, 31, 120))
+  emit(ja_ldr_o(12, 28, 40))
+  emit(ja_sub_i(31, 31, 160))
+  emit(ja_str_o(19, 31, 0x00))
+  emit(ja_str_o(20, 31, 0x08))
+  emit(ja_str_o(21, 31, 0x10))
+  emit(ja_str_o(22, 31, 0x18))
+  emit(ja_add_i(14, 31, 0))
+  emit(ja_str_o(14, 31, 0x40))
+  emit(ja_add_i(10, 23, 3))
+  emit(ja_lsr_i(10, 10, 2))
+  emit(ja_str_o(10, 31, 0x48))
+  emit(ja_str_o(8, 31, 0x50))
+  emit(ja_str_o(23, 31, 0x58))
+  emit(ja_str_o(5, 31, 0x60))
+  emit(ja_str_o(6, 31, 0x68))
+  emit(ja_str_o(12, 31, 0x70))
+  emit(ja_str_o(15, 31, 0x80))
+  emit_bl(l_dyn)
+  emit(ja_add_i(31, 31, 160))
+  lbl_bind(l_ret)
+  emit(ja_mov(4, 23))
+  emit(ja_ldp_x(23, 28, 31, 80))
+  emit(ja_ldp_x(21, 22, 31, 64))
+  emit(ja_ldp_x(19, 20, 31, 48))
+  emit(ja_ldp_x(29, 30, 31, 32))
+  emit(ja_ldp_x(26, 27, 31, 16))
+  emit(ja_ldp_x(24, 25, 31, 0))
+  emit(ja_add_i(31, 31, 160))
+  lbl_bind(l_empty)
+  emit(0xD65F03C0)
+  return 0
+end
+
+fn emit_jtq2_helpers()
+  if st[78] == 0
+    return 0
+  end
+  emit_jtq2_vq2d_prep()
+  emit_jtq2_vq2d_4tile()
+  emit_jtq2_vq2d_gemm_4tile()
+  emit_jtq2_vq2d_gemm_run()
+  emit_jtq2_pool_run()
+  return 0
+end
 fn is_space(c)
   if c == ' '
     return 1
@@ -2662,7 +4239,7 @@ end
 
 fn push_tok(tag, off, ln, val, line_no)
   n = st[4]
-  if n >= 65536
+  if n >= 131072
     fail(910)
     return 0
   end
@@ -3032,15 +4609,76 @@ fn tk_is_sym2(p, c1, c2)
   return 1
 end
 
-fn find_glob(off, ln)
+# ---------------- O(1) FNV-1a open-addressing symbol tables ----------------
+fn sym_hash(off, ln)
+  h = 2166136261
   i = 0
-  while i < st[8]
+  while i < ln
+    b = u8_read(pool, off + i)
+    h = ((h ^ b) * 16777619) & 0x7FFFFFFF
+    i = i + 1
+  end
+  return h
+end
+
+fn ht_reset_all()
+  # MAP_ANONYMOUS arenas start zero-filled; skip zeroing if already empty (single-shot CLI)
+  if st[8] == 0
+    if st[9] == 0
+      if st[10] == 0
+        if st[84] == 0
+          st[84] = 1
+          st[85] = 0 - 1
+          return 0
+        end
+      end
+    end
+  end
+  i = 0
+  while i < 8192
+    glob_ht[i] = 0
+    i = i + 1
+  end
+  i = 0
+  while i < 2048
+    arr_ht[i] = 0
+    i = i + 1
+  end
+  i = 0
+  while i < 2048
+    fn_ht[i] = 0
+    i = i + 1
+  end
+  i = 0
+  while i < 512
+    loc_ht[i] = 0
+    loc_ht_gen[i] = 0
+    i = i + 1
+  end
+  st[84] = 1
+  st[85] = 0 - 1
+  return 0
+end
+
+fn ht_ins_glob(idx, off, ln)
+  slot = sym_hash(off, ln) & 8191
+  while glob_ht[slot] != 0
+    slot = (slot + 1) & 8191
+  end
+  glob_ht[slot] = idx + 1
+  return 0
+end
+
+fn find_glob(off, ln)
+  slot = sym_hash(off, ln) & 8191
+  while glob_ht[slot] != 0
+    i = glob_ht[slot] - 1
     if glob_len[i] == ln
       if buf_eq(pool, pool, glob_off[i], off, ln) == 1
         return i
       end
     end
-    i = i + 1
+    slot = (slot + 1) & 8191
   end
   return 0 - 1
 end
@@ -3058,18 +4696,56 @@ fn add_glob(off, ln)
   glob_off[idx] = off
   glob_len[idx] = ln
   st[8] = idx + 1
+  ht_ins_glob(idx, off, ln)
   return idx
 end
 
-fn find_loc_in(base, cnt, off, ln)
+fn ht_ins_loc(base, li, off, ln)
+  gen = st[84]
+  slot = sym_hash(off, ln) & 511
+  while loc_ht_gen[slot] == gen
+    slot = (slot + 1) & 511
+  end
+  loc_ht_gen[slot] = gen
+  loc_ht[slot] = li + 1
+  return 0
+end
+
+fn ht_loc_sync(base, cnt)
+  if st[85] == base
+    return 0
+  end
+  gen = st[84] + 1
+  if gen > 1000000000
+    zi = 0
+    while zi < 512
+      loc_ht_gen[zi] = 0
+      zi = zi + 1
+    end
+    gen = 1
+  end
+  st[84] = gen
+  st[85] = base
   i = 0
   while i < cnt
+    ht_ins_loc(base, i, all_loc_off[base + i], all_loc_len[base + i])
+    i = i + 1
+  end
+  return 0
+end
+
+fn find_loc_in(base, cnt, off, ln)
+  ht_loc_sync(base, cnt)
+  gen = st[84]
+  slot = sym_hash(off, ln) & 511
+  while loc_ht_gen[slot] == gen
+    i = loc_ht[slot] - 1
     if all_loc_len[base + i] == ln
       if buf_eq(pool, pool, all_loc_off[base + i], off, ln) == 1
         return i
       end
     end
-    i = i + 1
+    slot = (slot + 1) & 511
   end
   return 0 - 1
 end
@@ -3080,7 +4756,7 @@ fn add_loc_to_cur(base, cnt_slot, off, ln)
   if ex >= 0
     return ex
   end
-  if st[11] >= 8192
+  if st[11] >= 16384
     fail(921)
     return 0
   end
@@ -3092,31 +4768,52 @@ fn add_loc_to_cur(base, cnt_slot, off, ln)
   all_loc_len[base + cnt] = ln
   fn_nloc[cnt_slot] = cnt + 1
   st[11] = st[11] + 1
+  ht_ins_loc(base, cnt, off, ln)
   return cnt
 end
 
+fn ht_ins_arr(idx, off, ln)
+  slot = sym_hash(off, ln) & 2047
+  while arr_ht[slot] != 0
+    slot = (slot + 1) & 2047
+  end
+  arr_ht[slot] = idx + 1
+  return 0
+end
+
 fn find_arr(off, ln)
-  i = 0
-  while i < st[9]
+  slot = sym_hash(off, ln) & 2047
+  while arr_ht[slot] != 0
+    i = arr_ht[slot] - 1
     if arr_len[i] == ln
       if buf_eq(pool, pool, arr_off[i], off, ln) == 1
         return i
       end
     end
-    i = i + 1
+    slot = (slot + 1) & 2047
   end
   return 0 - 1
 end
 
+fn ht_ins_fn(idx, off, ln)
+  slot = sym_hash(off, ln) & 2047
+  while fn_ht[slot] != 0
+    slot = (slot + 1) & 2047
+  end
+  fn_ht[slot] = idx + 1
+  return 0
+end
+
 fn find_fn(off, ln)
-  i = 0
-  while i < st[10]
+  slot = sym_hash(off, ln) & 2047
+  while fn_ht[slot] != 0
+    i = fn_ht[slot] - 1
     if fn_len[i] == ln
       if buf_eq(pool, pool, fn_off[i], off, ln) == 1
         return i
       end
     end
-    i = i + 1
+    slot = (slot + 1) & 2047
   end
   return 0 - 1
 end
@@ -3165,6 +4862,7 @@ fn add_arr(off, ln, kind, elem)
   arr_aoff[idx] = st[13]
   st[13] = align16(st[13] + nb)
   st[9] = idx + 1
+  ht_ins_arr(idx, off, ln)
   return idx
 end
 
@@ -3224,7 +4922,7 @@ fn prescan()
               return 0
             end
             fid = st[10]
-            if fid >= 512
+            if fid >= 1024
               fail(931)
               return 0
             end
@@ -3256,6 +4954,7 @@ fn prescan()
             end
             fn_np[fid] = np
             st[10] = fid + 1
+            ht_ins_fn(fid, fn_off[fid], fn_len[fid])
             in_f = 1
             cfn = fid
             depth = 1
@@ -4357,6 +6056,57 @@ fn parse_atom()
         emit_bcond(12, st[28])
         emit(ja_cmp_i(24, 8))
         emit_bcond(12, l_gm_un)
+        emit(ja_cmp_i(25, 100))
+        l_gm_notj2 = lbl_new()
+        emit_bcond(1, l_gm_notj2)
+        # JTQ2 v3 VQ2D batched GEMM (ttype == 100, m_tok in 1..8)
+        st[78] = 1
+        emit_arr_base(10, arr_aoff[im])
+        emit(ja_ldr_o(11, 10, 8))
+        emit(ja_ldr_o(1, 10, 16))
+        emit_cbz(1, st[28])
+        emit(ja_cmp_r(21, 11))
+        emit_bcond(12, st[28])
+        emit(ja_sub_r(11, 11, 21))
+        emit_load_u64(13, 0x48)
+        emit(ja_cmp_r(13, 11))
+        emit_bcond(12, st[28])
+        emit(ja_add_r(1, 1, 21))
+        emit(ja_ldr_w_o(16, 1, 0x10))
+        emit(ja_lsr_i(17, 16, 3))
+        emit(ja_and_1(17, 17))
+        emit_cbz(17, l_gm_un)
+        emit(ja_ldr_w_o(14, 1, 0x00))
+        emit(ja_cmp_r(22, 14))
+        emit_bcond(12, st[28])
+        emit(ja_ldr_w_o(14, 1, 0x04))
+        emit(ja_cmp_r(23, 14))
+        emit_bcond(1, st[28])
+        emit(ja_ldr_w_o(14, 1, 0x08))
+        emit(ja_cmp_r(14, 22))
+        emit_bcond(11, st[28])
+        emit(ja_ldr_w_o(15, 1, 0x0C))
+        emit_cbz(15, st[28])
+        emit(ja_and_ff(17, 15))
+        emit_cbnz(17, st[28])
+        emit(ja_cmp_r(15, 23))
+        emit_bcond(11, st[28])
+        emit_load_u64(17, 32768)
+        emit(ja_cmp_r(15, 17))
+        emit_bcond(12, st[28])
+        emit(ja_ldr_o(6, 1, 0x20))
+        emit(ja_sub_r(17, 11, 13))
+        emit(ja_cmp_r(6, 17))
+        emit_bcond(8, st[28])
+        emit_arr_base(0, arr_aoff[io])
+        emit_arr_base(2, arr_aoff[ix])
+        emit(ja_mov(3, 24))
+        emit(ja_mov(4, 22))
+        emit(ja_mov(5, 23))
+        emit_bl(st[83])
+        emit(ja_movz(0, 1, 0))
+        emit_b(l_gm_ex)
+        lbl_bind(l_gm_notj2)
         emit_sh_ttype_map(25, l_gm_ok, l_gm_un)
         lbl_bind(l_gm_ok)
         emit(ja_mov(25, 0))
@@ -5866,6 +7616,111 @@ fn parse_atom()
       end
       if str_eq(pool, off, ln, "iq3_xxs_matvec_mmap") == 1
         emit_mv_mmap_op(15, 255, 8, 98)
+        return 0
+      end
+      if str_eq(pool, off, ln, "jtq2_matvec_mmap") == 1
+        ot = expect_id()
+        expect_sym1(',')
+        mt = expect_id()
+        expect_sym1(',')
+        xt = expect_id()
+        expect_sym1(',')
+        parse_cond()
+        expect_sym1(',')
+        parse_cond()
+        expect_sym1(',')
+        parse_cond()
+        expect_sym1(',')
+        parse_cond()
+        expect_sym1(')')
+        io = find_arr(tok_off[ot], tok_len[ot])
+        im = find_arr(tok_off[mt], tok_len[mt])
+        ix = find_arr(tok_off[xt], tok_len[xt])
+        if io < 0
+          fail(957)
+          return 0
+        end
+        if im < 0
+          fail(957)
+          return 0
+        end
+        if ix < 0
+          fail(957)
+          return 0
+        end
+        if arr_kind[io] != 3
+          fail(957)
+          return 0
+        end
+        if arr_kind[im] != 0
+          fail(957)
+          return 0
+        end
+        if arr_kind[ix] != 3
+          fail(957)
+          return 0
+        end
+        st[78] = 1
+        emit_pop_as_i64(7)
+        emit_pop_as_i64(5)
+        emit_pop_as_i64(4)
+        emit_pop_as_i64(9)
+        emit(ja_cmp_i(4, 0))
+        emit_bcond(11, st[28])
+        emit(ja_cmp_i(5, 0))
+        emit_bcond(13, st[28])
+        emit(ja_cmp_i(9, 0))
+        emit_bcond(11, st[28])
+        emit_load_u64(10, arr_elem[io])
+        emit(ja_cmp_r(4, 10))
+        emit_bcond(12, st[28])
+        emit_load_u64(10, arr_elem[ix])
+        emit(ja_cmp_r(5, 10))
+        emit_bcond(12, st[28])
+        emit_arr_base(10, arr_aoff[im])
+        emit(ja_ldr_o(11, 10, 8))
+        emit(ja_ldr_o(12, 10, 16))
+        emit_cbz(12, st[28])
+        emit(ja_cmp_r(9, 11))
+        emit_bcond(12, st[28])
+        emit(ja_sub_r(11, 11, 9))
+        emit_load_u64(13, 0x48)
+        emit(ja_cmp_r(13, 11))
+        emit_bcond(12, st[28])
+        emit(ja_add_r(1, 12, 9))
+        emit(ja_ldr_w_o(14, 1, 0x00))
+        emit(ja_cmp_r(4, 14))
+        emit_bcond(12, st[28])
+        emit(ja_ldr_w_o(14, 1, 0x04))
+        emit(ja_cmp_r(5, 14))
+        emit_bcond(1, st[28])
+        emit(ja_ldr_w_o(14, 1, 0x08))
+        emit(ja_ldr_w_o(15, 1, 0x0C))
+        emit(ja_ldr_w_o(16, 1, 0x10))
+        emit(ja_ldr_o(6, 1, 0x20))
+        emit_load_u64(17, 32768)
+        emit(ja_cmp_r(15, 17))
+        emit_bcond(12, st[28])
+        # Verify JTQ2 v3 VQ2D-K16 flag (bit 3) and layout bounds
+        emit(ja_lsr_i(17, 16, 3))
+        emit(ja_and_1(17, 17))
+        emit_cbz(17, st[28])
+        emit_cbz(15, st[28])
+        emit(ja_and_ff(17, 15))
+        emit_cbnz(17, st[28])
+        emit(ja_cmp_r(15, 5))
+        emit_bcond(11, st[28])
+        emit(ja_cmp_r(14, 4))
+        emit_bcond(11, st[28])
+        emit(ja_sub_r(17, 11, 13))
+        emit(ja_cmp_r(6, 17))
+        emit_bcond(8, st[28])
+        emit_arr_base(0, arr_aoff[io])
+        emit_arr_base(2, arr_aoff[ix])
+        emit(ja_movz(3, 0, 0))
+        emit(ja_movz(8, 31, 0))
+        emit_bl(st[79])
+        emit_push_i64(4)
         return 0
       end
       if str_eq(pool, off, ln, "mm_alloc_rw") == 1
@@ -8314,7 +10169,8 @@ fn init_pack_ro()
 end
 
 fn compile_all()
-  st[13] = 64 # [x28+0]=sp_init, [x28+8]=mt_ptr, [x28+16..39]=dyn_arena, +40=hwcap, +48=spin_budget
+  st[13] = 80 # [x28+0]=sp_init, +8=mt_ptr, +16..39=dyn_arena, +40=hwcap, +48=spin_budget, +56=pread_res, +64=jtq2_pool
+  ht_reset_all()
   lex_all()
   if st[19] != 0
     return 0
@@ -8376,6 +10232,12 @@ fn compile_all()
   st[75] = lbl_new()
   st[76] = 0
   st[77] = lbl_new()
+  st[78] = 0
+  st[79] = lbl_new()
+  st[80] = lbl_new()
+  st[81] = lbl_new()
+  st[82] = lbl_new()
+  st[83] = lbl_new()
 
   # _start entry at code[0] (VA 0x400100)
   emit(ja_add_i(24, 31, 0))
@@ -8505,6 +10367,7 @@ fn compile_all()
   emit_runtime_helpers()
   emit_arena_helper()
   emit_sh_p7_helpers()
+  emit_jtq2_helpers()
   if st[19] != 0
     return 0
   end

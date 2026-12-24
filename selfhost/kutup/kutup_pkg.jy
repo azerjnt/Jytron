@@ -1,0 +1,853 @@
+# selfhost/kutup/kutup_pkg.jy — Pure-Jytron SHA-256 package lock & cap-diff verifier
+# Replaces kutup/kutup_pkg.c (reuses pure-Jytron selfhost/sha256.jy!).
+# Usage: kutup_pkg <init|add <file.ktp>|verify|cap-diff <old.ktp> <new.ktp>>
+
+include "../sha256.jy"
+
+pack8 kp_arg[4096]
+pack8 kp_path[4096]
+pack8 kp_path2[4096]
+pack8 kp_buf[1048576]
+pack8 kp_lock[262144]
+pack8 kp_line[4096]
+pack8 kp_hex[128]
+pack8 kp_cstr[256]
+pack8 kp_out[262144]
+
+# Caps slots: [0]=file [1]=out_file [2]=net [3]=sandbox [4]=gpu [5]=region [6]=cpu [7]=arena [8]=ops
+array kp_caps[16]
+array kp_caps2[16]
+
+fn kp_copy_arg(dst_id, maxn, al)
+  # Copies from kp_arg into kp_path (dst_id==0) or kp_path2 (dst_id==1)
+  i = 0
+  if al >= maxn
+    al = maxn - 1
+  end
+  while i < al
+    b = u8_read(kp_arg, i)
+    if dst_id == 0
+      u8_write(kp_path, i, b)
+    else
+      u8_write(kp_path2, i, b)
+    end
+    i = i + 1
+  end
+  if dst_id == 0
+    u8_write(kp_path, al, 0)
+  else
+    u8_write(kp_path2, al, 0)
+  end
+  return al
+end
+
+fn kp_find_lit(src_id, off, endp, pat)
+  # Check substring in kp_buf starting at off..endp
+  # Dispatch via helper byte matching using small pat codes:
+  # 0="[cap:", 1="file(", 2="out_file(", 3="net(", 4="sandbox", 5="gpu", 6="region", 7="cpu ", 8="arena ", 9="ops ", 10=".."
+  p = off
+  while p < endp
+    ok = 0
+    if pat == 0
+      if p + 5 <= endp
+        if u8_read(kp_buf, p) == 91
+          if u8_read(kp_buf, p + 1) == 99
+            if u8_read(kp_buf, p + 2) == 97
+              if u8_read(kp_buf, p + 3) == 112
+                if u8_read(kp_buf, p + 4) == 58
+                  return p
+                end
+              end
+            end
+          end
+        end
+      end
+    elif pat == 1
+      if p + 5 <= endp
+        if u8_read(kp_buf, p) == 102
+          if u8_read(kp_buf, p + 1) == 105
+            if u8_read(kp_buf, p + 2) == 108
+              if u8_read(kp_buf, p + 3) == 101
+                if u8_read(kp_buf, p + 4) == 40
+                  return p
+                end
+              end
+            end
+          end
+        end
+      end
+    elif pat == 2
+      if p + 9 <= endp
+        if str_eq(kp_buf, p, 9, "out_file(") == 1
+          return p
+        end
+      end
+    elif pat == 3
+      if p + 4 <= endp
+        if str_eq(kp_buf, p, 4, "net(") == 1
+          return p
+        end
+      end
+    elif pat == 4
+      if p + 7 <= endp
+        if str_eq(kp_buf, p, 7, "sandbox") == 1
+          return p
+        end
+      end
+    elif pat == 5
+      if p + 3 <= endp
+        if str_eq(kp_buf, p, 3, "gpu") == 1
+          return p
+        end
+      end
+    elif pat == 6
+      if p + 6 <= endp
+        if str_eq(kp_buf, p, 6, "region") == 1
+          return p
+        end
+      end
+    elif pat == 7
+      if p + 4 <= endp
+        if str_eq(kp_buf, p, 4, "cpu ") == 1
+          return p
+        end
+      end
+    elif pat == 8
+      if p + 6 <= endp
+        if str_eq(kp_buf, p, 6, "arena ") == 1
+          return p
+        end
+      end
+    elif pat == 9
+      if p + 4 <= endp
+        if str_eq(kp_buf, p, 4, "ops ") == 1
+          return p
+        end
+      end
+    elif pat == 10
+      if p + 2 <= endp
+        b0 = u8_read(kp_path, p)
+        b1 = u8_read(kp_path, p + 1)
+        if b0 == 46
+          if b1 == 46
+            return p
+          end
+        end
+      end
+    end
+    p = p + 1
+  end
+  return 0 - 1
+end
+
+fn kp_parse_int(p, endp)
+  scanning = 1
+  while scanning == 1
+    if p >= endp
+      scanning = 0
+    else
+      ch = u8_read(kp_buf, p)
+      if ch == 32
+        p = p + 1
+      elif ch == 9
+        p = p + 1
+      else
+        scanning = 0
+      end
+    end
+  end
+  v = 0
+  done = 0
+  while done == 0
+    if p >= endp
+      done = 1
+    else
+      ch = u8_read(kp_buf, p)
+      if ch >= 48
+        if ch <= 57
+          v = v * 10 + (ch - 48)
+          p = p + 1
+        else
+          done = 1
+        end
+      else
+        done = 1
+      end
+    end
+  end
+  return v
+end
+
+fn kp_extract_caps(slen, dst_id)
+  i = 0
+  while i < 9
+    if dst_id == 0
+      kp_caps[i] = 0
+    else
+      kp_caps2[i] = 0
+    end
+    i = i + 1
+  end
+  p = kp_find_lit(0, 0, slen, 0)
+  if p < 0
+    return 0
+  end
+  e = p
+  found = 0
+  while found == 0
+    if e >= slen
+      found = 1
+    elif u8_read(kp_buf, e) == 93
+      found = 2
+    else
+      e = e + 1
+    end
+  end
+  if found != 2
+    return 0
+  end
+  c0 = 0
+  if kp_find_lit(0, p, e, 1) >= 0
+    c0 = 1
+  end
+  c1 = 0
+  if kp_find_lit(0, p, e, 2) >= 0
+    c1 = 1
+  end
+  c2 = 0
+  if kp_find_lit(0, p, e, 3) >= 0
+    c2 = 1
+  end
+  c3 = 0
+  if kp_find_lit(0, p, e, 4) >= 0
+    c3 = 1
+  end
+  c4 = 0
+  if kp_find_lit(0, p, e, 5) >= 0
+    c4 = 1
+  end
+  c5 = 0
+  if kp_find_lit(0, p, e, 6) >= 0
+    c5 = 1
+  end
+  c6 = 0
+  cp = kp_find_lit(0, p, e, 7)
+  if cp >= 0
+    c6 = kp_parse_int(cp + 4, e)
+  end
+  c7 = 0
+  ap = kp_find_lit(0, p, e, 8)
+  if ap >= 0
+    c7 = kp_parse_int(ap + 6, e)
+  end
+  c8 = 0
+  op = kp_find_lit(0, p, e, 9)
+  if op >= 0
+    c8 = kp_parse_int(op + 4, e)
+  end
+  if dst_id == 0
+    kp_caps[0] = c0
+    kp_caps[1] = c1
+    kp_caps[2] = c2
+    kp_caps[3] = c3
+    kp_caps[4] = c4
+    kp_caps[5] = c5
+    kp_caps[6] = c6
+    kp_caps[7] = c7
+    kp_caps[8] = c8
+  else
+    kp_caps2[0] = c0
+    kp_caps2[1] = c1
+    kp_caps2[2] = c2
+    kp_caps2[3] = c3
+    kp_caps2[4] = c4
+    kp_caps2[5] = c5
+    kp_caps2[6] = c6
+    kp_caps2[7] = c7
+    kp_caps2[8] = c8
+  end
+  return 1
+end
+
+fn kp_append_b(pos, ch)
+  u8_write(kp_out, pos, ch)
+  return pos + 1
+end
+
+fn kp_append_cstr(pos, lit_id)
+  # lit_id: 0="file+", 1="out_file+", 2="net+", 3="sandbox+", 4="gpu+", 5="region+", 6="none", 7="cpu=", 8="arena=", 9="ops="
+  if lit_id == 0
+    pos = kp_append_b(pos, 102)
+    pos = kp_append_b(pos, 105)
+    pos = kp_append_b(pos, 108)
+    pos = kp_append_b(pos, 101)
+    return kp_append_b(pos, 43)
+  elif lit_id == 1
+    pos = kp_append_b(pos, 111)
+    pos = kp_append_b(pos, 117)
+    pos = kp_append_b(pos, 116)
+    pos = kp_append_b(pos, 95)
+    pos = kp_append_b(pos, 102)
+    pos = kp_append_b(pos, 105)
+    pos = kp_append_b(pos, 108)
+    pos = kp_append_b(pos, 101)
+    pos = kp_append_b(pos, 40)
+    return pos
+  elif lit_id == 2
+    pos = kp_append_b(pos, 110)
+    pos = kp_append_b(pos, 101)
+    pos = kp_append_b(pos, 116)
+    return kp_append_b(pos, 43)
+  elif lit_id == 3
+    pos = kp_append_b(pos, 115)
+    pos = kp_append_b(pos, 97)
+    pos = kp_append_b(pos, 110)
+    pos = kp_append_b(pos, 100)
+    pos = kp_append_b(pos, 98)
+    pos = kp_append_b(pos, 111)
+    pos = kp_append_b(pos, 120)
+    return kp_append_b(pos, 43)
+  elif lit_id == 4
+    pos = kp_append_b(pos, 103)
+    pos = kp_append_b(pos, 112)
+    pos = kp_append_b(pos, 117)
+    return kp_append_b(pos, 43)
+  elif lit_id == 5
+    pos = kp_append_b(pos, 114)
+    pos = kp_append_b(pos, 101)
+    pos = kp_append_b(pos, 103)
+    pos = kp_append_b(pos, 105)
+    pos = kp_append_b(pos, 111)
+    pos = kp_append_b(pos, 110)
+    return kp_append_b(pos, 43)
+  elif lit_id == 6
+    pos = kp_append_b(pos, 110)
+    pos = kp_append_b(pos, 111)
+    pos = kp_append_b(pos, 110)
+    return kp_append_b(pos, 101)
+  elif lit_id == 7
+    pos = kp_append_b(pos, 99)
+    pos = kp_append_b(pos, 112)
+    pos = kp_append_b(pos, 117)
+    return kp_append_b(pos, 61)
+  elif lit_id == 8
+    pos = kp_append_b(pos, 97)
+    pos = kp_append_b(pos, 114)
+    pos = kp_append_b(pos, 101)
+    pos = kp_append_b(pos, 110)
+    pos = kp_append_b(pos, 97)
+    return kp_append_b(pos, 61)
+  elif lit_id == 9
+    pos = kp_append_b(pos, 111)
+    pos = kp_append_b(pos, 112)
+    pos = kp_append_b(pos, 115)
+    return kp_append_b(pos, 61)
+  end
+  return pos
+end
+
+fn kp_append_int(pos, v)
+  if v == 0
+    return kp_append_b(pos, 48)
+  end
+  start = pos
+  while v > 0
+    d = v % 10
+    u8_write(kp_out, pos, 48 + d)
+    pos = pos + 1
+    v = v / 10
+  end
+  l = start
+  r = pos - 1
+  while l < r
+    tl = u8_read(kp_out, l)
+    tr = u8_read(kp_out, r)
+    u8_write(kp_out, l, tr)
+    u8_write(kp_out, r, tl)
+    l = l + 1
+    r = r - 1
+  end
+  return pos
+end
+
+fn kp_write_caps(pos)
+  start = pos
+  if kp_caps[0] != 0
+    pos = kp_append_cstr(pos, 0)
+  end
+  if kp_caps[1] != 0
+    pos = kp_append_b(pos, 111)
+    pos = kp_append_b(pos, 117)
+    pos = kp_append_b(pos, 116)
+    pos = kp_append_b(pos, 95)
+    pos = kp_append_cstr(pos, 0)
+  end
+  if kp_caps[2] != 0
+    pos = kp_append_cstr(pos, 2)
+  end
+  if kp_caps[3] != 0
+    pos = kp_append_cstr(pos, 3)
+  end
+  if kp_caps[4] != 0
+    pos = kp_append_cstr(pos, 4)
+  end
+  if kp_caps[5] != 0
+    pos = kp_append_cstr(pos, 5)
+  end
+  if kp_caps[6] > 0
+    pos = kp_append_cstr(pos, 7)
+    pos = kp_append_int(pos, kp_caps[6])
+    pos = kp_append_b(pos, 43)
+  end
+  if kp_caps[7] > 0
+    pos = kp_append_cstr(pos, 8)
+    pos = kp_append_int(pos, kp_caps[7])
+    pos = kp_append_b(pos, 43)
+  end
+  if kp_caps[8] > 0
+    pos = kp_append_cstr(pos, 9)
+    pos = kp_append_int(pos, kp_caps[8])
+    pos = kp_append_b(pos, 43)
+  end
+  if pos == start
+    return kp_append_cstr(pos, 6)
+  end
+  return pos - 1
+end
+
+fn kp_sha_buf(slen)
+  sh_init()
+  off = 0
+  while off < slen
+    sh_update_byte(u8_read(kp_buf, off))
+    off = off + 1
+  end
+  sh_final()
+  return 0
+end
+
+fn kp_read_file_to_buf(which_path, plen)
+  if which_path == 0
+    fd = file_open(kp_path, plen)
+  else
+    fd = file_open(kp_path2, plen)
+  end
+  if fd < 0
+    return 0 - 1
+  end
+  sz = file_size(fd)
+  if sz < 0
+    file_close(fd)
+    return 0 - 1
+  end
+  if sz > 1048576
+    file_close(fd)
+    return 0 - 1
+  end
+  if sz > 0
+    got = file_read_at(kp_buf, fd, 0, sz)
+  end
+  file_close(fd)
+  return sz
+end
+
+fn kp_set_lock_path()
+  # "kutup.lock" (10 bytes)
+  u8_write(kp_path2, 0, 107)
+  u8_write(kp_path2, 1, 117)
+  u8_write(kp_path2, 2, 116)
+  u8_write(kp_path2, 3, 117)
+  u8_write(kp_path2, 4, 112)
+  u8_write(kp_path2, 5, 46)
+  u8_write(kp_path2, 6, 108)
+  u8_write(kp_path2, 7, 111)
+  u8_write(kp_path2, 8, 99)
+  u8_write(kp_path2, 9, 107)
+  u8_write(kp_path2, 10, 0)
+  return 10
+end
+
+fn kp_cmd_init()
+  lp = kp_set_lock_path()
+  # "# kutup.lock v1 (SHA-256 + capability manifest)\n" (48 bytes)
+  wfd = file_open_wr(kp_path2, lp)
+  if wfd < 0
+    print("kutup-pkg: cannot create kutup.lock")
+    return 1
+  end
+  hdr_len = kp_append_b(0, 35)
+  hdr_len = kp_append_b(hdr_len, 32)
+  u8_write(kp_out, hdr_len, 107)
+  hdr_len = hdr_len + 1
+  u8_write(kp_out, hdr_len, 117)
+  hdr_len = hdr_len + 1
+  u8_write(kp_out, hdr_len, 116)
+  hdr_len = hdr_len + 1
+  u8_write(kp_out, hdr_len, 117)
+  hdr_len = hdr_len + 1
+  u8_write(kp_out, hdr_len, 112)
+  hdr_len = hdr_len + 1
+  u8_write(kp_out, hdr_len, 46)
+  hdr_len = hdr_len + 1
+  u8_write(kp_out, hdr_len, 108)
+  hdr_len = hdr_len + 1
+  u8_write(kp_out, hdr_len, 111)
+  hdr_len = hdr_len + 1
+  u8_write(kp_out, hdr_len, 99)
+  hdr_len = hdr_len + 1
+  u8_write(kp_out, hdr_len, 107)
+  hdr_len = hdr_len + 1
+  u8_write(kp_out, hdr_len, 32)
+  hdr_len = hdr_len + 1
+  u8_write(kp_out, hdr_len, 118)
+  hdr_len = hdr_len + 1
+  u8_write(kp_out, hdr_len, 49)
+  hdr_len = hdr_len + 1
+  u8_write(kp_out, hdr_len, 32)
+  hdr_len = hdr_len + 1
+  u8_write(kp_out, hdr_len, 40)
+  hdr_len = hdr_len + 1
+  u8_write(kp_out, hdr_len, 83)
+  hdr_len = hdr_len + 1
+  u8_write(kp_out, hdr_len, 72)
+  hdr_len = hdr_len + 1
+  u8_write(kp_out, hdr_len, 65)
+  hdr_len = hdr_len + 1
+  u8_write(kp_out, hdr_len, 45)
+  hdr_len = hdr_len + 1
+  u8_write(kp_out, hdr_len, 50)
+  hdr_len = hdr_len + 1
+  u8_write(kp_out, hdr_len, 53)
+  hdr_len = hdr_len + 1
+  u8_write(kp_out, hdr_len, 54)
+  hdr_len = hdr_len + 1
+  u8_write(kp_out, hdr_len, 32)
+  hdr_len = hdr_len + 1
+  u8_write(kp_out, hdr_len, 43)
+  hdr_len = hdr_len + 1
+  u8_write(kp_out, hdr_len, 32)
+  hdr_len = hdr_len + 1
+  u8_write(kp_out, hdr_len, 99)
+  hdr_len = hdr_len + 1
+  u8_write(kp_out, hdr_len, 97)
+  hdr_len = hdr_len + 1
+  u8_write(kp_out, hdr_len, 112)
+  hdr_len = hdr_len + 1
+  u8_write(kp_out, hdr_len, 97)
+  hdr_len = hdr_len + 1
+  u8_write(kp_out, hdr_len, 98)
+  hdr_len = hdr_len + 1
+  u8_write(kp_out, hdr_len, 105)
+  hdr_len = hdr_len + 1
+  u8_write(kp_out, hdr_len, 108)
+  hdr_len = hdr_len + 1
+  u8_write(kp_out, hdr_len, 105)
+  hdr_len = hdr_len + 1
+  u8_write(kp_out, hdr_len, 116)
+  hdr_len = hdr_len + 1
+  u8_write(kp_out, hdr_len, 121)
+  hdr_len = hdr_len + 1
+  u8_write(kp_out, hdr_len, 32)
+  hdr_len = hdr_len + 1
+  u8_write(kp_out, hdr_len, 109)
+  hdr_len = hdr_len + 1
+  u8_write(kp_out, hdr_len, 97)
+  hdr_len = hdr_len + 1
+  u8_write(kp_out, hdr_len, 110)
+  hdr_len = hdr_len + 1
+  u8_write(kp_out, hdr_len, 105)
+  hdr_len = hdr_len + 1
+  u8_write(kp_out, hdr_len, 102)
+  hdr_len = hdr_len + 1
+  u8_write(kp_out, hdr_len, 101)
+  hdr_len = hdr_len + 1
+  u8_write(kp_out, hdr_len, 115)
+  hdr_len = hdr_len + 1
+  u8_write(kp_out, hdr_len, 116)
+  hdr_len = hdr_len + 1
+  u8_write(kp_out, hdr_len, 41)
+  hdr_len = hdr_len + 1
+  u8_write(kp_out, hdr_len, 10)
+  hdr_len = hdr_len + 1
+  wn = file_write_at(kp_out, wfd, 0, hdr_len)
+  file_close(wfd)
+  print("initialized kutup.lock")
+  return 0
+end
+
+fn kp_cmd_add(plen)
+  if kp_find_lit(1, 0, plen, 10) >= 0
+    print("kutup-pkg: refusing path traversal")
+    return 3
+  end
+  slen = kp_read_file_to_buf(0, plen)
+  if slen < 0
+    print("kutup-pkg: cannot read input")
+    return 1
+  end
+  kp_sha_buf(slen)
+  kp_extract_caps(slen, 0)
+
+  # Read existing kutup.lock, append new line, write back
+  lp = kp_set_lock_path()
+  old_sz = 0
+  fd = file_open(kp_path2, lp)
+  if fd >= 0
+    old_sz = file_size(fd)
+    if old_sz < 0
+      old_sz = 0
+    end
+    if old_sz > 260000
+      file_close(fd)
+      return 1
+    end
+    if old_sz > 0
+      rg = file_read_at(kp_out, fd, 0, old_sz)
+    end
+    file_close(fd)
+  end
+  pos = old_sz
+  j = 0
+  while j < plen
+    pos = kp_append_b(pos, u8_read(kp_path, j))
+    j = j + 1
+  end
+  pos = kp_append_b(pos, 32)
+  j = 0
+  while j < 64
+    pos = kp_append_b(pos, u8_read(sh_hex, j))
+    j = j + 1
+  end
+  pos = kp_append_b(pos, 32)
+  pos = kp_write_caps(pos)
+  pos = kp_append_b(pos, 10)
+
+  wfd = file_open_wr(kp_path2, lp)
+  if wfd < 0
+    print("kutup-pkg: cannot open kutup.lock")
+    return 1
+  end
+  wn = file_write_at(kp_out, wfd, 0, pos)
+  file_close(wfd)
+  print("locked ok")
+  return 0
+end
+
+fn kp_cmd_verify()
+  lp = kp_set_lock_path()
+  fd = file_open(kp_path2, lp)
+  if fd < 0
+    print("kutup-pkg: missing kutup.lock")
+    return 1
+  end
+  lsz = file_size(fd)
+  if lsz < 0
+    file_close(fd)
+    return 1
+  end
+  if lsz > 262144
+    file_close(fd)
+    return 1
+  end
+  if lsz > 0
+    rg = file_read_at(kp_lock, fd, 0, lsz)
+  end
+  file_close(fd)
+
+  checked = 0
+  failed = 0
+  pos = 0
+  while pos < lsz
+    ls = pos
+    sc = 1
+    while sc == 1
+      if pos >= lsz
+        sc = 0
+      elif u8_read(kp_lock, pos) == 10
+        sc = 0
+      else
+        pos = pos + 1
+      end
+    end
+    le = pos
+    if pos < lsz
+      pos = pos + 1
+    end
+    if le > ls
+      first = u8_read(kp_lock, ls)
+      if first != 35
+        if first != 10
+          if first != 13
+            # Parse "<path> <hex64> ..."
+            p = ls
+            sp1 = p
+            sc2 = 1
+            while sc2 == 1
+              if sp1 >= le
+                sc2 = 0
+              elif u8_read(kp_lock, sp1) == 32
+                sc2 = 0
+              else
+                sp1 = sp1 + 1
+              end
+            end
+            plen = sp1 - p
+            j = 0
+            while j < plen
+              u8_write(kp_path, j, u8_read(kp_lock, p + j))
+              j = j + 1
+            end
+            u8_write(kp_path, plen, 0)
+            hp = sp1 + 1
+            hscan = 1
+            while hscan == 1
+              if hp >= le
+                hscan = 0
+              elif u8_read(kp_lock, hp) == 32
+                hp = hp + 1
+              else
+                hscan = 0
+              end
+            end
+            if hp + 64 <= le
+              slen = kp_read_file_to_buf(0, plen)
+              if slen < 0
+                print("FAIL missing")
+                failed = failed + 1
+              else
+                kp_sha_buf(slen)
+                match = 1
+                k = 0
+                while k < 64
+                  if u8_read(sh_hex, k) != u8_read(kp_lock, hp + k)
+                    match = 0
+                  end
+                  k = k + 1
+                end
+                if match == 1
+                  checked = checked + 1
+                else
+                  print("FAIL sha256 mismatch")
+                  failed = failed + 1
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+  if failed > 0
+    return 7
+  end
+  print("verify ok:")
+  print(checked)
+  return 0
+end
+
+fn kp_cmd_cap_diff(pl1, pl2)
+  ol = kp_read_file_to_buf(0, pl1)
+  if ol < 0
+    print("kutup-pkg: cannot read old file")
+    return 1
+  end
+  kp_extract_caps(ol, 0)
+  nl = kp_read_file_to_buf(1, pl2)
+  if nl < 0
+    print("kutup-pkg: cannot read new file")
+    return 1
+  end
+  kp_extract_caps(nl, 1)
+
+  esc = 0
+  if kp_caps2[0] != 0
+    if kp_caps[0] == 0
+      print("ESCALATION: +file")
+      esc = 1
+    end
+  end
+  if kp_caps2[1] != 0
+    if kp_caps[1] == 0
+      print("ESCALATION: +out_file")
+      esc = 1
+    end
+  end
+  if kp_caps2[2] != 0
+    if kp_caps[2] == 0
+      print("ESCALATION: +net")
+      esc = 1
+    end
+  end
+  if kp_caps2[4] != 0
+    if kp_caps[4] == 0
+      print("ESCALATION: +gpu")
+      esc = 1
+    end
+  end
+  if kp_caps2[3] == 0
+    if kp_caps[3] != 0
+      print("ESCALATION: -sandbox")
+      esc = 1
+    end
+  end
+  if kp_caps2[6] > kp_caps[6]
+    print("ESCALATION: cpu")
+    esc = 1
+  end
+  if kp_caps[7] > 0
+    if kp_caps2[7] > kp_caps[7]
+      print("ESCALATION: arena")
+      esc = 1
+    end
+  end
+  if kp_caps[8] > 0
+    if kp_caps2[8] > kp_caps[8]
+      print("ESCALATION: ops")
+      esc = 1
+    end
+  end
+  if esc == 0
+    print("cap-diff ok: no privilege escalation")
+    return 0
+  end
+  return 2
+end
+
+fn kp_main()
+  na = argc()
+  if na < 2
+    print("usage: kutup-pkg <init|add|verify|cap-diff>")
+    return 1
+  end
+  al = argv(kp_arg, 1)
+  if str_eq(kp_arg, 0, al, "--version") == 1
+    print("kutup-pkg 2.4.0 (pure jytron)")
+    return 0
+  elif str_eq(kp_arg, 0, al, "init") == 1
+    return kp_cmd_init()
+  elif str_eq(kp_arg, 0, al, "add") == 1
+    if na < 3
+      print("usage: kutup-pkg add <file>")
+      return 1
+    end
+    pl = argv(kp_arg, 2)
+    pl = kp_copy_arg(0, 4096, pl)
+    return kp_cmd_add(pl)
+  elif str_eq(kp_arg, 0, al, "verify") == 1
+    return kp_cmd_verify()
+  elif str_eq(kp_arg, 0, al, "cap-diff") == 1
+    if na < 4
+      print("usage: kutup-pkg cap-diff <old> <new>")
+      return 1
+    end
+    pl1 = argv(kp_arg, 2)
+    pl1 = kp_copy_arg(0, 4096, pl1)
+    pl2 = argv(kp_arg, 3)
+    pl2 = kp_copy_arg(1, 4096, pl2)
+    return kp_cmd_cap_diff(pl1, pl2)
+  end
+  print("usage: kutup-pkg <init|add|verify|cap-diff>")
+  return 1
+end
+
+kp_rc = kp_main()

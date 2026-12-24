@@ -78,12 +78,12 @@ class TestPhase7SelfhostParity(unittest.TestCase):
         m = re.search(r"static const TrSpec TR_EXPRS\[\] = \{(.*?)\};", c_src, re.S)
         self.assertIsNotNone(m)
         tr_ops = re.findall(r'\{"([^"]+)"', m.group(1))
-        # Stage 0 / VM has 69 selfhost-mirrored builtins + Stage-0-only jtq2_matvec_mmap (v2.3.0).
+        # Stage 0 / VM and selfhost/jytronc.jy now share full 70/70 builtin parity (incl. jtq2_matvec_mmap).
         self.assertEqual(len(tr_ops), 70)
         self.assertIn("jtq2_matvec_mmap", tr_ops)
         with open(SELFHOST_SRC) as f:
             sh_src = f.read()
-        missing = [op for op in tr_ops if op != "jtq2_matvec_mmap" and f'"{op}"' not in sh_src]
+        missing = [op for op in tr_ops if f'"{op}"' not in sh_src]
         self.assertEqual(missing, [], f"Missing TR_EXPRS in selfhost/jytronc.jy: {missing}")
 
     def test_p7_2_selfhost_15_builtins_end_to_end_and_q8_14of14(self):

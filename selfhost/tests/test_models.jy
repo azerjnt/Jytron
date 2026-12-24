@@ -1,0 +1,80 @@
+# selfhost/tests/test_models.jy — Pure-Jytron model catalog & safety validator tests
+include "../models.jy"
+
+fn tm_set_q(s, ln)
+  # unused helper placeholder
+  return ln
+end
+
+fn tm_main()
+  mdl_init()
+  fails = 0
+  if mdl_count[0] != 12
+    fails = fails + 1
+  end
+  # Test "smollm" -> 0
+  u8_write(mdl_q, 0, 115)
+  u8_write(mdl_q, 1, 109)
+  u8_write(mdl_q, 2, 111)
+  u8_write(mdl_q, 3, 108)
+  u8_write(mdl_q, 4, 108)
+  u8_write(mdl_q, 5, 109)
+  if mdl_find_alias(6) != 0
+    print("FAIL alias smollm")
+    fails = fails + 1
+  end
+  if mdl_safe_name(6) != 1
+    print("FAIL safe smollm")
+    fails = fails + 1
+  end
+  # Test "olmoe" -> 10
+  u8_write(mdl_q, 0, 111)
+  u8_write(mdl_q, 1, 108)
+  u8_write(mdl_q, 2, 109)
+  u8_write(mdl_q, 3, 111)
+  u8_write(mdl_q, 4, 101)
+  if mdl_find_alias(5) != 10
+    print("FAIL alias olmoe")
+    fails = fails + 1
+  end
+  # Test path traversal rejected: "a/../b"
+  u8_write(mdl_q, 0, 97)
+  u8_write(mdl_q, 1, 47)
+  u8_write(mdl_q, 2, 46)
+  u8_write(mdl_q, 3, 46)
+  u8_write(mdl_q, 4, 47)
+  u8_write(mdl_q, 5, 98)
+  if mdl_safe_name(6) != 0
+    print("FAIL traversal")
+    fails = fails + 1
+  end
+  # Test ".." rejected
+  u8_write(mdl_q, 0, 46)
+  u8_write(mdl_q, 1, 46)
+  if mdl_safe_name(2) != 0
+    print("FAIL dotdot")
+    fails = fails + 1
+  end
+  # Test hex64 valid & invalid
+  i = 0
+  while i < 64
+    u8_write(mdl_q, i, 97)
+    i = i + 1
+  end
+  if mdl_is_hex64(64) != 1
+    print("FAIL hex64 valid")
+    fails = fails + 1
+  end
+  u8_write(mdl_q, 10, 122)
+  if mdl_is_hex64(64) != 0
+    print("FAIL hex64 invalid")
+    fails = fails + 1
+  end
+  if fails == 0
+    print("TEST MODELS ALL PASSED")
+    return 0
+  end
+  return 1
+end
+
+tm_rc = tm_main()

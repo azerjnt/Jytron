@@ -1,0 +1,1127 @@
+# selfhost/jquant/vq2d.jy — Pure-Jytron JTQ2 v3 / VQ2D-K16 Codec
+# ============================================================================
+# Zero C, zero Python, zero libc/libm. Exact byte-for-byte parity with
+# native/jquant/jquant_vq2d.h and ARM64 TBL1+SDOT kernels (mv_mode 31/32).
+#
+# Block layouts (256 weights/block):
+#   sub32 (70 B/256, 2.188 bpw): [64 B nibbles][4 B sc32 (8x4-bit)][2 B d_f16]
+#   sub16 (74 B/256, 2.313 bpw): [64 B nibbles][8 B sc64 (16x4-bit)][2 B d_f16]
+# Nibble packing (pair of weights c0=even, c1=odd in block local [0..255]):
+#   ck = lc >> 6 (0..3), in_ck = lc & 63, hi = in_ck >> 5 (0..1), j = (in_ck & 31) >> 1 (0..15)
+#   byte[ck*16 + j] |= (cb_idx & 15) << (hi * 4)
+#
+# Tensor header (40 B, matches JTQ2TensorHdr) + cb0[16] + cb1[16] + blocks + optional ESC.
+
+# ---------- IEEE-754 & math helpers (zero libm) ----------
+
+fn jq_fabs(x)
+  if x < 0.0
+    return 0.0 - x
+  end
+  return x
+end
+
+fn jq_pow2_i(e)
+  if e >= -1022
+    if e <= 1023
+      return bits_f64((e + 1023) << 52)
+    end
+  end
+  v = 1.0
+  i = 0
+  if e > 0
+    while i < e
+      v = v * 2.0
+      i = i + 1
+    end
+    return v
+  end
+  n = 0 - e
+  while i < n
+    v = v * 0.5
+    i = i + 1
+  end
+  return v
+end
+
+fn jq_sqrt(x)
+  if x <= 0.0
+    return 0.0
+  end
+  # Fast IEEE-754 exponent-halving initial guess -> 5 NR steps give full 53-bit precision
+  b = f64_bits(x)
+  gb = ((b >> 1) + 0x1FF8000000000000) & 0x7FFFFFFFFFFFFFFF
+  g = bits_f64(gb)
+  if g <= 0.0
+    g = 1.0
+  end
+  g = 0.5 * (g + x / g)
+  g = 0.5 * (g + x / g)
+  g = 0.5 * (g + x / g)
+  g = 0.5 * (g + x / g)
+  g = 0.5 * (g + x / g)
+  return g
+end
+
+fn jq_ln(x)
+  if x <= 0.0
+    return 0.0 - bits_f64(0x46293E5939A08CEA)
+  end
+  b = f64_bits(x)
+  e = ((b >> 52) & 0x7FF) - 1023
+  # Mantissa m in [1, 2)
+  mb = (b & 0x000FFFFFFFFFFFFF) | 0x3FF0000000000000
+  m = bits_f64(mb)
+  if m > 1.4142135623730951
+    m = m * 0.5
+    e = e + 1
+  end
+  t = (m - 1.0) / (m + 1.0)
+  t2 = t * t
+  s = t
+  p = t
+  k = 3
+  while k <= 21
+    p = p * t2
+    s = s + p / float(k)
+    k = k + 2
+  end
+  return 2.0 * s + float(e) * 0.6931471805599453
+end
+
+fn jq_log10(x)
+  return jq_ln(x) * 0.4342944819032518
+end
+
+# Round-half-away-from-zero (matches C llroundf)
+fn jq_llround(x)
+  if x >= 0.0
+    return int(x + 0.5)
+  end
+  return 0 - int(0.5 - x)
+end
+
+# Round-half-to-even (matches C nearbyintf / ARM64 fcvtns)
+fn jq_rint_even(x)
+  if x >= 0.0
+    f = int(x)
+    d = x - float(f)
+    if d > 0.5
+      return f + 1
+    end
+    if d == 0.5
+      if (f & 1) == 1
+        return f + 1
+      end
+    end
+    return f
+  end
+  ax = 0.0 - x
+  f = int(ax)
+  d = ax - float(f)
+  if d > 0.5
+    return 0 - (f + 1)
+  end
+  if d == 0.5
+    if (f & 1) == 1
+      return 0 - (f + 1)
+    end
+  end
+  return 0 - f
+end
+
+fn jq_f16_to_f64(h)
+  u = h & 0xFFFF
+  sign = (u >> 15) & 1
+  exp = (u >> 10) & 31
+  frac = u & 1023
+  if exp == 0
+    if frac == 0
+      if sign == 1
+        return bits_f64(0x8000000000000000)
+      end
+      return 0.0
+    end
+    v = float(frac) * jq_pow2_i(0 - 24)
+    if sign == 1
+      return 0.0 - v
+    end
+    return v
+  end
+  if exp == 31
+    if frac != 0
+      return bits_f64(0x7FF8000000000000)
+    end
+    if sign == 1
+      return bits_f64(0xFFF0000000000000)
+    end
+    return bits_f64(0x7FF0000000000000)
+  end
+  e64 = (exp - 15) + 1023
+  bits = (sign << 63) | (e64 << 52) | (frac << 42)
+  return bits_f64(bits)
+end
+
+fn jq_f32_bits_to_f64(u_in)
+  u = u_in & 0xFFFFFFFF
+  sign = (u >> 31) & 1
+  exp = (u >> 23) & 255
+  frac = u & 0x7FFFFF
+  if exp == 0
+    if frac == 0
+      if sign == 1
+        return bits_f64(0x8000000000000000)
+      end
+      return 0.0
+    end
+    v = float(frac) * jq_pow2_i(0 - 149)
+    if sign == 1
+      return 0.0 - v
+    end
+    return v
+  end
+  if exp == 255
+    if frac != 0
+      return bits_f64(0x7FF8000000000000)
+    end
+    if sign == 1
+      return bits_f64(0xFFF0000000000000)
+    end
+    return bits_f64(0x7FF0000000000000)
+  end
+  e64 = (exp - 127) + 1023
+  bits = (sign << 63) | (e64 << 52) | (frac << 29)
+  return bits_f64(bits)
+end
+
+# Exact conversion of f64 -> IEEE-754 f32 bits (matches C jtq_f32_to_f16 input stage)
+fn jq_f64_to_f32_bits(val)
+  b = f64_bits(val)
+  sign = (b >> 63) & 1
+  exp = ((b >> 52) & 0x7FF) - 1023 + 127
+  mant = b & 0x000FFFFFFFFFFFFF
+  if ((b >> 52) & 0x7FF) == 0
+    return sign << 31
+  end
+  if ((b >> 52) & 0x7FF) == 0x7FF
+    if mant != 0
+      return (sign << 31) | 0x7FC00000
+    end
+    return (sign << 31) | 0x7F800000
+  end
+  if exp <= 0
+    if exp < -24
+      return sign << 31
+    end
+    sh = 30 - exp
+    m = (mant | 0x0010000000000000)
+    q = m >> sh
+    rem = m & ((1 << sh) - 1)
+    hlf = 1 << (sh - 1)
+    if rem > hlf
+      q = q + 1
+    elif rem == hlf
+      if (q & 1) == 1
+        q = q + 1
+      end
+    end
+    return (sign << 31) | q
+  end
+  if exp >= 255
+    return (sign << 31) | 0x7F800000
+  end
+  q = mant >> 29
+  rem = mant & 0x1FFFFFFF
+  if rem > 0x10000000
+    q = q + 1
+  elif rem == 0x10000000
+    if (q & 1) == 1
+      q = q + 1
+    end
+  end
+  if q >= 0x800000
+    q = 0
+    exp = exp + 1
+    if exp >= 255
+      return (sign << 31) | 0x7F800000
+    end
+  end
+  return (sign << 31) | (exp << 23) | q
+end
+
+# Matches native/jquant/jquant.h:jtq_f32_to_f16 bit-for-bit!
+fn jq_f64_to_f16(val)
+  x = jq_f64_to_f32_bits(val) & 0xFFFFFFFF
+  sign = (x >> 16) & 0x8000
+  exp = ((x >> 23) & 0xFF) - 127 + 15
+  mant = x & 0x7FFFFF
+  if exp <= 0
+    if exp < -10
+      return sign
+    end
+    mant = (mant | 0x800000) >> (1 - exp)
+    return (sign | ((mant + 0x1000) >> 13)) & 0xFFFF
+  end
+  if exp >= 31
+    return (sign | 0x7BFF) & 0xFFFF
+  end
+  em = (exp << 10) + ((mant + 0x1000) >> 13)
+  if em >= 0x7C00
+    return (sign | 0x7BFF) & 0xFFFF
+  end
+  return (sign | em) & 0xFFFF
+end
+
+fn jq_s8(v)
+  u = v & 0xFF
+  if u >= 128
+    return u - 256
+  end
+  return u
+end
+
+# ---------- VQ2D-K16 layout helpers ----------
+
+fn vq2d_blk_bytes(flags)
+  if (flags & 32) != 0
+    return 74
+  end
+  return 70
+end
+
+fn vq2d_align_up(x, a)
+  m = a - 1
+  return (x + m) & (0 - a)
+end
+
+fn vq2d_esc_rel_off(rows_pad, cols_pad, flags)
+  nb = cols_pad >> 8
+  raw = rows_pad * nb * vq2d_blk_bytes(flags)
+  return (raw + 7) & (0 - 8)
+end
+
+# Scratch arrays used by codebook trainer & row encoder (up to 65536 pairs / 65536 cols)
+array jq_src_mm[4]
+array jq_dimp_mm[4]
+array jq_w_mm[4]
+array jq_rec_mm[4]
+array jq_dst_mm[4]
+array jq_x_mm[4]
+array jq_y_mm[4]
+f32 jq_px[50000]
+f32 jq_py[50000]
+f32 jq_wt[50000]
+f32 jq_cx[16]
+f32 jq_cy[16]
+f32 jq_sx[16]
+f32 jq_sy[16]
+f32 jq_sw[16]
+f32 jq_fx[16]
+f32 jq_fy[16]
+f32 jq_init_x[16]
+f32 jq_init_y[16]
+f32 jq_clips[4]
+f32 jq_cbf0[16]
+f32 jq_cbf1[16]
+f32 jq_gsc[16]
+array jq_tc0[16]
+array jq_tc1[16]
+array jq_cb0[16]
+array jq_cb1[16]
+array jq_xe[32768]
+array jq_xo[32768]
+f32 jq_xsc[2048]
+f32 jq_f16_lut[65536]
+array jq_ready[2]
+
+fn vq2d_init_tables()
+  if jq_ready[0] == 1
+    return 0
+  end
+  u = 0
+  while u < 65536
+    jq_f16_lut[u] = jq_f16_to_f64(u)
+    u = u + 1
+  end
+  jq_init_x[0] = 0.0
+  jq_init_x[1] = 0.7
+  jq_init_x[2] = 0.0 - 0.7
+  jq_init_x[3] = 0.0
+  jq_init_x[4] = 0.0
+  jq_init_x[5] = 1.4
+  jq_init_x[6] = 0.0 - 1.4
+  jq_init_x[7] = 0.0
+  jq_init_x[8] = 0.0
+  jq_init_x[9] = 1.0
+  jq_init_x[10] = 0.0 - 1.0
+  jq_init_x[11] = 1.0
+  jq_init_x[12] = 0.0 - 1.0
+  jq_init_x[13] = 2.2
+  jq_init_x[14] = 0.0 - 2.2
+  jq_init_x[15] = 0.0
+
+  jq_init_y[0] = 0.0
+  jq_init_y[1] = 0.0
+  jq_init_y[2] = 0.0
+  jq_init_y[3] = 0.7
+  jq_init_y[4] = 0.0 - 0.7
+  jq_init_y[5] = 0.0
+  jq_init_y[6] = 0.0
+  jq_init_y[7] = 1.4
+  jq_init_y[8] = 0.0 - 1.4
+  jq_init_y[9] = 1.0
+  jq_init_y[10] = 1.0
+  jq_init_y[11] = 0.0 - 1.0
+  jq_init_y[12] = 0.0 - 1.0
+  jq_init_y[13] = 0.0
+  jq_init_y[14] = 0.0
+  jq_init_y[15] = 2.2
+
+  jq_clips[0] = 0.0
+  jq_clips[1] = 5.0
+  jq_clips[2] = 4.0
+  jq_clips[3] = 3.2
+  jq_ready[0] = 1
+  return 0
+end
+
+# Train K=16 2D codebook from sample buffers already filled in jq_px/jq_py/jq_wt[0..ns-1]
+# Writes int8 centroids [-127..127] into jq_cb0[0..15], jq_cb1[0..15].
+fn vq2d_train_cb_from_samples(ns)
+  vq2d_init_tables()
+  k = 0
+  while k < 16
+    jq_cb0[k] = 0
+    jq_cb1[k] = 0
+    k = k + 1
+  end
+  if ns <= 0
+    return 0
+  end
+  best_score = bits_f64(0x46293E5939A08CEA)
+  ci = 0
+  while ci < 4
+    clip_s = jq_clips[ci]
+    k = 0
+    while k < 16
+      jq_cx[k] = jq_init_x[k]
+      jq_cy[k] = jq_init_y[k]
+      k = k + 1
+    end
+    it = 0
+    while it < 16
+      k = 0
+      while k < 16
+        jq_sx[k] = 0.0
+        jq_sy[k] = 0.0
+        jq_sw[k] = 0.0
+        k = k + 1
+      end
+      i = 0
+      while i < ns
+        pxi = jq_px[i]
+        pyi = jq_py[i]
+        skip = 0
+        if clip_s > 0.0
+          if jq_fabs(pxi) > clip_s
+            skip = 1
+          elif jq_fabs(pyi) > clip_s
+            skip = 1
+          end
+        end
+        if skip == 0
+          bk = 0
+          bd = bits_f64(0x46293E5939A08CEA)
+          k = 0
+          while k < 16
+            dx = pxi - jq_cx[k]
+            dy = pyi - jq_cy[k]
+            d = dx * dx + dy * dy
+            if d < bd
+              bd = d
+              bk = k
+            end
+            k = k + 1
+          end
+          wi = jq_wt[i]
+          jq_sx[bk] = jq_sx[bk] + pxi * wi
+          jq_sy[bk] = jq_sy[bk] + pyi * wi
+          jq_sw[bk] = jq_sw[bk] + wi
+        end
+        i = i + 1
+      end
+      k = 0
+      while k < 16
+        if jq_sw[k] > 0.0
+          jq_cx[k] = jq_sx[k] / jq_sw[k]
+          jq_cy[k] = jq_sy[k] / jq_sw[k]
+        end
+        k = k + 1
+      end
+      it = it + 1
+    end
+    mx = 0.0
+    k = 0
+    while k < 16
+      ax = jq_fabs(jq_cx[k])
+      ay = jq_fabs(jq_cy[k])
+      if ax > mx
+        mx = ax
+      end
+      if ay > mx
+        mx = ay
+      end
+      k = k + 1
+    end
+    if mx < bits_f64(0x3D719799812DEA11)
+      mx = 1.0
+    end
+    k = 0
+    while k < 16
+      q0 = jq_llround(jq_cx[k] / mx * 127.0)
+      q1 = jq_llround(jq_cy[k] / mx * 127.0)
+      if q0 > 127
+        q0 = 127
+      elif q0 < -127
+        q0 = -127
+      end
+      if q1 > 127
+        q1 = 127
+      elif q1 < -127
+        q1 = -127
+      end
+      jq_tc0[k] = q0
+      jq_tc1[k] = q1
+      jq_fx[k] = float(q0) / 127.0 * mx
+      jq_fy[k] = float(q1) / 127.0 * mx
+      k = k + 1
+    end
+    # Soft Huber/Winsor cap (2.0*rms)^2 prevents outlier hijacking
+    score = 0.0
+    i = 0
+    while i < ns
+      pxi = jq_px[i]
+      pyi = jq_py[i]
+      bd = bits_f64(0x46293E5939A08CEA)
+      k = 0
+      while k < 16
+        dx = pxi - jq_fx[k]
+        dy = pyi - jq_fy[k]
+        d = dx * dx + dy * dy
+        if d < bd
+          bd = d
+        end
+        k = k + 1
+      end
+      if bd > 4.0
+        bd = 4.0
+      end
+      score = score + jq_wt[i] * bd
+      i = i + 1
+    end
+    if score < best_score
+      best_score = score
+      k = 0
+      while k < 16
+        jq_cb0[k] = jq_tc0[k]
+        jq_cb1[k] = jq_tc1[k]
+        k = k + 1
+      end
+    end
+    ci = ci + 1
+  end
+  return 0
+end
+
+# Load codebook floats and return cbmax
+fn vq2d_prep_cb()
+  cbmax = 1.0
+  k = 0
+  while k < 16
+    c0 = float(jq_cb0[k])
+    c1 = float(jq_cb1[k])
+    jq_cbf0[k] = c0
+    jq_cbf1[k] = c1
+    if jq_fabs(c0) > cbmax
+      cbmax = jq_fabs(c0)
+    end
+    if jq_fabs(c1) > cbmax
+      cbmax = jq_fabs(c1)
+    end
+    k = k + 1
+  end
+  return cbmax
+end
+
+# Encode one row: reads w_mm (rw float32 mm_alloc_rw handle at byte offset 0..cols*4-4),
+# optional dimp_mm (use_dimp=0/1), writes encoded blocks into dst_mm at byte offset dst_off.
+# If write_rec=1, writes reconstructed float32 row into rec_mm at byte offset 0..cols*4-4.
+fn vq2d_encode_row_mm(dst_off, cols, cols_pad, sub16, use_gptq, use_dimp, write_rec)
+  vq2d_init_tables()
+  sub_sz = 32
+  g_per_blk = 8
+  blk_bytes = 70
+  if sub16 != 0
+    sub_sz = 16
+    g_per_blk = 16
+    blk_bytes = 74
+  end
+  nb = cols_pad >> 8
+  cbmax = vq2d_prep_cb()
+
+  # Zero pad tail of w_mm if cols_pad > cols
+  c = cols
+  while c < cols_pad
+    mm_f32_write(jq_w_mm, c, 0.0)
+    c = c + 1
+  end
+
+  b = 0
+  while b < nb
+    bp = dst_off + b * blk_bytes
+    i = 0
+    while i < blk_bytes
+      mm_u8_write(jq_dst_mm, bp + i, 0)
+      i = i + 1
+    end
+    bcol = b << 8
+    smax = 0.0
+
+    g = 0
+    while g < g_per_blk
+      cs = bcol + g * sub_sz
+      ce = cs + sub_sz
+      e = 0.0
+      ws = 0.0
+      c = cs
+      while c < ce
+        wi = 1.0
+        if use_dimp != 0
+          if c < cols
+            di = mm_f32_read(jq_dimp_mm, c)
+            wi = di * di
+          end
+        end
+        wv = mm_f32_read(jq_w_mm, c)
+        e = e + wi * wv * wv
+        ws = ws + wi
+        c = c + 1
+      end
+      if e <= 0.0
+        jq_gsc[g] = 0.0
+      else
+        rms = jq_sqrt(e / (ws + bits_f64(0x39B4484BFEEBC2A0)))
+        d0 = (rms / cbmax) * 1.15
+        best_d = d0
+        best_err = bits_f64(0x46293E5939A08CEA)
+        m = 0
+        while m < 3
+          mul = 1.0
+          if m == 0
+            mul = 0.68
+          elif m == 2
+            mul = 1.38
+          end
+          dt = d0 * mul
+          if dt > 0.0
+            it = 0
+            while it < 2
+              num = 0.0
+              den = 0.0
+              c = cs
+              while c < ce
+                w0 = 1.0
+                w1 = 1.0
+                if use_dimp != 0
+                  if c < cols
+                    di0 = mm_f32_read(jq_dimp_mm, c)
+                    w0 = di0 * di0
+                  end
+                  if (c + 1) < cols
+                    di1 = mm_f32_read(jq_dimp_mm, c + 1)
+                    w1 = di1 * di1
+                  end
+                end
+                x0 = mm_f32_read(jq_w_mm, c)
+                x1 = mm_f32_read(jq_w_mm, c + 1)
+                bk = 0
+                bd = bits_f64(0x46293E5939A08CEA)
+                k = 0
+                while k < 16
+                  e0 = x0 - dt * jq_cbf0[k]
+                  e1 = x1 - dt * jq_cbf1[k]
+                  dd = w0 * e0 * e0 + w1 * e1 * e1
+                  if dd < bd
+                    bd = dd
+                    bk = k
+                  end
+                  k = k + 1
+                end
+                num = num + w0 * x0 * jq_cbf0[bk] + w1 * x1 * jq_cbf1[bk]
+                den = den + w0 * jq_cbf0[bk] * jq_cbf0[bk] + w1 * jq_cbf1[bk] * jq_cbf1[bk]
+                c = c + 2
+              end
+              if den > 0.0
+                if num > 0.0
+                  dt = num / den
+                end
+              end
+              it = it + 1
+            end
+            err = 0.0
+            c = cs
+            while c < ce
+              w0 = 1.0
+              w1 = 1.0
+              if use_dimp != 0
+                if c < cols
+                  di0 = mm_f32_read(jq_dimp_mm, c)
+                  w0 = di0 * di0
+                end
+                if (c + 1) < cols
+                  di1 = mm_f32_read(jq_dimp_mm, c + 1)
+                  w1 = di1 * di1
+                end
+              end
+              x0 = mm_f32_read(jq_w_mm, c)
+              x1 = mm_f32_read(jq_w_mm, c + 1)
+              bd = bits_f64(0x46293E5939A08CEA)
+              k = 0
+              while k < 16
+                e0 = x0 - dt * jq_cbf0[k]
+                e1 = x1 - dt * jq_cbf1[k]
+                dd = w0 * e0 * e0 + w1 * e1 * e1
+                if dd < bd
+                  bd = dd
+                end
+                k = k + 1
+              end
+              err = err + bd
+              c = c + 2
+            end
+            if err < best_err
+              best_err = err
+              best_d = dt
+            end
+          end
+          m = m + 1
+        end
+        jq_gsc[g] = best_d
+        if best_d > smax
+          smax = best_d
+        end
+      end
+      g = g + 1
+    end
+
+    d16 = 0
+    if smax > 0.0
+      d16 = jq_f64_to_f16(smax / 15.0)
+    end
+    bd_blk = jq_f16_lut[d16]
+    d_off = bp + 68
+    if sub16 != 0
+      d_off = bp + 72
+    end
+    mm_u8_write(jq_dst_mm, d_off, d16 & 0xFF)
+    mm_u8_write(jq_dst_mm, d_off + 1, (d16 >> 8) & 0xFF)
+
+    sc_packed = 0
+    g = 0
+    while g < g_per_blk
+      qi = 0
+      if bd_blk > 0.0
+        qi = jq_llround(jq_gsc[g] / bd_blk)
+      end
+      if qi < 0
+        qi = 0
+      elif qi > 15
+        qi = 15
+      end
+      sc_packed = sc_packed | (qi << (g * 4))
+      dl = bd_blk * float(qi)
+
+      cs = bcol + g * sub_sz
+      ce = cs + sub_sz
+      c = cs
+      while c < ce
+        w0 = 1.0
+        w1 = 1.0
+        if use_dimp != 0
+          if c < cols
+            di0 = mm_f32_read(jq_dimp_mm, c)
+            w0 = di0 * di0
+          end
+          if (c + 1) < cols
+            di1 = mm_f32_read(jq_dimp_mm, c + 1)
+            w1 = di1 * di1
+          end
+        end
+        x0 = mm_f32_read(jq_w_mm, c)
+        x1 = mm_f32_read(jq_w_mm, c + 1)
+        bk = 0
+        bd = bits_f64(0x46293E5939A08CEA)
+        k = 0
+        while k < 16
+          e0 = x0 - dl * jq_cbf0[k]
+          e1 = x1 - dl * jq_cbf1[k]
+          dd = w0 * e0 * e0 + w1 * e1 * e1
+          if dd < bd
+            bd = dd
+            bk = k
+          end
+          k = k + 1
+        end
+        lc = c - bcol
+        ck = lc >> 6
+        in_ck = lc & 63
+        hi = in_ck >> 5
+        j = (in_ck & 31) >> 1
+        bo = bp + (ck << 4) + j
+        prev = mm_u8_read(jq_dst_mm, bo)
+        mm_u8_write(jq_dst_mm, bo, prev | (bk << (hi * 4)))
+
+        r0 = dl * jq_cbf0[bk]
+        r1 = dl * jq_cbf1[bk]
+        if write_rec != 0
+          if c < cols
+            mm_f32_write(jq_rec_mm, c, r0)
+          end
+          if (c + 1) < cols
+            mm_f32_write(jq_rec_mm, c + 1, r1)
+          end
+        end
+        if use_gptq != 0
+          if (c + 3) < cols
+            ea = 0.06 * ((x0 - r0) + (x1 - r1))
+            mm_f32_write(jq_w_mm, c + 2, mm_f32_read(jq_w_mm, c + 2) + ea)
+          end
+        end
+        c = c + 2
+      end
+      g = g + 1
+    end
+    nsc_b = 4
+    if sub16 != 0
+      nsc_b = 8
+    end
+    i = 0
+    while i < nsc_b
+      mm_u8_write(jq_dst_mm, bp + 64 + i, (sc_packed >> (i * 8)) & 0xFF)
+      i = i + 1
+    end
+    b = b + 1
+  end
+  return 0
+end
+
+# Write 40-byte JTQ2TensorHdr + 32-byte (cb0[16], cb1[16]) into dst_mm at off=0..71
+fn vq2d_write_hdr_mm(rows, cols, rows_pad, cols_pad, flags, n_esc, blob_bytes)
+  kmax = 32
+  if (flags & 32) != 0
+    kmax = 16
+  end
+  vq2d_wr_u32_dst( 0, rows)
+  vq2d_wr_u32_dst( 4, cols)
+  vq2d_wr_u32_dst( 8, rows_pad)
+  vq2d_wr_u32_dst( 12, cols_pad)
+  vq2d_wr_u32_dst( 16, flags)
+  mm_u8_write(jq_dst_mm, 20, 16)
+  mm_u8_write(jq_dst_mm, 21, 0)
+  mm_u8_write(jq_dst_mm, 22, kmax & 0xFF)
+  mm_u8_write(jq_dst_mm, 23, (kmax >> 8) & 0xFF)
+  vq2d_wr_u32_dst( 24, 0)
+  vq2d_wr_u32_dst( 28, n_esc)
+  vq2d_wr_u64_dst( 32, blob_bytes)
+  k = 0
+  while k < 16
+    mm_u8_write(jq_dst_mm, 40 + k, jq_cb0[k] & 0xFF)
+    mm_u8_write(jq_dst_mm, 56 + k, jq_cb1[k] & 0xFF)
+    k = k + 1
+  end
+  return 0
+end
+
+fn vq2d_wr_u32_dst(off, v)
+  mm_u8_write(jq_dst_mm, off, v & 0xFF)
+  mm_u8_write(jq_dst_mm, off + 1, (v >> 8) & 0xFF)
+  mm_u8_write(jq_dst_mm, off + 2, (v >> 16) & 0xFF)
+  mm_u8_write(jq_dst_mm, off + 3, (v >> 24) & 0xFF)
+  return 0
+end
+
+fn vq2d_wr_u64_dst(off, v)
+  vq2d_wr_u32_dst( off, v & 0xFFFFFFFF)
+  vq2d_wr_u32_dst( off + 4, (v >> 32) & 0xFFFFFFFF)
+  return 0
+end
+
+fn vq2d_rd_u16_src(off)
+  return mm_u8_read(jq_src_mm, off) | (mm_u8_read(jq_src_mm, off + 1) << 8)
+end
+
+fn vq2d_rd_u32_src(off)
+  return mm_u8_read(jq_src_mm, off) | (mm_u8_read(jq_src_mm, off + 1) << 8) | (mm_u8_read(jq_src_mm, off + 2) << 16) | (mm_u8_read(jq_src_mm, off + 3) << 24)
+end
+
+fn vq2d_rd_u64_src(off)
+  return vq2d_rd_u32_src( off) | (vq2d_rd_u32_src( off + 4) << 32)
+end
+
+# Dequantize one full VQ2D tensor from mmap/mm_alloc_rw handle src_mm (starting at byte base_off)
+# into float32 mm_alloc_rw handle out_mm[0..rows*cols-1]
+fn vq2d_dequant_tensor_mm(base_off)
+  vq2d_init_tables()
+  rows = vq2d_rd_u32_src( base_off)
+  cols = vq2d_rd_u32_src( base_off + 4)
+  rows_pad = vq2d_rd_u32_src( base_off + 8)
+  cols_pad = vq2d_rd_u32_src( base_off + 12)
+  flags = vq2d_rd_u32_src( base_off + 16)
+  n_esc = vq2d_rd_u32_src( base_off + 28)
+  sub16 = (flags & 32) != 0
+  blk_bytes = vq2d_blk_bytes(flags)
+  nb = cols_pad >> 8
+  blocks = base_off + 72
+
+  k = 0
+  while k < 16
+    jq_cb0[k] = jq_s8(mm_u8_read(jq_src_mm, base_off + 40 + k))
+    jq_cb1[k] = jq_s8(mm_u8_read(jq_src_mm, base_off + 56 + k))
+    k = k + 1
+  end
+
+  r = 0
+  while r < rows
+    rp = blocks + r * nb * blk_bytes
+    row_base = r * cols
+    b = 0
+    while b < nb
+      bp = rp + b * blk_bytes
+      d_off = bp + 68
+      sc64 = 0
+      if sub16
+        d_off = bp + 72
+        sc64 = vq2d_rd_u64_src( bp + 64)
+      else
+        sc64 = vq2d_rd_u32_src( bp + 64)
+      end
+      d = jq_f16_lut[vq2d_rd_u16_src( d_off)]
+      ck = 0
+      while ck < 4
+        hi = 0
+        while hi < 2
+          j = 0
+          while j < 16
+            idx = (mm_u8_read(jq_src_mm, bp + (ck << 4) + j) >> (hi * 4)) & 15
+            c0 = (b << 8) + (ck << 6) + (hi << 5) + (j << 1)
+            g = (ck << 1) + hi
+            if sub16
+              g = (ck << 2) + (hi << 1) + (j >> 3)
+            end
+            dl = d * float((sc64 >> (g * 4)) & 15)
+            if c0 < cols
+              mm_f32_write(jq_rec_mm, row_base + c0, dl * float(jq_cb0[idx]))
+            end
+            if (c0 + 1) < cols
+              mm_f32_write(jq_rec_mm, row_base + c0 + 1, dl * float(jq_cb1[idx]))
+            end
+            j = j + 1
+          end
+          hi = hi + 1
+        end
+        ck = ck + 1
+      end
+      b = b + 1
+    end
+    r = r + 1
+  end
+
+  if (flags & 16) != 0
+    if n_esc > 0
+      esc_rel = vq2d_esc_rel_off(rows_pad, cols_pad, flags)
+      roff_bytes = (((rows_pad + 1) * 4) + 7) & (0 - 8)
+      roff_base = blocks + esc_rel
+      ents_base = roff_base + roff_bytes
+      r = 0
+      while r < rows
+        e0 = vq2d_rd_u32_src( roff_base + r * 4)
+        e1 = vq2d_rd_u32_src( roff_base + (r + 1) * 4)
+        row_base = r * cols
+        e = e0
+        while e < e1
+          eo = ents_base + e * 4
+          c = vq2d_rd_u16_src( eo)
+          df16 = vq2d_rd_u16_src( eo + 2)
+          if c < cols
+            mm_f32_write(jq_rec_mm, row_base + c, mm_f32_read(jq_rec_mm, row_base + c) + jq_f16_lut[df16])
+          end
+          e = e + 1
+        end
+        r = r + 1
+      end
+    end
+  end
+  return 0
+end
+
+# Exact INT8/SDOT reference matvec matching VM & ARM64 TBL1+SDOT kernel
+fn vq2d_matvec_mm(base_off)
+  vq2d_init_tables()
+  rows = vq2d_rd_u32_src( base_off)
+  cols = vq2d_rd_u32_src( base_off + 4)
+  rows_pad = vq2d_rd_u32_src( base_off + 8)
+  cols_pad = vq2d_rd_u32_src( base_off + 12)
+  flags = vq2d_rd_u32_src( base_off + 16)
+  n_esc = vq2d_rd_u32_src( base_off + 28)
+  sub16 = (flags & 32) != 0
+  blk_bytes = vq2d_blk_bytes(flags)
+  nb = cols_pad >> 8
+  ng = cols_pad >> 5
+  blocks = base_off + 72
+
+  k = 0
+  while k < 16
+    jq_cb0[k] = jq_s8(mm_u8_read(jq_src_mm, base_off + 40 + k))
+    jq_cb1[k] = jq_s8(mm_u8_read(jq_src_mm, base_off + 56 + k))
+    k = k + 1
+  end
+
+  g = 0
+  while g < ng
+    c0 = g << 5
+    amax = 0.0
+    i = 0
+    while i < 32
+      if (c0 + i) < cols
+        av = jq_fabs(mm_f32_read(jq_x_mm, c0 + i))
+        if av > amax
+          amax = av
+        end
+      end
+      i = i + 1
+    end
+    sc = 1.0
+    if amax > 0.0
+      sc = amax / 127.0
+    end
+    inv = 1.0 / sc
+    jq_xsc[g] = sc
+    j = 0
+    while j < 16
+      v0 = 0.0
+      v1 = 0.0
+      if (c0 + 2 * j) < cols
+        v0 = mm_f32_read(jq_x_mm, c0 + 2 * j)
+      end
+      if (c0 + 2 * j + 1) < cols
+        v1 = mm_f32_read(jq_x_mm, c0 + 2 * j + 1)
+      end
+      q0 = jq_rint_even(v0 * inv)
+      q1 = jq_rint_even(v1 * inv)
+      if q0 > 127
+        q0 = 127
+      elif q0 < -127
+        q0 = -127
+      end
+      if q1 > 127
+        q1 = 127
+      elif q1 < -127
+        q1 = -127
+      end
+      jq_xe[g * 16 + j] = q0
+      jq_xo[g * 16 + j] = q1
+      j = j + 1
+    end
+    g = g + 1
+  end
+
+  r = 0
+  while r < rows
+    rp = blocks + r * nb * blk_bytes
+    acc = 0.0
+    b = 0
+    while b < nb
+      bp = rp + b * blk_bytes
+      d_off = bp + 68
+      sc64 = 0
+      if sub16
+        d_off = bp + 72
+        sc64 = vq2d_rd_u64_src( bp + 64)
+      else
+        sc64 = vq2d_rd_u32_src( bp + 64)
+      end
+      d = jq_f16_lut[vq2d_rd_u16_src( d_off)]
+      sqf = 0.0
+      ck = 0
+      while ck < 4
+        hi = 0
+        while hi < 2
+          g = (b << 3) + (ck << 1) + hi
+          gb = g << 4
+          if sub16
+            d0 = 0
+            d1 = 0
+            j = 0
+            while j < 8
+              idx = (mm_u8_read(jq_src_mm, bp + (ck << 4) + j) >> (hi * 4)) & 15
+              d0 = d0 + jq_cb0[idx] * jq_xe[gb + j] + jq_cb1[idx] * jq_xo[gb + j]
+              j = j + 1
+            end
+            while j < 16
+              idx = (mm_u8_read(jq_src_mm, bp + (ck << 4) + j) >> (hi * 4)) & 15
+              d1 = d1 + jq_cb0[idx] * jq_xe[gb + j] + jq_cb1[idx] * jq_xo[gb + j]
+              j = j + 1
+            end
+            s0 = (sc64 >> (((ck << 2) + (hi << 1)) * 4)) & 15
+            s1 = (sc64 >> (((ck << 2) + (hi << 1) + 1) * 4)) & 15
+            sqf = sqf + float(d0 * s0 + d1 * s1) * jq_xsc[g]
+          else
+            dot = 0
+            j = 0
+            while j < 16
+              idx = (mm_u8_read(jq_src_mm, bp + (ck << 4) + j) >> (hi * 4)) & 15
+              dot = dot + jq_cb0[idx] * jq_xe[gb + j] + jq_cb1[idx] * jq_xo[gb + j]
+              j = j + 1
+            end
+            sc = (sc64 >> (((ck << 1) + hi) * 4)) & 15
+            sqf = sqf + float(dot * sc) * jq_xsc[g]
+          end
+          hi = hi + 1
+        end
+        ck = ck + 1
+      end
+      acc = acc + sqf * d
+      b = b + 1
+    end
+    mm_f32_write(jq_y_mm, r, acc)
+    r = r + 1
+  end
+
+  if (flags & 16) != 0
+    if n_esc > 0
+      esc_rel = vq2d_esc_rel_off(rows_pad, cols_pad, flags)
+      roff_bytes = (((rows_pad + 1) * 4) + 7) & (0 - 8)
+      roff_base = blocks + esc_rel
+      ents_base = roff_base + roff_bytes
+      r = 0
+      while r < rows
+        acc = mm_f32_read(jq_y_mm, r)
+        e0 = vq2d_rd_u32_src( roff_base + r * 4)
+        e1 = vq2d_rd_u32_src( roff_base + (r + 1) * 4)
+        e = e0
+        while e < e1
+          eo = ents_base + e * 4
+          c = vq2d_rd_u16_src( eo)
+          df16 = vq2d_rd_u16_src( eo + 2)
+          if c < cols
+            acc = acc + jq_f16_lut[df16] * mm_f32_read(jq_x_mm, c)
+          end
+          e = e + 1
+        end
+        mm_f32_write(jq_y_mm, r, acc)
+        r = r + 1
+      end
+    end
+  end
+  return 0
+end
