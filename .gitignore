@@ -5,6 +5,9 @@ __pycache__/
 *.pyc
 native/jytron
 native/jytronc
+native/jquant/jquant
+native/jquant/gguf2jtq2
+native/jquant/jtq2_export_bench
 kutup/kutupc
 kutup/kutupc_asan
 kutup/kutup-fmt

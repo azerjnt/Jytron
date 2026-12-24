@@ -18,7 +18,14 @@ jytron models                                # Catalog, cache & RAM fit
 jytron rm qwen:0.5b
 ```
 
-No per-architecture or quantization wizard is needed: one unified ARM64 engine (auto-built and cached at `~/.cache/jytron/bin/jytron_llm.elf`) handles `F32/F16/Q8_0/Q4_0/Q4_1/Q5_0/Q5_1/Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/IQ4_XS/IQ4_NL/IQ3_XXS`, MoE (`OLMoE` Tulu template), runtime `AT_HWCAP_ASIMDDP` (`SDOT.4s` vs ARMv8.0 fallback), NEON-transposed `_4row` kernels (`q4_k`/`q5_0`/`q6_k`/`q2_k`/`q4_0`/`q3_k`/`iq4_nl`/`q5_k`), and automatic `< 512 KiB -> 1T` dispatch.
+No per-architecture or quantization wizard is needed: one unified ARM64 engine (auto-built and cached at `~/.cache/jytron/bin/jytron_llm.elf`) handles `F32/F16/Q8_0/Q4_0/Q4_1/Q5_0/Q5_1/Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/IQ4_XS/IQ4_NL/IQ3_XXS` plus custom `JTQ2` (`GGML_TYPE_JTQ2 = 100`), MoE (`OLMoE` Tulu template), runtime `AT_HWCAP_ASIMDDP` (`SDOT.4s` vs ARMv8.0 fallback), NEON-transposed `_4row` kernels (`q4_k`/`q5_0`/`q6_k`/`q2_k`/`q4_0`/`q3_k`/`iq4_nl`/`q5_k`), and automatic `< 512 KiB -> 1T` dispatch.
+
+### `JTQ2` Zero-Copy Quantization Toolkit (`v2.3.0`, opt-in alongside `Q2_K`)
+
+`native/jquant/` ships the standalone C99 `JTQ2` encoder/CLI (`jquant`), multi-threaded GGUF v2/v3 converter (`gguf2jtq2`), and benchmark exporter (`jtq2_export_bench`):
+- Presets `j1.5..j6` (`1.38..6.21 bpw`) using 4-row dual-bitstream `tANS` (`TL=11`), FP16 LS-refit row scales, inline pair+FP16 escapes, optional diagonal importance (`--dimp`), and zero-copy mmap layout with 16 B tail guard (`GGML_TYPE_JTQ2 = 100`).
+- `gguf2jtq2 in.gguf out.gguf --preset j2 --threads 8 [--quant-embd] [--dimp imp.f32]` converts `F32/F16/Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/IQ4_NL/IQ4_XS` tensors while preserving metadata, tokenizer, norms, and biases.
+- Supported natively in both the C11 VM (`jtq2_matvec_mmap`) and zero-libc AArch64 ELF64 compiler (`mv_mode = 31`); see [`native/jquant/README.md`](native/jquant/README.md) for measured SQNR, parity, and pending real-device benchmarks. (`Q2_K` remains supported.)
 
 ### Jytron v20 Quick Start (`.jyt`)
 
