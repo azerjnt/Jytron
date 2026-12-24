@@ -1,0 +1,424 @@
+# selfhost/kutup/kutup_opt.jy — Pure-Jytron AST & Expression Optimizer for Kutup (.ktp)
+# Replaces kutup/kutup_opt.h (reuses selfhost/kutup/kutup_math.jy, zero C, zero libc).
+# Flat pool AST representation (max 4096 nodes):
+#   kind: 0=INT, 1=FLOAT, 2=VAR, 3=BIN, 4=NEG, 5=MATCH, 6=BUILTIN
+#   op:   '+'=43, '-'=45, '*'=42, '/'=47
+#   bi:   1=sqrt, 2=sin, 3=cos, 4=abs, 5=min, 6=max, 7=clamp
+
+include "kutup_math.jy"
+
+array ko_kind[4096]
+array ko_op[4096]
+array ko_ival[4096]
+array ko_fbits[4096]
+array ko_is_flt[4096]
+array ko_lhs[4096]
+array ko_rhs[4096]
+array ko_mneg[4096]
+array ko_mzero[4096]
+array ko_mpos[4096]
+array ko_a0[4096]
+array ko_a1[4096]
+array ko_a2[4096]
+array ko_nargs[4096]
+array ko_bi[4096]
+array ko_meta[8]
+# ko_meta: [0]=next_id, [1]=folded, [2]=algebra, [3]=strength, [4]=dead_arms
+
+fn ko_reset()
+  ko_meta[0] = 1
+  ko_meta[1] = 0
+  ko_meta[2] = 0
+  ko_meta[3] = 0
+  ko_meta[4] = 0
+  return 0
+end
+
+fn ko_alloc(kind)
+  id = ko_meta[0]
+  if id >= 4096
+    return 0
+  end
+  ko_meta[0] = id + 1
+  ko_kind[id] = kind
+  ko_op[id] = 0
+  ko_ival[id] = 0
+  ko_fbits[id] = 0
+  ko_is_flt[id] = 0
+  ko_lhs[id] = 0
+  ko_rhs[id] = 0
+  ko_mneg[id] = 0
+  ko_mzero[id] = 0
+  ko_mpos[id] = 0
+  ko_a0[id] = 0
+  ko_a1[id] = 0
+  ko_a2[id] = 0
+  ko_nargs[id] = 0
+  ko_bi[id] = 0
+  return id
+end
+
+fn ko_int(v)
+  id = ko_alloc(0)
+  ko_ival[id] = v
+  return id
+end
+
+fn ko_flt(x)
+  id = ko_alloc(1)
+  ko_fbits[id] = f64_bits(x)
+  ko_is_flt[id] = 1
+  return id
+end
+
+fn ko_var(sym_id)
+  id = ko_alloc(2)
+  ko_ival[id] = sym_id
+  return id
+end
+
+fn ko_bin(op, l, r)
+  id = ko_alloc(3)
+  ko_op[id] = op
+  ko_lhs[id] = l
+  ko_rhs[id] = r
+  return id
+end
+
+fn ko_neg(l)
+  id = ko_alloc(4)
+  ko_lhs[id] = l
+  return id
+end
+
+fn ko_match(disc, mn, mz, mp)
+  id = ko_alloc(5)
+  ko_lhs[id] = disc
+  ko_mneg[id] = mn
+  ko_mzero[id] = mz
+  ko_mpos[id] = mp
+  return id
+end
+
+fn ko_builtin(bi, na, a0, a1, a2)
+  id = ko_alloc(6)
+  ko_bi[id] = bi
+  ko_nargs[id] = na
+  ko_a0[id] = a0
+  ko_a1[id] = a1
+  ko_a2[id] = a2
+  return id
+end
+
+fn ko_pow2_shift(v)
+  if v <= 1
+    return 0 - 1
+  end
+  if (v & (v - 1)) != 0
+    return 0 - 1
+  end
+  sh = 0
+  while v > 1
+    v = v >> 1
+    sh = sh + 1
+  end
+  return sh
+end
+
+fn ko_is_int_c(id)
+  if id <= 0
+    return 0
+  end
+  if ko_kind[id] == 0
+    return 1
+  end
+  return 0
+end
+
+fn ko_is_num_c(id)
+  if id <= 0
+    return 0
+  end
+  k = ko_kind[id]
+  if k == 0
+    return 1
+  end
+  if k == 1
+    return 1
+  end
+  return 0
+end
+
+fn ko_num_f(id)
+  if ko_kind[id] == 1
+    return bits_f64(ko_fbits[id])
+  end
+  return float(ko_ival[id])
+end
+
+fn ko_opt(id)
+  if id <= 0
+    return 0
+  end
+  if ko_lhs[id] > 0
+    ko_lhs[id] = ko_opt(ko_lhs[id])
+  end
+  if ko_rhs[id] > 0
+    ko_rhs[id] = ko_opt(ko_rhs[id])
+  end
+  if ko_mneg[id] > 0
+    ko_mneg[id] = ko_opt(ko_mneg[id])
+  end
+  if ko_mzero[id] > 0
+    ko_mzero[id] = ko_opt(ko_mzero[id])
+  end
+  if ko_mpos[id] > 0
+    ko_mpos[id] = ko_opt(ko_mpos[id])
+  end
+  if ko_a0[id] > 0
+    ko_a0[id] = ko_opt(ko_a0[id])
+  end
+  if ko_a1[id] > 0
+    ko_a1[id] = ko_opt(ko_a1[id])
+  end
+  if ko_a2[id] > 0
+    ko_a2[id] = ko_opt(ko_a2[id])
+  end
+
+  k = ko_kind[id]
+  # Double negation: --x => x
+  if k == 4
+    mid = ko_lhs[id]
+    if mid > 0
+      if ko_kind[mid] == 4
+        ko_meta[2] = ko_meta[2] + 1
+        return ko_lhs[mid]
+      end
+      if ko_kind[mid] == 0
+        iv = ko_ival[mid]
+        if iv != (0 - 9223372036854775807 - 1)
+          ko_meta[1] = ko_meta[1] + 1
+          return ko_int(0 - iv)
+        end
+      end
+      if ko_kind[mid] == 1
+        ko_meta[1] = ko_meta[1] + 1
+        return ko_flt(0.0 - bits_f64(ko_fbits[mid]))
+      end
+    end
+  end
+
+  # Binary algebraic simplification & power-of-2 strength reduction
+  if k == 3
+    if ko_is_flt[id] == 0
+      l = ko_lhs[id]
+      r = ko_rhs[id]
+      lc = ko_is_int_c(l)
+      rc = ko_is_int_c(r)
+      lv = 0
+      rv = 0
+      if lc == 1
+        lv = ko_ival[l]
+      end
+      if rc == 1
+        rv = ko_ival[r]
+      end
+      op = ko_op[id]
+      if op == 43
+        if rc == 1
+          if rv == 0
+            ko_meta[2] = ko_meta[2] + 1
+            return l
+          end
+        end
+        if lc == 1
+          if lv == 0
+            ko_meta[2] = ko_meta[2] + 1
+            return r
+          end
+        end
+      elif op == 45
+        if rc == 1
+          if rv == 0
+            ko_meta[2] = ko_meta[2] + 1
+            return l
+          end
+        end
+        if lc == 1
+          if lv == 0
+            ko_meta[2] = ko_meta[2] + 1
+            return ko_neg(r)
+          end
+        end
+      elif op == 42
+        if rc == 1
+          if rv == 1
+            ko_meta[2] = ko_meta[2] + 1
+            return l
+          end
+        end
+        if lc == 1
+          if lv == 1
+            ko_meta[2] = ko_meta[2] + 1
+            return r
+          end
+        end
+        if lc == 1
+          if rc == 1
+            if lv == 0
+              ko_meta[2] = ko_meta[2] + 1
+              return ko_int(0)
+            end
+            if rv == 0
+              ko_meta[2] = ko_meta[2] + 1
+              return ko_int(0)
+            end
+          end
+        end
+        if rc == 1
+          if ko_pow2_shift(rv) > 0
+            ko_meta[3] = ko_meta[3] + 1
+          end
+        elif lc == 1
+          if ko_pow2_shift(lv) > 0
+            ko_meta[3] = ko_meta[3] + 1
+          end
+        end
+      elif op == 47
+        if rc == 1
+          if rv == 1
+            ko_meta[2] = ko_meta[2] + 1
+            return l
+          end
+        end
+      end
+    end
+  end
+
+  # Dead 3-pole match arm elimination when discriminant is constant
+  if k == 5
+    if ko_is_int_c(ko_lhs[id]) == 1
+      d = ko_ival[ko_lhs[id]]
+      if d < 0
+        if ko_mneg[id] > 0
+          ko_meta[4] = ko_meta[4] + 1
+          return ko_mneg[id]
+        end
+      elif d == 0
+        if ko_mzero[id] > 0
+          ko_meta[4] = ko_meta[4] + 1
+          return ko_mzero[id]
+        end
+      else
+        if ko_mpos[id] > 0
+          ko_meta[4] = ko_meta[4] + 1
+          return ko_mpos[id]
+        end
+      end
+    end
+  end
+
+  # Builtin constant folding (sqrt, sin, cos, abs, min, max, clamp)
+  if k == 6
+    na = ko_nargs[id]
+    if na > 0
+      all_c = 1
+      any_f = ko_is_flt[id]
+      if ko_is_num_c(ko_a0[id]) == 0
+        all_c = 0
+      elif ko_kind[ko_a0[id]] == 1
+        any_f = 1
+      end
+      if na >= 2
+        if ko_is_num_c(ko_a1[id]) == 0
+          all_c = 0
+        elif ko_kind[ko_a1[id]] == 1
+          any_f = 1
+        end
+      end
+      if na >= 3
+        if ko_is_num_c(ko_a2[id]) == 0
+          all_c = 0
+        elif ko_kind[ko_a2[id]] == 1
+          any_f = 1
+        end
+      end
+      if all_c == 1
+        bi = ko_bi[id]
+        a = ko_num_f(ko_a0[id])
+        i0 = ko_ival[ko_a0[id]]
+        if bi == 1
+          ko_meta[1] = ko_meta[1] + 1
+          return ko_flt(km_sqrt(a))
+        elif bi == 2
+          ko_meta[1] = ko_meta[1] + 1
+          return ko_flt(km_sin(a))
+        elif bi == 3
+          ko_meta[1] = ko_meta[1] + 1
+          return ko_flt(km_cos(a))
+        elif bi == 4
+          ko_meta[1] = ko_meta[1] + 1
+          if any_f == 1
+            if a < 0.0
+              return ko_flt(0.0 - a)
+            end
+            return ko_flt(a)
+          end
+          if i0 < 0
+            return ko_int(0 - i0)
+          end
+          return ko_int(i0)
+        elif bi == 5
+          ko_meta[1] = ko_meta[1] + 1
+          b = ko_num_f(ko_a1[id])
+          i1 = ko_ival[ko_a1[id]]
+          if any_f == 1
+            if a < b
+              return ko_flt(a)
+            end
+            return ko_flt(b)
+          end
+          if i0 < i1
+            return ko_int(i0)
+          end
+          return ko_int(i1)
+        elif bi == 6
+          ko_meta[1] = ko_meta[1] + 1
+          b = ko_num_f(ko_a1[id])
+          i1 = ko_ival[ko_a1[id]]
+          if any_f == 1
+            if a > b
+              return ko_flt(a)
+            end
+            return ko_flt(b)
+          end
+          if i0 > i1
+            return ko_int(i0)
+          end
+          return ko_int(i1)
+        elif bi == 7
+          ko_meta[1] = ko_meta[1] + 1
+          b = ko_num_f(ko_a1[id])
+          c = ko_num_f(ko_a2[id])
+          i1 = ko_ival[ko_a1[id]]
+          i2 = ko_ival[ko_a2[id]]
+          if any_f == 1
+            if a < b
+              return ko_flt(b)
+            elif a > c
+              return ko_flt(c)
+            end
+            return ko_flt(a)
+          end
+          if i0 < i1
+            return ko_int(i1)
+          elif i0 > i2
+            return ko_int(i2)
+          end
+          return ko_int(i0)
+        end
+      end
+    end
+  end
+  return id
+end

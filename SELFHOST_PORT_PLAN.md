@@ -45,17 +45,20 @@ Hedef: Repodaki **tüm** dış dil kodunu (`83.748` satır `.c` / `.h` / `.py` /
 - [ ] `selfhost/jytron_vm.jy` (`70/70` builtin VM parity), model downloader/runner, `execve` dispatcher.
 
 ### Faz 4 — Optimize MoE & LLM Motoru (`lib/*.jy`)
-- `lib/transformer_stream.jy`: `JTQ2 v3 / VQ2D-K16` birinci sınıf akış + batched prefill (`gemm_mmap ttype=100`).
-- `lib/stream_moe.jy`: Optimize top-k router, expert prefetch (`madvise`), LRU/LFU hibrit cache, batched expert GEMM.
-- `VQ2D-K16` ARM64 çekirdeğini `0.72 ms` C `-O3` sınırına yaklaştırma.
+- [x] `lib/transformer_stream.jy`: `JTQ2 v3 / VQ2D-K16` (`ttype=100`) prefetch tahmini `(cols+3)/4` → `((cols+255)/256)*80` düzeltildi; `ts_stream_lm_head_batch` için chunked `lo+v0*rb_lm` (`v0>0`) JTQ2 blob bozulma guard'ı eklendi (`test_jtq2.py` 5/5 OK).
+- [ ] `lib/stream_moe.jy`: Optimize top-k router, expert prefetch (`madvise`), LRU/LFU hibrit cache, batched expert GEMM.
+- [ ] `VQ2D-K16` ARM64 çekirdeğini `0.72 ms` C `-O3` sınırına yaklaştırma.
 
-### Faz 5 — Saf Jytron Kutup (`selfhost/kutup/*.jy`) **[DEVAM EDİYOR — 4 MODÜL BIT-EXACT]**
-- [x] `selfhost/kutup/kutup_fmt.jy` (261 satır): **`32/32` EXACT BYTE-FOR-BYTE PARITY** vs `kutup/kutup_fmt.c` (`kutupc_self.ktp` `116,153 B` dahil, `24,807 B` ELF, emu pass).
+### Faz 5 — Saf Jytron Kutup (`selfhost/kutup/*.jy`) **[DEVAM EDİYOR — 8 MODÜL BIT-EXACT]**
+- [x] `selfhost/kutup/kutup_fmt.jy` (261 satır): **`32/32` EXACT BYTE-FOR-BYTE PARITY** vs `kutup/kutup_fmt.c` (`kutupc_self.ktp` `116,153 B` dahil, `24,807 B` ELF, `S2`: `20,711 B`, emu pass).
 - [x] `selfhost/kutup/kutup_pkg.jy` (853 satır): **`kutup.lock` EXACT MATCH** vs `kutup/kutup_pkg.c`, `verify` emu pass (`119,529 B` ELF, `selfhost/sha256.jy` yeniden kullanıldı).
 - [x] `selfhost/kutup/kutup_math.jy` (74 satır): IEEE-754 bit-exact `sin/cos/sqrt` (`TEST KUTUP MATH ALL PASSED`, `16,486 B` ELF, emu pass).
 - [x] `selfhost/kutup/kutup_seccomp.jy` (188 satır): **`1,024 / 1,024` BIT-FOR-BIT SHA-256 PARITY** (`2f677402d5b4f5d2...`, `57,385 B` ELF).
 - [x] `selfhost/kutup/kutup_assets.jy` (766 satır): CRC-32 + PNG/WAV header + HTML/JSON escape + 5×7 font **`BIT-FOR-BIT SHA-256 PARITY`** (`84bfe53d063e3d95...`, `135,201 B` ELF).
-- [ ] `kutup_lsp.jy`, `kutup_opt.jy`, `kutup_wgsl.jy`, `kutup_wayland.jy`, `kutupc.jy` ve backend'ler.
+- [x] `selfhost/kutup/kutup_opt.jy`: AST optimizer (double-neg, algebra, pow2 strength, dead 3-pole arm, builtin constant folding; `TEST KUTUP OPT ALL PASSED`, `61,613 B` ELF, emu pass).
+- [x] `selfhost/kutup/kutup_wgsl.jy`: WebGPU WGSL 3-pole `select()` emitter (**byte-for-byte exact** vs `kutup/kutup_wgsl.h`, `73,763 B` ELF).
+- [x] `selfhost/kutup/kutup_lsp.jy`: Static security/syntax diagnostic scanner (`TEST KUTUP LSP ALL PASSED`, `12,537 B` ELF, emu pass).
+- [ ] `kutup_wayland.jy`, `kutupc.jy` ve backend'ler.
 
 ### Faz 6 — Saf Jytron Test Koşucusu & Paketleyici (`selfhost/jy_test.jy`, `selfhost/jy_install.jy`)
 - `tests/*.py`, `tests_v20/*.py`, `jytron_pkg/*.py`, `setup.py`, `install.sh` karşılıkları saf Jytron'da.

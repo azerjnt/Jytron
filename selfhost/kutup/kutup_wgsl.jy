@@ -1,0 +1,250 @@
+# selfhost/kutup/kutup_wgsl.jy — Pure-Jytron WebGPU WGSL Shader Emitter for Kutup (.ktp)
+# Replaces kutup/kutup_wgsl.h (zero C, zero libc). Reuses kutup_opt.jy flat AST pool!
+# Emits clean WGSL branchless select() 3-pole expressions & fragment/compute shaders to kw_out[].
+
+include "kutup_opt.jy"
+
+pack8 kw_out[65536]
+array kw_pos[2]
+
+fn kw_ch(c)
+  p = kw_pos[0]
+  if p < 65535
+    u8_write(kw_out, p, c)
+    kw_pos[0] = p + 1
+  end
+  return 0
+end
+
+fn kw_int(v)
+  if v < 0
+    kw_ch(45)
+    v = 0 - v
+  end
+  if v == 0
+    kw_ch(48)
+    return 0
+  end
+  start = kw_pos[0]
+  while v > 0
+    d = v % 10
+    kw_ch(48 + d)
+    v = v / 10
+  end
+  l = start
+  r = kw_pos[0] - 1
+  while l < r
+    a = u8_read(kw_out, l)
+    b = u8_read(kw_out, r)
+    u8_write(kw_out, l, b)
+    u8_write(kw_out, r, a)
+    l = l + 1
+    r = r - 1
+  end
+  return 0
+end
+
+fn kw_lit_id(lid)
+  # 0="0", 1="(", 2=")", 3="(-(", 4="))", 5="select(select(", 6=", ", 7=", (", 8=") == 0), ", 9=") < 0)"
+  # 10="sqrt(", 11="sin(", 12="cos(", 13="abs(", 14="min(", 15="max(", 16="clamp("
+  # 17="v", 18="x", 19="y", 20=" + ", 21=" - ", 22=" * ", 23=" / "
+  if lid == 0
+    kw_ch(48)
+  elif lid == 1
+    kw_ch(40)
+  elif lid == 2
+    kw_ch(41)
+  elif lid == 3
+    kw_ch(40)
+    kw_ch(45)
+    kw_ch(40)
+  elif lid == 4
+    kw_ch(41)
+    kw_ch(41)
+  elif lid == 5
+    kw_ch(115)
+    kw_ch(101)
+    kw_ch(108)
+    kw_ch(101)
+    kw_ch(99)
+    kw_ch(116)
+    kw_ch(40)
+    kw_ch(115)
+    kw_ch(101)
+    kw_ch(108)
+    kw_ch(101)
+    kw_ch(99)
+    kw_ch(116)
+    kw_ch(40)
+  elif lid == 6
+    kw_ch(44)
+    kw_ch(32)
+  elif lid == 7
+    kw_ch(44)
+    kw_ch(32)
+    kw_ch(40)
+  elif lid == 8
+    kw_ch(41)
+    kw_ch(32)
+    kw_ch(61)
+    kw_ch(61)
+    kw_ch(32)
+    kw_ch(48)
+    kw_ch(41)
+    kw_ch(44)
+    kw_ch(32)
+  elif lid == 9
+    kw_ch(41)
+    kw_ch(32)
+    kw_ch(60)
+    kw_ch(32)
+    kw_ch(48)
+    kw_ch(41)
+  elif lid == 10
+    kw_ch(115)
+    kw_ch(113)
+    kw_ch(114)
+    kw_ch(116)
+    kw_ch(40)
+  elif lid == 11
+    kw_ch(115)
+    kw_ch(105)
+    kw_ch(110)
+    kw_ch(40)
+  elif lid == 12
+    kw_ch(99)
+    kw_ch(111)
+    kw_ch(115)
+    kw_ch(40)
+  elif lid == 13
+    kw_ch(97)
+    kw_ch(98)
+    kw_ch(115)
+    kw_ch(40)
+  elif lid == 14
+    kw_ch(109)
+    kw_ch(105)
+    kw_ch(110)
+    kw_ch(40)
+  elif lid == 15
+    kw_ch(109)
+    kw_ch(97)
+    kw_ch(120)
+    kw_ch(40)
+  elif lid == 16
+    kw_ch(99)
+    kw_ch(108)
+    kw_ch(97)
+    kw_ch(109)
+    kw_ch(112)
+    kw_ch(40)
+  elif lid == 17
+    kw_ch(118)
+  elif lid == 18
+    kw_ch(120)
+  elif lid == 19
+    kw_ch(121)
+  elif lid == 20
+    kw_ch(32)
+    kw_ch(43)
+    kw_ch(32)
+  elif lid == 21
+    kw_ch(32)
+    kw_ch(45)
+    kw_ch(32)
+  elif lid == 22
+    kw_ch(32)
+    kw_ch(42)
+    kw_ch(32)
+  elif lid == 23
+    kw_ch(32)
+    kw_ch(47)
+    kw_ch(32)
+  end
+  return 0
+end
+
+fn kw_emit_expr(id)
+  if id <= 0
+    kw_lit_id(0)
+    return 0
+  end
+  k = ko_kind[id]
+  if k == 0
+    kw_int(ko_ival[id])
+  elif k == 1
+    iv = int(bits_f64(ko_fbits[id]))
+    kw_int(iv)
+    kw_ch(46)
+    kw_ch(48)
+  elif k == 2
+    sym = ko_ival[id]
+    if sym == 1
+      kw_lit_id(18)
+    elif sym == 2
+      kw_lit_id(19)
+    else
+      kw_lit_id(17)
+      kw_int(sym)
+    end
+  elif k == 4
+    kw_lit_id(3)
+    kw_emit_expr(ko_lhs[id])
+    kw_lit_id(4)
+  elif k == 3
+    kw_lit_id(1)
+    kw_emit_expr(ko_lhs[id])
+    op = ko_op[id]
+    if op == 43
+      kw_lit_id(20)
+    elif op == 45
+      kw_lit_id(21)
+    elif op == 42
+      kw_lit_id(22)
+    else
+      kw_lit_id(23)
+    end
+    kw_emit_expr(ko_rhs[id])
+    kw_lit_id(2)
+  elif k == 5
+    # Branchless 3-pole select(select(pos, zero, (disc) == 0), neg, (disc) < 0)
+    kw_lit_id(5)
+    kw_emit_expr(ko_mpos[id])
+    kw_lit_id(6)
+    kw_emit_expr(ko_mzero[id])
+    kw_lit_id(7)
+    kw_emit_expr(ko_lhs[id])
+    kw_lit_id(8)
+    kw_emit_expr(ko_mneg[id])
+    kw_lit_id(7)
+    kw_emit_expr(ko_lhs[id])
+    kw_lit_id(9)
+  elif k == 6
+    bi = ko_bi[id]
+    if bi >= 1
+      if bi <= 7
+        kw_lit_id(9 + bi)
+        na = ko_nargs[id]
+        if na >= 1
+          kw_emit_expr(ko_a0[id])
+        end
+        if na >= 2
+          kw_lit_id(6)
+          kw_emit_expr(ko_a1[id])
+        end
+        if na >= 3
+          kw_lit_id(6)
+          kw_emit_expr(ko_a2[id])
+        end
+        kw_lit_id(2)
+      else
+        kw_lit_id(0)
+      end
+    else
+      kw_lit_id(0)
+    end
+  else
+    kw_lit_id(0)
+  end
+  return 0
+end
