@@ -40,6 +40,7 @@ array ts_st[64]
 pack8 ts_pf_b0[16384]
 pack8 ts_pf_b1[16384]
 array ts_pf_meta[4]
+array ts_qkv_desc[16]
 
 # Per-layer tensor table (max 64 layers x 16 slots = 1024; -1 = absent)
 # Slot layout: +0 attn_norm, +1 ffn_norm, +2 ffn_gate, +3 ffn_up, +4 ffn_down,
@@ -2517,7 +2518,7 @@ fn ts_row_bytes(ttyp, cols)
     end
     return (cols / 256) * 176
   end
-  if ttyp == 19
+  if ttyp == 18
     if (cols % 256) != 0
       return 0 - 1
     end
@@ -3460,7 +3461,7 @@ fn ts_dot_row_abs(abs_off, typ, cols, r, src_sel)
     end
     return acc
   end
-  if typ == 19
+  if typ == 18
     tmp = ts_iq3_load_tbl()
     nb = cols / 256
     b = 0
@@ -3910,7 +3911,7 @@ fn ts_load_embed(tok_id, d)
     end
     return 0
   end
-  if typ == 19
+  if typ == 18
     tmp = ts_iq3_load_tbl()
     nb = d / 256
     b = 0
@@ -4300,7 +4301,7 @@ fn ts_matvec_try_mmap(abs_off, typ, rows, cols, src_sel)
     end
     return 0
   end
-  if typ == 19
+  if typ == 18
     if cols <= 28672
       if (cols & 255) == 0
         tmp = ts_ensure_mv_x(src_sel, cols)
@@ -4819,64 +4820,88 @@ fn ts_stream_full_layer_ex(layer, pos, do_evict)
       tmp = ts_quant_act_i8(1, d)
     end
   end
-  # Q, K, V projections (mmap multi-thread fast-path with 128KB pread64 fallback)
-  qo = ts_st[4] + ts_l_off[lb + 5]
-  qt = ts_l_typ[lb + 5]
-  rb_q = ts_row_bytes(qt, d)
-  r0 = 0
-  while r0 < d
-    ch = d - r0
-    if ch > 32768
-      ch = 32768
+  # Q, K, V projections: single-barrier fused qkv_mmap when enabled & mmap active; fallback otherwise
+  qkv_done = 0
+  if ts_st[49] == 0
+    if ts_st[25] == 1
+      ts_qkv_desc[0] = ts_st[4] + ts_l_off[lb + 5]
+      ts_qkv_desc[1] = ts_l_typ[lb + 5]
+      ts_qkv_desc[2] = d
+      ts_qkv_desc[3] = ts_st[4] + ts_l_off[lb + 6]
+      ts_qkv_desc[4] = ts_l_typ[lb + 6]
+      ts_qkv_desc[5] = kv_dim
+      ts_qkv_desc[6] = ts_st[4] + ts_l_off[lb + 7]
+      ts_qkv_desc[7] = ts_l_typ[lb + 7]
+      ts_qkv_desc[8] = kv_dim
+      ts_qkv_desc[9] = d
+      ts_qkv_desc[10] = ts_st[23]
+      ts_qkv_desc[11] = ts_st[24]
+      qkv_done = qkv_mmap(ts_q, ts_k, ts_v, ts_qkv_desc, ts_mmap_meta, ts_xb, ts_act_i8, ts_act_sc)
     end
-    if ts_matvec_try_mmap(qo + r0 * rb_q, qt, ch, d, 1) == 1
-      k = 0
-      while k < ch
-        ts_q[r0 + k] = ts_mv_out[k]
-        k = k + 1
+  end
+  if qkv_done == 1
+    tmp = ts_add_bias_vec(lb + 9, d, 0)
+    tmp = ts_add_bias_vec(lb + 10, kv_dim, 1)
+    tmp = ts_add_bias_vec(lb + 11, kv_dim, 2)
+  else
+    qo = ts_st[4] + ts_l_off[lb + 5]
+    qt = ts_l_typ[lb + 5]
+    rb_q = ts_row_bytes(qt, d)
+    r0 = 0
+    while r0 < d
+      ch = d - r0
+      if ch > 32768
+        ch = 32768
+      end
+      if ts_matvec_try_mmap(qo + r0 * rb_q, qt, ch, d, 1) == 1
+        k = 0
+        while k < ch
+          ts_q[r0 + k] = ts_mv_out[k]
+          k = k + 1
+        end
+      else
+        k = 0
+        while k < ch
+          ts_q[r0 + k] = ts_dot_row_abs(qo, qt, d, r0 + k, 1)
+          k = k + 1
+        end
+      end
+      r0 = r0 + ch
+    end
+    tmp = ts_add_bias_vec(lb + 9, d, 0)
+    ko = ts_st[4] + ts_l_off[lb + 6]
+    kt = ts_l_typ[lb + 6]
+    if ts_matvec_try_mmap(ko, kt, kv_dim, d, 1) == 1
+      r = 0
+      while r < kv_dim
+        ts_k[r] = ts_mv_out[r]
+        r = r + 1
       end
     else
-      k = 0
-      while k < ch
-        ts_q[r0 + k] = ts_dot_row_abs(qo, qt, d, r0 + k, 1)
-        k = k + 1
+      r = 0
+      while r < kv_dim
+        ts_k[r] = ts_dot_row_abs(ko, kt, d, r, 1)
+        r = r + 1
       end
     end
-    r0 = r0 + ch
+    tmp = ts_add_bias_vec(lb + 10, kv_dim, 1)
+    vo = ts_st[4] + ts_l_off[lb + 7]
+    vt = ts_l_typ[lb + 7]
+    if ts_matvec_try_mmap(vo, vt, kv_dim, d, 1) == 1
+      r = 0
+      while r < kv_dim
+        ts_v[r] = ts_mv_out[r]
+        r = r + 1
+      end
+    else
+      r = 0
+      while r < kv_dim
+        ts_v[r] = ts_dot_row_abs(vo, vt, d, r, 1)
+        r = r + 1
+      end
+    end
+    tmp = ts_add_bias_vec(lb + 11, kv_dim, 2)
   end
-  tmp = ts_add_bias_vec(lb + 9, d, 0)
-  ko = ts_st[4] + ts_l_off[lb + 6]
-  kt = ts_l_typ[lb + 6]
-  if ts_matvec_try_mmap(ko, kt, kv_dim, d, 1) == 1
-    r = 0
-    while r < kv_dim
-      ts_k[r] = ts_mv_out[r]
-      r = r + 1
-    end
-  else
-    r = 0
-    while r < kv_dim
-      ts_k[r] = ts_dot_row_abs(ko, kt, d, r, 1)
-      r = r + 1
-    end
-  end
-  tmp = ts_add_bias_vec(lb + 10, kv_dim, 1)
-  vo = ts_st[4] + ts_l_off[lb + 7]
-  vt = ts_l_typ[lb + 7]
-  if ts_matvec_try_mmap(vo, vt, kv_dim, d, 1) == 1
-    r = 0
-    while r < kv_dim
-      ts_v[r] = ts_mv_out[r]
-      r = r + 1
-    end
-  else
-    r = 0
-    while r < kv_dim
-      ts_v[r] = ts_dot_row_abs(vo, vt, d, r, 1)
-      r = r + 1
-    end
-  end
-  tmp = ts_add_bias_vec(lb + 11, kv_dim, 2)
   # Optional full-vector QK-norm before RoPE (OLMoE)
   if layer < 64
     if ts_l_qn_off[layer] >= 0

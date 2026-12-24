@@ -45,7 +45,7 @@
 
 #include "sha256.h"
 
-#define JYTRON_VERSION "2.2.0"
+#define JYTRON_VERSION "2.2.6"
 
 static int g_prog_argc = 0;
 static int g_cpu_spin_budget = 64;
@@ -875,6 +875,7 @@ static const TrSpec TR_EXPRS[] = {
     {"cpu_caps",         0, 0, 0},
     {"set_cpu_mode",     0, 0, 1},
     {"gemm_mmap",        0, 3, 5},
+    {"qkv_mmap",         0, 8, 0},
     {"rmsnorm_q8",       0, 5, 5},
     {"swiglu_q8",        0, 4, 2},
     {"gqa_attn_kv",      0, 8, 2},
@@ -4049,6 +4050,81 @@ static void vm_run_from(VM *vm, size_t start_pc) {
                                 }
                             }
                             for (int64_t m = 0; m < m_tok; m++) outp[m * rows + r] = acc[m];
+                        }
+                        vm_push(vm, val_int(1));
+                    }
+                } else if (strcmp(op, "qkv_mmap") == 0) {
+                    ArrayBuf *oqa = vm_req_arr(vm, ins->names[0], ARR_F32, "qkv_mmap");
+                    ArrayBuf *oka = vm_req_arr(vm, ins->names[1], ARR_F32, "qkv_mmap");
+                    ArrayBuf *ova = vm_req_arr(vm, ins->names[2], ARR_F32, "qkv_mmap");
+                    ArrayBuf *da  = vm_req_arr(vm, ins->names[3], ARR_I64, "qkv_mmap");
+                    ArrayBuf *ma  = vm_req_arr(vm, ins->names[4], ARR_I64, "qkv_mmap");
+                    ArrayBuf *xa  = vm_req_arr(vm, ins->names[5], ARR_F32, "qkv_mmap");
+                    ArrayBuf *qa8 = vm_req_arr(vm, ins->names[6], ARR_PAK8, "qkv_mmap");
+                    ArrayBuf *sca = vm_req_arr(vm, ins->names[7], ARR_F32, "qkv_mmap");
+                    if (da->len < 11 || ma->len < 3) die(2, "qkv_mmap: bad desc/meta");
+                    const int64_t *dc = (const int64_t *)da->data;
+                    int64_t cols = dc[9], use_q8 = dc[10];
+                    int64_t sz = ((int64_t *)ma->data)[1];
+                    int64_t addr = ((int64_t *)ma->data)[2];
+                    if (cols <= 0 || cols > xa->len) die(2, "qkv_mmap: invalid cols");
+                    int64_t offs[3] = { dc[0], dc[3], dc[6] };
+                    int64_t typs[3] = { dc[1], dc[4], dc[7] };
+                    int64_t rows[3] = { dc[2], dc[5], dc[8] };
+                    ArrayBuf *outs[3] = { oqa, oka, ova };
+                    int bns[3] = {0}, bbs[3] = {0};
+                    int ok_all = (addr != 0);
+                    for (int s = 0; s < 3; s++) {
+                        if (rows[s] < 0 || offs[s] < 0) die(2, "qkv_mmap: negative off/rows");
+                        if (rows[s] > outs[s]->len) die(2, "qkv_mmap: out buffer too small");
+                        if (!jy_ttype_info((int)typs[s], &bns[s], &bbs[s]) || (cols % bns[s]) != 0) {
+                            ok_all = 0;
+                        } else if (rows[s] > 0) {
+                            int64_t nb = cols / bns[s], rb = nb * bbs[s];
+                            if (addr == 0 || offs[s] > sz || rb > (sz - offs[s]) / rows[s]) {
+                                die(2, "qkv_mmap: mmap range out of bounds");
+                            }
+                        }
+                        if (typs[s] == 8 && use_q8 == 1) {
+                            if (cols > qa8->len || (cols / 32) > sca->len) {
+                                die(2, "qkv_mmap: q8 act buffer too small");
+                            }
+                        }
+                    }
+                    if (!ok_all) {
+                        vm_push(vm, val_int(0));
+                    } else {
+                        const float *xp = (const float *)xa->data;
+                        const int8_t *ax = (const int8_t *)qa8->data;
+                        const float *asc = (const float *)sca->data;
+                        float wb[256];
+                        for (int s = 0; s < 3; s++) {
+                            int tt = (int)typs[s];
+                            int64_t nb = cols / bns[s], rb = nb * bbs[s];
+                            const uint8_t *base = (const uint8_t *)(uintptr_t)addr + offs[s];
+                            float *optr = (float *)outs[s]->data;
+                            for (int64_t r = 0; r < rows[s]; r++) {
+                                const uint8_t *rp = base + r * rb;
+                                float acc = 0.0f;
+                                if (tt == 8 && use_q8 == 1) {
+                                    for (int64_t b = 0; b < nb; b++) {
+                                        const uint8_t *bp = rp + b * 34;
+                                        float wsc = jy_f16_to_f32((uint16_t)bp[0] | ((uint16_t)bp[1] << 8));
+                                        int32_t dp = 0;
+                                        const int8_t *wq = (const int8_t *)(bp + 2);
+                                        const int8_t *xq = ax + b * 32;
+                                        for (int j = 0; j < 32; j++) dp += (int32_t)wq[j] * (int32_t)xq[j];
+                                        acc += (wsc * asc[b]) * (float)dp;
+                                    }
+                                } else {
+                                    for (int64_t b = 0; b < nb; b++) {
+                                        jy_dequant_blk_f32(tt, rp + b * bbs[s], wb);
+                                        const float *xb = xp + b * bns[s];
+                                        for (int j = 0; j < bns[s]; j++) acc += wb[j] * xb[j];
+                                    }
+                                }
+                                optr[r] = acc;
+                            }
                         }
                         vm_push(vm, val_int(1));
                     }
