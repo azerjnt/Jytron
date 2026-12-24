@@ -77,7 +77,7 @@ fn kl_tokenize(slen)
     elif c == 47
       if pos + 1 < slen
         if u8_read(kl_src, pos + 1) == 47
-          # // line comment
+          # // line comment (matches kutup/kutupc.c)
           sc = 1
           while sc == 1
             if pos >= slen
@@ -100,21 +100,11 @@ fn kl_tokenize(slen)
         end
         pos = pos + 1
       end
-    elif c == 35
-      # # comment
-      sc = 1
-      while sc == 1
-        if pos >= slen
-          sc = 0
-        elif u8_read(kl_src, pos) == 10
-          sc = 0
-        else
-          pos = pos + 1
-        end
-      end
     elif c == 34
-      # String literal "..."
+      # String literal "..." — matches kutup/kutupc.c read_string():
+      # no raw newline, escapes limited to \n \t \r \\ \", unterminated escape/string fail.
       st = pos
+      st_line = line
       pos = pos + 1
       closed = 0
       sc = 1
@@ -123,25 +113,46 @@ fn kl_tokenize(slen)
           sc = 0
         else
           ch = u8_read(kl_src, pos)
-          if ch == 92
+          if ch == 10
+            kl_lex_meta[2] = st_line
+            return 0 - 1
+          elif ch == 92
+            if pos + 1 >= slen
+              kl_lex_meta[2] = st_line
+              return 0 - 1
+            end
+            esc = u8_read(kl_src, pos + 1)
+            ok_esc = 0
+            if esc == 110
+              ok_esc = 1
+            elif esc == 116
+              ok_esc = 1
+            elif esc == 114
+              ok_esc = 1
+            elif esc == 92
+              ok_esc = 1
+            elif esc == 34
+              ok_esc = 1
+            end
+            if ok_esc == 0
+              kl_lex_meta[2] = line
+              return 0 - 1
+            end
             pos = pos + 2
           elif ch == 34
             pos = pos + 1
             closed = 1
             sc = 0
           else
-            if ch == 10
-              line = line + 1
-            end
             pos = pos + 1
           end
         end
       end
       if closed == 0
-        kl_lex_meta[2] = line
+        kl_lex_meta[2] = st_line
         return 0 - 1
       end
-      if kl_push(4, st, pos - st, line, 0) < 0
+      if kl_push(4, st, pos - st, st_line, 0) < 0
         return 0 - 1
       end
     elif c == 64

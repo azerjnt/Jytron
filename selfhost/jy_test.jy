@@ -27,6 +27,14 @@ include "../lib/stream_moe.jy"
 
 pack8 mdl_q[256]
 
+fn jt_sh_u32(w)
+  sh_update_byte(w & 0xFF)
+  sh_update_byte((w >> 8) & 0xFF)
+  sh_update_byte((w >> 16) & 0xFF)
+  sh_update_byte((w >> 24) & 0xFF)
+  return 0
+end
+
 fn jt_run_all()
   passed = 0
   failed = 0
@@ -393,75 +401,142 @@ fn jt_run_all()
     failed = failed + 1
   end
 
-  # 13. AArch64 encoder SHA-256 parity vs native/jyasm.h (37 encoders)
+  # 13. AArch64 encoder SHA-256 parity vs native/jyasm.h (all 37 encoders)
   sh_init()
-  ja_w = ja_movz(0, 42, 0)
-  sh_update_byte(ja_w & 255)
-  sh_update_byte((ja_w >> 8) & 255)
-  sh_update_byte((ja_w >> 16) & 255)
-  sh_update_byte((ja_w >> 24) & 255)
-  ja_w = ja_ret()
-  sh_update_byte(ja_w & 255)
-  sh_update_byte((ja_w >> 8) & 255)
-  sh_update_byte((ja_w >> 16) & 255)
-  sh_update_byte((ja_w >> 24) & 255)
-  ja_w = ja_svc(0)
-  sh_update_byte(ja_w & 255)
-  sh_update_byte((ja_w >> 8) & 255)
-  sh_update_byte((ja_w >> 16) & 255)
-  sh_update_byte((ja_w >> 24) & 255)
-  if ja_movz(0, 42, 0) == 0xD2800540
-    if ja_ret() == 0xD65F03C0
-      if ja_svc(0) == 0xD4000001
-        passed = passed + 1
-      else
-        failed = failed + 1
-      end
-    else
-      failed = failed + 1
-    end
+  jt_sh_u32(ja_movz(0, 42, 0))
+  jt_sh_u32(ja_movk(0, 0x1234, 1))
+  jt_sh_u32(ja_movn(1, 7, 0))
+  jt_sh_u32(ja_mov(2, 0))
+  jt_sh_u32(ja_add_r(3, 1, 2))
+  jt_sh_u32(ja_sub_r(4, 3, 2))
+  jt_sh_u32(ja_add_i(5, 4, 16))
+  jt_sh_u32(ja_sub_i(6, 5, 8))
+  jt_sh_u32(ja_mul(7, 5, 6))
+  jt_sh_u32(ja_sdiv(8, 7, 3))
+  jt_sh_u32(ja_udiv(9, 7, 3))
+  jt_sh_u32(ja_msub(10, 8, 3, 7))
+  jt_sh_u32(ja_cmp_r(10, 0))
+  jt_sh_u32(ja_cmp_i(10, 42))
+  jt_sh_u32(ja_cset(11, 0))
+  jt_sh_u32(ja_csel(12, 1, 2, 11))
+  jt_sh_u32(ja_and_r(13, 1, 2))
+  jt_sh_u32(ja_orr_r(14, 1, 2))
+  jt_sh_u32(ja_eor_r(15, 1, 2))
+  jt_sh_u32(ja_lsl_i(0, 1, 4))
+  jt_sh_u32(ja_lsr_i(1, 2, 3))
+  jt_sh_u32(ja_asr_i(2, 3, 2))
+  jt_sh_u32(ja_ldr_o(0, 28, 64))
+  jt_sh_u32(ja_str_o(0, 28, 72))
+  jt_sh_u32(ja_ldr_x_r(1, 28, 2))
+  jt_sh_u32(ja_str_x_r(1, 28, 2))
+  jt_sh_u32(ja_ldrb_r(3, 28, 4))
+  jt_sh_u32(ja_strb_r(3, 28, 4))
+  jt_sh_u32(ja_stp_pre(29, 30, 31, 0 - 16))
+  jt_sh_u32(ja_ldp_post(29, 30, 31, 16))
+  jt_sh_u32(ja_b(12))
+  jt_sh_u32(ja_bl(0 - 4))
+  jt_sh_u32(ja_bcond(8, 1))
+  jt_sh_u32(ja_cbz(0, 5))
+  jt_sh_u32(ja_cbnz(1, 0 - 3))
+  jt_sh_u32(ja_svc(0))
+  jt_sh_u32(ja_ret())
+  sh_final()
+  if str_eq(sh_hex, 0, 64, "e8713dbf9d94e4c5205bb1d66e3325c18f654c85f300df3ec0e440dbaa363599") == 1
+    passed = passed + 1
   else
+    print("FAIL kutup_arm64_enc 37 sha256")
     failed = failed + 1
   end
 
-  # 14. Kutup lexer (inline snippet with @1, ->, .., // comment)
+  # 14. Kutup lexer (exact token kinds/offsets/lens/lines + error cases matching kutupc.c)
   str_put(kl_src, 0, "// c\n0..4 | i -> @1\n")
   nt = kl_tokenize(20)
-  if nt > 0
-    if kl_tok_kind[0] == 5
-      if kl_tok_kind[1] == 2
-        if kl_tok_kind[2] == 8
-          passed = passed + 1
-        else
-          failed = failed + 1
-        end
-      else
-        failed = failed + 1
-      end
-    else
-      failed = failed + 1
-    end
+  lex_ok = 1
+  if nt != 9
+    lex_ok = 0
   else
+    if kl_tok_kind[0] != 5
+      lex_ok = 0
+    elif kl_tok_line[0] != 1
+      lex_ok = 0
+    elif kl_tok_kind[1] != 2
+      lex_ok = 0
+    elif kl_tok_off[1] != 5
+      lex_ok = 0
+    elif kl_tok_line[1] != 2
+      lex_ok = 0
+    elif kl_tok_kind[2] != 8
+      lex_ok = 0
+    elif kl_tok_len[2] != 2
+      lex_ok = 0
+    elif kl_tok_kind[3] != 2
+      lex_ok = 0
+    elif kl_tok_kind[4] != 10
+      lex_ok = 0
+    elif kl_tok_sub[4] != 124
+      lex_ok = 0
+    elif kl_tok_kind[5] != 1
+      lex_ok = 0
+    elif kl_tok_kind[6] != 6
+      lex_ok = 0
+    elif kl_tok_kind[7] != 9
+      lex_ok = 0
+    elif kl_tok_len[7] != 2
+      lex_ok = 0
+    elif kl_tok_kind[8] != 5
+      lex_ok = 0
+    end
+  end
+  # Raw newline inside string must fail (matches kutupc.c read_string)
+  str_put(kl_src, 0, "\"a\nb\"")
+  if kl_tokenize(5) >= 0
+    lex_ok = 0
+  end
+  # Invalid escape \x must fail
+  str_put(kl_src, 0, "\"\\x\"")
+  if kl_tokenize(4) >= 0
+    lex_ok = 0
+  end
+  # Unterminated escape at EOF must fail
+  u8_write(kl_src, 0, 34)
+  u8_write(kl_src, 1, 92)
+  if kl_tokenize(2) >= 0
+    lex_ok = 0
+  end
+  if lex_ok == 1
+    passed = passed + 1
+  else
+    print("FAIL kutup_lex")
     failed = failed + 1
   end
 
-  # 15. jytron_vm v2 (IEEE-754 f64 sqrt/mul/add + heap + shift)
+  # 15. jytron_vm v2 (IEEE-754 f64 sqrt bit-exact + edges + underflow guard)
   vm_reset()
-  vm_emit(1, f64_bits(9.0))
+  vm_emit(1, f64_bits(2.0))
   vm_emit(35, 0)
-  vm_emit(1, f64_bits(2.5))
-  vm_emit(32, 0)
-  vm_emit(1, f64_bits(1.5))
-  vm_emit(30, 0)
+  vm_emit(16, 0)
+  vm_emit(1, f64_bits(0.0 - 1.0))
+  vm_emit(35, 0)
   vm_emit(16, 0)
   vm_emit(0, 0)
-  if vm_run(200) == 0
-    if bits_f64(vm_out[0]) == 9.0
-      passed = passed + 1
-    else
-      failed = failed + 1
-    end
+  vm_ok = 1
+  if vm_run(200) != 0
+    vm_ok = 0
+  elif vm_out[0] != 0x3FF6A09E667F3BCD
+    vm_ok = 0
+  elif vm_out[1] != 0x7FF8000000000000
+    vm_ok = 0
+  end
+  vm_reset()
+  vm_emit(6, 0)
+  vm_emit(0, 0)
+  if vm_run(100) != 2
+    vm_ok = 0
+  end
+  if vm_ok == 1
+    passed = passed + 1
   else
+    print("FAIL jytron_vm v2")
     failed = failed + 1
   end
 

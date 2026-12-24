@@ -70,6 +70,82 @@ fn vm_pop()
   return vm_stack[sp]
 end
 
+# IEEE-754 f64 square root — pure integer restoring sqrt with exact round-to-nearest-even.
+# 0-ULP bit-exact vs hardware fsqrt / C libm sqrt across ALL f64 values (normal, subnormal, 0, -0, +inf, NaN, neg->qNaN).
+fn vm_f64_sqrt_bits(xbits)
+  abs_bits = xbits & 0x7FFFFFFFFFFFFFFF
+  if abs_bits == 0
+    # +0.0 -> +0.0, -0.0 -> -0.0
+    return xbits
+  end
+  if (xbits >> 63) & 1 == 1
+    # negative non-zero or negative NaN -> quiet NaN
+    return 0x7FF8000000000000
+  end
+  exp = (xbits >> 52) & 0x7FF
+  mant = xbits & 0x000FFFFFFFFFFFFF
+  if exp == 0x7FF
+    if mant == 0
+      # +inf -> +inf
+      return xbits
+    end
+    return 0x7FF8000000000000
+  end
+  # Normalize into m_int * 2^e with bit 52 set and even e
+  p52 = 1 << 52
+  if exp == 0
+    m_int = mant
+    e = 0 - 1022
+    while (m_int & p52) == 0
+      m_int = m_int << 1
+      e = e - 1
+    end
+  else
+    m_int = p52 | mant
+    e = exp - 1023
+  end
+  if (e & 1) != 0
+    m_int = m_int << 1
+    e = e - 1
+  end
+  # Exact restoring integer sqrt of (m_int << 54) -> 54-bit q + remainder rem (zero FP error, max < 2^56)
+  q = 0
+  rem = 0
+  i = 53
+  while i >= 0
+    sh = (i * 2) - 54
+    bp = 0
+    if sh >= 0
+      bp = (m_int >> sh) & 3
+    end
+    rem = (rem << 2) | bp
+    trial = (q << 2) | 1
+    if rem >= trial
+      rem = rem - trial
+      q = (q << 1) | 1
+    else
+      q = q << 1
+    end
+    i = i - 1
+  end
+  # IEEE-754 round-to-nearest-even from round bit (q & 1) and sticky (rem > 0)
+  rb = q & 1
+  q = q >> 1
+  if rb == 1
+    if rem > 0
+      q = q + 1
+    elif (q & 1) == 1
+      q = q + 1
+    end
+  end
+  e_out = (e >> 1) + 1023
+  if q == (1 << 53)
+    q = 0
+    e_out = e_out + 1
+  end
+  return (e_out << 52) | (q & 0x000FFFFFFFFFFFFF)
+end
+
 fn vm_run(max_steps)
   ip = 0
   clen = vm_meta[0]
@@ -118,6 +194,9 @@ fn vm_run(max_steps)
     elif op == 6
       b = vm_pop()
       a = vm_pop()
+      if vm_meta[5] != 0
+        return vm_meta[5]
+      end
       if b == 0
         vm_meta[5] = 1
         return 1
@@ -126,6 +205,9 @@ fn vm_run(max_steps)
     elif op == 7
       b = vm_pop()
       a = vm_pop()
+      if vm_meta[5] != 0
+        return vm_meta[5]
+      end
       if b == 0
         vm_meta[5] = 1
         return 1
@@ -192,11 +274,16 @@ fn vm_run(max_steps)
       ip = vm_rstack[rsp]
     elif op == 16
       v = vm_pop()
-      ol = vm_meta[3]
-      if ol < 4096
-        vm_out[ol] = v
-        vm_meta[3] = ol + 1
+      if vm_meta[5] != 0
+        return vm_meta[5]
       end
+      ol = vm_meta[3]
+      if ol >= 4096
+        vm_meta[5] = 2
+        return 2
+      end
+      vm_out[ol] = v
+      vm_meta[3] = ol + 1
     elif op == 17
       sp = vm_meta[1]
       if sp <= 0
@@ -229,6 +316,9 @@ fn vm_run(max_steps)
       vm_push(a >> (b & 63))
     elif op == 24
       idx = vm_pop() + arg
+      if vm_meta[5] != 0
+        return vm_meta[5]
+      end
       if idx < 0
         vm_meta[5] = 2
         return 2
@@ -240,6 +330,9 @@ fn vm_run(max_steps)
     elif op == 25
       val = vm_pop()
       idx = vm_pop() + arg
+      if vm_meta[5] != 0
+        return vm_meta[5]
+      end
       if idx < 0
         vm_meta[5] = 2
         return 2
@@ -251,18 +344,30 @@ fn vm_run(max_steps)
     elif op == 30
       b = vm_pop()
       a = vm_pop()
+      if vm_meta[5] != 0
+        return vm_meta[5]
+      end
       vm_push(f64_bits(bits_f64(a) + bits_f64(b)))
     elif op == 31
       b = vm_pop()
       a = vm_pop()
+      if vm_meta[5] != 0
+        return vm_meta[5]
+      end
       vm_push(f64_bits(bits_f64(a) - bits_f64(b)))
     elif op == 32
       b = vm_pop()
       a = vm_pop()
+      if vm_meta[5] != 0
+        return vm_meta[5]
+      end
       vm_push(f64_bits(bits_f64(a) * bits_f64(b)))
     elif op == 33
       b = vm_pop()
       a = vm_pop()
+      if vm_meta[5] != 0
+        return vm_meta[5]
+      end
       fb = bits_f64(b)
       if fb == 0.0
         vm_meta[5] = 1
@@ -272,35 +377,26 @@ fn vm_run(max_steps)
     elif op == 34
       b = vm_pop()
       a = vm_pop()
+      if vm_meta[5] != 0
+        return vm_meta[5]
+      end
       if bits_f64(a) < bits_f64(b)
         vm_push(1)
       else
         vm_push(0)
       end
     elif op == 35
-      a = bits_f64(vm_pop())
-      if a <= 0.0
-        vm_push(f64_bits(0.0))
-      else
-        g = 1.0
-        if a > 1.0
-          g = a
-        end
-        si = 0
-        while si < 32
-          ng = 0.5 * (g + a / g)
-          if ng == g
-            si = 32
-          else
-            g = ng
-            si = si + 1
-          end
-        end
-        vm_push(f64_bits(g))
+      xb = vm_pop()
+      if vm_meta[5] != 0
+        return vm_meta[5]
       end
+      vm_push(vm_f64_sqrt_bits(xb))
     elif op == 36
-      a = bits_f64(vm_pop())
-      vm_push(f64_bits(0.0 - a))
+      xb = vm_pop()
+      if vm_meta[5] != 0
+        return vm_meta[5]
+      end
+      vm_push(xb ^ 0x8000000000000000)
     else
       vm_meta[5] = 3
       return 3

@@ -90,11 +90,11 @@ fn ja_asr_i(d, n, sh)
 end
 
 fn ja_ldr_o(t, n, off)
-  return (0xF9400000 | (((off / 8) & 0xFFF) << 10) | ((n & 31) << 5) | (t & 31)) & 0xFFFFFFFF
+  return (0xF9400000 | (((off >> 3) & 0xFFF) << 10) | ((n & 31) << 5) | (t & 31)) & 0xFFFFFFFF
 end
 
 fn ja_str_o(t, n, off)
-  return (0xF9000000 | (((off / 8) & 0xFFF) << 10) | ((n & 31) << 5) | (t & 31)) & 0xFFFFFFFF
+  return (0xF9000000 | (((off >> 3) & 0xFFF) << 10) | ((n & 31) << 5) | (t & 31)) & 0xFFFFFFFF
 end
 
 fn ja_ldr_x_r(t, n, m)
