@@ -45,7 +45,7 @@
 
 #include "sha256.h"
 
-#define JYTRON_VERSION "2.2.7"
+#define JYTRON_VERSION "2.2.8"
 
 static int g_prog_argc = 0;
 static int g_cpu_spin_budget = 64;

@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-__version__ = "2.2.7"
+__version__ = "2.2.8"
 
 PKG_ROOT = Path(__file__).resolve().parent
 

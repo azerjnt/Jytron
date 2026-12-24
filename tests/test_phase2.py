@@ -793,6 +793,130 @@ _rc = run_test()
             self.assertEqual(bytes(e3.stdout).decode().strip().splitlines(), ["4", "12345"])
             self.assertEqual(e3.aff_mask, 0xF000)
 
+    def test_p2_4_v228_fast_compile_and_pinned_prefix_tail_evict(self):
+        # 1. O(1) label hash table in native/jyasm.h compiles full jytron_llm.jy well under 2s (was ~15s).
+        import time
+        from tests import run_arm64_emu
+        from tests.test_phase4 import _build_p4_synth_gguf
+
+        with tempfile.TemporaryDirectory(prefix="jy_v228_") as wd:
+            ep_llm = os.path.join(wd, "jytron_llm.elf")
+            t0 = time.perf_counter()
+            r = subprocess.run(
+                [JYTRON_BIN, "build", os.path.join(REPO_ROOT, "examples", "jytron_llm.jy"), "-o", ep_llm],
+                capture_output=True, text=True, cwd=REPO_ROOT, timeout=30,
+            )
+            dt = time.perf_counter() - t0
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertLess(dt, 2.0, f"jytron_llm.jy compile took {dt:.3f}s (expected <2.0s)")
+
+            # 2. Pinned-prefix + tail-evict helper contract and default batch_sz=32.
+            jp = os.path.join(wd, "te.jy")
+            ep_te = os.path.join(wd, "te.elf")
+            with open(jp, "w", encoding="utf-8") as f:
+                f.write(
+                    f'include "{REPO_ROOT}/lib/transformer_stream.jy"\n'
+                    "rc = ts_init()\n"
+                    "ts_st[26] = 0\n"
+                    "ts_st[62] = 1\n"
+                    "ts_st[54] = 11\n"
+                    "print(ts_should_evict_layer(0))\n"
+                    "print(ts_should_evict_layer(10))\n"
+                    "print(ts_should_evict_layer(11))\n"
+                    "print(ts_should_evict_layer(27))\n"
+                    "print(ts_evict_any())\n"
+                    "ts_st[62] = 0\n"
+                    "print(ts_should_evict_layer(15))\n"
+                    "print(ts_evict_any())\n"
+                    "ts_st[26] = 1\n"
+                    "print(ts_should_evict_layer(0))\n"
+                    "print(ts_evict_any())\n"
+                    "print(ts_st[38])\n"
+                )
+            subprocess.run([JYTRON_BIN, "build", jp, "-o", ep_te], check=True, capture_output=True)
+            eh = run_arm64_emu.LinuxAArch64Emu(ep_te, argv=[ep_te], cwd=wd, max_steps=5_000_000)
+            self.assertEqual(eh.run(), 0)
+            self.assertEqual(
+                bytes(eh.stdout).decode().strip().splitlines(),
+                ["0", "0", "1", "1", "1", "0", "0", "1", "1", "32"],
+            )
+
+            # 3. End-to-end REPL run with mocked 8-core cpufreq + 1673 MiB /proc/meminfo + madvise capture.
+            gp = os.path.join(wd, "synth.gguf")
+            _build_p4_synth_gguf(gp)
+            vfiles = {
+                f"/sys/devices/system/cpu/cpu{i}/cpufreq/cpuinfo_max_freq": (
+                    b"1612000\n" if i < 4 else b"2000000\n"
+                )
+                for i in range(8)
+            }
+            vfiles["/proc/meminfo"] = b"MemAvailable:    1713152 kB\n"
+
+            class _PhoneReplEmu(run_arm64_emu.LinuxAArch64Emu):
+                def __init__(self, *args, **kwargs):
+                    super().__init__(*args, **kwargs)
+                    self._vfd = {}
+                    self._next_vfd = 100
+                    self._in = b"hi\n/exit\n"
+                    self._in_pos = 0
+                    self.aff_mask = None
+                    self.madv_calls = []
+
+                def _syscall(self):
+                    nr = run_arm64_emu.arm64_emu.s64(self._gx(8))
+                    if nr == 56:
+                        name = self.mem.read_cstr(self._gx(1))
+                        if name in vfiles:
+                            fd = self._next_vfd
+                            self._next_vfd += 1
+                            self._vfd[fd] = (vfiles[name], 0)
+                            self._sx(0, fd)
+                            return False
+                    elif nr == 63:
+                        fd = run_arm64_emu.arm64_emu.s64(self._gx(0))
+                        if fd == 0:
+                            cnt = max(0, run_arm64_emu.arm64_emu.s64(self._gx(2)))
+                            ch = self._in[self._in_pos : self._in_pos + cnt]
+                            self._in_pos += len(ch)
+                            if ch:
+                                self.mem.write_bytes(self._gx(1), ch)
+                            self._sx(0, len(ch))
+                            return False
+                        if fd in self._vfd:
+                            data, pos = self._vfd[fd]
+                            cnt = max(0, run_arm64_emu.arm64_emu.s64(self._gx(2)))
+                            ch = data[pos : pos + cnt]
+                            self._vfd[fd] = (data, pos + len(ch))
+                            if ch:
+                                self.mem.write_bytes(self._gx(1), ch)
+                            self._sx(0, len(ch))
+                            return False
+                    elif nr == 57:
+                        fd = run_arm64_emu.arm64_emu.s64(self._gx(0))
+                        if fd in self._vfd:
+                            del self._vfd[fd]
+                            self._sx(0, 0)
+                            return False
+                    elif nr == 122:
+                        self.aff_mask = int.from_bytes(self.mem.read_bytes(self._gx(2), 8), "little")
+                        self._sx(0, 0)
+                        return False
+                    elif nr == 233:
+                        self.madv_calls.append((self._gx(0), self._gx(1), self._gx(2)))
+                        self._sx(0, 0)
+                        return False
+                    return super()._syscall()
+
+            er = _PhoneReplEmu(
+                ep_llm,
+                argv=[ep_llm, gp, "--threads", "4", "--kv-mode", "fp16", "--repl", "--max-tokens", "2"],
+                cwd=wd,
+                max_steps=50_000_000,
+            )
+            self.assertEqual(er.run(), 0)
+            self.assertEqual(er.aff_mask, 0xF0)
+            self.assertEqual(bytes(er.stdout).decode("utf-8", "replace"), "> t4t4\n> ")
+
 
 if __name__ == "__main__":
     unittest.main()
