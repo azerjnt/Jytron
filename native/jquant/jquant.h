@@ -43,6 +43,9 @@ extern "C" {
 #define JTQ2_FLAG_HAS_D 1u          /* Tensor stores FP16 D_imp[cols] vector */
 #define JTQ2_FLAG_GPTQ  2u          /* Quantized with damped GPTQ feedback */
 #define JTQ2_FLAG_1SYM  4u          /* 1-symbol tANS mode (for high-rate J4..J6!) */
+#define JTQ2_FLAG_VQ2D  8u          /* v3 SIMD/SDOT-native 4-bit 2D VQ (TBL1+SDOT!) */
+#define JTQ2_FLAG_ESC   16u         /* VQ2D sparse FP16 outlier residual list */
+#define JTQ2_FLAG_SUB16 32u         /* VQ2D sub_sz=16 (74 B/256) instead of sub_sz=32 (70 B/256) */
 
 /* ==================== FP16 helpers ==================== */
 static inline uint16_t jtq_f32_to_f16(float f) {
@@ -152,6 +155,8 @@ typedef struct {
     uint32_t *tile_off;        /* [rows_pad/4 + 1] offsets into blob */
     uint8_t  *blob;            /* Tile bytes + 8 zero guard bytes at very end */
     uint8_t   owns_blob;
+    int8_t    cb0[16];         /* VQ2D even-column int8 centroids */
+    int8_t    cb1[16];         /* VQ2D odd-column  int8 centroids */
 } JTQ2Tensor;
 
 /* Quality preset parameters */
@@ -606,6 +611,7 @@ static inline int jtq_encode_matrix(JTQ2Tensor *t, const float *w, uint32_t rows
 
 /* ==================== Exact Matrix Statistics & Free ==================== */
 static inline size_t jtq_tensor_storage_bytes(const JTQ2Tensor *t) {
+    if (t->hdr.flags & JTQ2_FLAG_VQ2D) return sizeof(JTQ2TensorHdr) + 32u + (size_t)t->hdr.blob_bytes;
     size_t n_tiles = t->hdr.rows_pad / 4u;
     size_t meta = sizeof(JTQ2TensorHdr) + (size_t)t->hdr.n_sym * 4u + (n_tiles + 1u) * 4u;
     if (t->hdr.flags & JTQ2_FLAG_HAS_D) meta += (size_t)t->hdr.cols_pad * 2u;
@@ -909,6 +915,9 @@ static inline int jtq_read_tensor(FILE *f, JTQ2Tensor *t) {
  *   [...]    blob[blob_bytes] (4-row lockstep tiles + 16 B zero tail guard)
  */
 static inline size_t jtq_mmap_tensor_bytes(const JTQ2Tensor *t) {
+    if (t->hdr.flags & JTQ2_FLAG_VQ2D) {
+        return sizeof(JTQ2TensorHdr) + 32u + (size_t)t->hdr.blob_bytes;
+    }
     size_t sz = sizeof(JTQ2TensorHdr) + sizeof(t->dec);
     if (t->hdr.flags & JTQ2_FLAG_HAS_D) {
         size_t d_bytes = ((size_t)t->hdr.cols_pad * 2u + 7u) & ~7u;
@@ -924,6 +933,13 @@ static inline int jtq_write_mmap_buf(uint8_t *dst, size_t cap, const JTQ2Tensor 
     size_t need = jtq_mmap_tensor_bytes(t);
     if (!dst || cap < need) return -1;
     uint8_t *p = dst;
+    if (t->hdr.flags & JTQ2_FLAG_VQ2D) {
+        memcpy(p, &t->hdr, sizeof(t->hdr)); p += sizeof(t->hdr);
+        memcpy(p, t->cb0, 16u); p += 16u;
+        memcpy(p, t->cb1, 16u); p += 16u;
+        memcpy(p, t->blob, (size_t)t->hdr.blob_bytes);
+        return 0;
+    }
     memcpy(p, &t->hdr, sizeof(t->hdr)); p += sizeof(t->hdr);
     memcpy(p, t->dec, sizeof(t->dec)); p += sizeof(t->dec);
     if (t->hdr.flags & JTQ2_FLAG_HAS_D) {
@@ -944,6 +960,13 @@ static inline int jtq_write_mmap_buf(uint8_t *dst, size_t cap, const JTQ2Tensor 
 
 static inline int jtq_write_mmap_tensor(FILE *f, const JTQ2Tensor *t) {
     uint8_t zero[16] = {0};
+    if (t->hdr.flags & JTQ2_FLAG_VQ2D) {
+        if (fwrite(&t->hdr, sizeof(t->hdr), 1, f) != 1) return -1;
+        if (fwrite(t->cb0, 1, 16u, f) != 16u) return -1;
+        if (fwrite(t->cb1, 1, 16u, f) != 16u) return -1;
+        if (fwrite(t->blob, 1, (size_t)t->hdr.blob_bytes, f) != (size_t)t->hdr.blob_bytes) return -1;
+        return 0;
+    }
     if (fwrite(&t->hdr, sizeof(t->hdr), 1, f) != 1) return -1;
     if (fwrite(t->dec, sizeof(JTQ2PairE), JTQ2_TM, f) != JTQ2_TM) return -1;
     if (t->hdr.flags & JTQ2_FLAG_HAS_D) {
@@ -961,6 +984,8 @@ static inline int jtq_write_mmap_tensor(FILE *f, const JTQ2Tensor *t) {
     if (fwrite(zero, 1, 16u, f) != 16u) return -1;
     return 0;
 }
+
+#include "jquant_vq2d.h"
 
 #ifdef __cplusplus
 }
