@@ -8998,7 +8998,8 @@ static inline int jytronc_compile_prog(const Prog *pr, const char *out_path, cha
         }
         ja_label(a, "pbc_lp");
         ja_e(a, ja_cmp_i(22, 16)); ja_bcond(a, JA_GE, "pbc_eval");
-        /* Clear freqs[i] = 0 */
+        /* Clear freqs[i] = 0 (reload x15 = sp in case of prior iteration) */
+        ja_e(a, ja_add_i(15, 31, 0));
         ja_e(a, ja_lsl_i(10, 22, 3));
         ja_e(a, ja_movz(9, 0, 0));
         ja_e(a, ja_str_x_r(9, 15, 10));
@@ -9042,10 +9043,10 @@ static inline int jytronc_compile_prog(const Prog *pr, const char *out_path, cha
         ja_e(a, ja_cmp_i(12, 0)); ja_bcond(a, JA_LE, "pbc_nxt");
         ja_e(a, ja_movz(13, 0, 0));  /* fv */
         ja_e(a, ja_movz(14, 0, 0));  /* k */
-        ja_e(a, ja_add_i(15, 31, 208));
+        ja_e(a, ja_add_i(16, 31, 208)); /* x16 = read buf (preserve x15 = sp freqs[]) */
         ja_label(a, "pbc_prs");
         ja_e(a, ja_cmp_r(14, 12)); ja_bcond(a, JA_GE, "pbc_pdd");
-        ja_e(a, ja_ldrb_r(10, 15, 14));
+        ja_e(a, ja_ldrb_r(10, 16, 14));
         ja_e(a, ja_cmp_i(10, 48)); ja_bcond(a, JA_LT, "pbc_pdd");
         ja_e(a, ja_cmp_i(10, 57)); ja_bcond(a, JA_GT, "pbc_pdd");
         ja_e(a, ja_movz(9, 10, 0)); ja_e(a, ja_mul(13, 13, 9));
@@ -9054,6 +9055,7 @@ static inline int jytronc_compile_prog(const Prog *pr, const char *out_path, cha
         ja_b(a, "pbc_prs");
         ja_label(a, "pbc_pdd");
         ja_e(a, ja_cmp_i(13, 0)); ja_bcond(a, JA_LE, "pbc_nxt");
+        ja_e(a, ja_add_i(15, 31, 0));
         ja_e(a, ja_lsl_i(10, 22, 3));
         ja_e(a, ja_str_x_r(13, 15, 10));
         ja_e(a, ja_add_i(21, 21, 1));
@@ -9065,6 +9067,7 @@ static inline int jytronc_compile_prog(const Prog *pr, const char *out_path, cha
         ja_label(a, "pbc_eval");
         ja_e(a, ja_cmp_i(21, 2)); ja_bcond(a, JA_LT, "pbc_zero");
         ja_e(a, ja_cmp_i(20, 0)); ja_bcond(a, JA_LE, "pbc_zero");
+        ja_e(a, ja_add_i(15, 31, 0)); /* freqs[0..15] at sp */
         ja_e(a, ja_movz(11, 0, 0));  /* mask0 */
         ja_e(a, ja_movz(12, 0, 0));  /* n_big */
         ja_e(a, ja_movz(14, 85, 0)); ja_e(a, ja_mul(14, 20, 14)); /* fmax * 85 */
