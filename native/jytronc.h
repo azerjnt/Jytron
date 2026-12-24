@@ -3604,7 +3604,7 @@ static inline void jc_emit_instr(JcCtx *c, size_t pc, const Instr *ins) {
                 else if (strcmp(op, "q5_1_matvec_mmap") == 0) mv_mode = 13;
                 else if (strcmp(op, "q5_k_matvec_mmap") == 0) mv_mode = 14;
                 else if (strcmp(op, "iq3_xxs_matvec_mmap") == 0) mv_mode = 15;
-                else if (strcmp(op, "jtq2_matvec_mmap") == 0) mv_mode = 20;
+                else if (strcmp(op, "jtq2_matvec_mmap") == 0) mv_mode = 31;
                 int io = jc_find_arr(c, ins->names[0]);
                 int im = jc_find_arr(c, ins->names[1]);
                 int ix = jc_find_arr(c, ins->names[2]);
@@ -3679,7 +3679,7 @@ static inline void jc_emit_instr(JcCtx *c, size_t pc, const Instr *ins) {
                     ja_e(a, ja_lsr_i(11, 5, 8));
                     ja_e(a, ja_movz(12, 98, 0));
                     ja_e(a, ja_mul(6, 11, 12));
-                } else if (mv_mode == 20) {
+                } else if (mv_mode == 31) {
                     ja_e(a, ja_movz(6, 0, 0));
                 } else {
                     ja_e(a, ja_lsl_i(6, 5, 1));
@@ -3690,7 +3690,7 @@ static inline void jc_emit_instr(JcCtx *c, size_t pc, const Instr *ins) {
                 ja_cbz(a, 12, "jc_oob");
                 ja_e(a, ja_cmp_r(9, 11)); ja_bcond(a, JA_GT, "jc_oob");
                 ja_e(a, ja_sub_r(11, 11, 9));
-                if (mv_mode == 20) {
+                if (mv_mode == 31) {
                     /* Verify zero-copy JTQ2 header + dec_tbl + d_imp + tile_off + blob fit inside mmap */
                     ja_load_u64(a, 13, 0x2028ULL);
                     ja_e(a, ja_cmp_r(13, 11)); ja_bcond(a, JA_GT, "jc_oob");
@@ -7645,8 +7645,8 @@ static inline int jytronc_compile_prog(const Prog *pr, const char *out_path, cha
         ja_e(a, ja_ldr_o(21, 19, 0x58));  /* total rows */
         ja_e(a, ja_ldr_o(22, 19, 0x60));  /* cols */
         ja_e(a, ja_ldr_o(23, 19, 0x68));  /* rb */
-        ja_e(a, ja_ldr_o(24, 19, 0x50));  /* mode: 2=q8, 3=q4k, 4=f16, 5=q5_0, 6=q6_k, 20=jtq2 */
-        ja_e(a, ja_cmp_i(24, 20)); ja_bcond(a, JA_EQ, "mvd_jtq2");
+        ja_e(a, ja_ldr_o(24, 19, 0x50));  /* mode: 2=q8, 3=q4k, 4=f16, 5=q5_0, 6=q6_k, 16..29=gemm, 30=qkv, 31=jtq2 */
+        ja_e(a, ja_cmp_i(24, 31)); ja_bcond(a, JA_EQ, "mvd_jtq2");
         ja_e(a, ja_movz(25, 64, 0));
         ja_e(a, ja_cmp_i(21, 512)); ja_bcond(a, JA_GE, "mvd_grab");
         ja_e(a, ja_movz(25, 16, 0));
@@ -7805,7 +7805,7 @@ static inline int jytronc_compile_prog(const Prog *pr, const char *out_path, cha
         ja_e(a, ja_add_i(31, 31, 80));
         ja_e(a, JA_RET);
 
-        /* ---- JTQ2 dynamic tile-stealing worker (mode == 20) ---- */
+        /* ---- JTQ2 dynamic tile-stealing worker (mode == 31) ---- */
         ja_label(a, "mvd_jtq2");
         ja_e(a, ja_add_i(22, 21, 3));
         ja_e(a, ja_lsr_i(22, 22, 2));          /* x22 = n_tiles = (rows+3)>>2 */
@@ -8289,7 +8289,7 @@ static inline int jytronc_compile_prog(const Prog *pr, const char *out_path, cha
         ja_e(a, ja_ldp_x(5, 6, 31, 96));
         ja_e(a, ja_ldr_o(8, 31, 112));
         /* For modes 3,5..15 and cols <= 32768: quantize x ONCE into slab tail (mode 30 pre-quantizes) */
-        ja_e(a, ja_cmp_i(8, 20)); ja_bcond(a, JA_EQ, "mvr_jtq2_prep");
+        ja_e(a, ja_cmp_i(8, 31)); ja_bcond(a, JA_EQ, "mvr_jtq2_prep");
         ja_e(a, ja_cmp_i(8, 30)); ja_bcond(a, JA_EQ, "mvr_no_qx");
         ja_e(a, ja_cmp_i(8, 3)); ja_bcond(a, JA_EQ, "mvr_qchk");
         ja_e(a, ja_cmp_i(8, 5)); ja_bcond(a, JA_LT, "mvr_no_qx");
@@ -8342,8 +8342,8 @@ static inline int jytronc_compile_prog(const Prog *pr, const char *out_path, cha
         /* Small-matrix auto-1T threshold: skip futex/wake barrier for <1 MiB matrices
          * across ALL modes (keeps SmolLM2-135M layer projections incl. Q5_K_M on 1T). */
         ja_e(a, ja_mul(10, 23, 6));
-        ja_e(a, ja_cmp_i(8, 20));
-        ja_e(a, 0x9A8A00CAULL); /* csel x10, x6, x10, eq (mode 20 passes j_bbytes in x6) */
+        ja_e(a, ja_cmp_i(8, 31));
+        ja_e(a, 0x9A8A00CAULL); /* csel x10, x6, x10, eq (mode 31 passes j_bbytes in x6) */
         ja_load_u64(a, 11, 1048576ULL);
         ja_e(a, ja_cmp_r(10, 11)); ja_bcond(a, JA_LT, "mvr_sgl");
         ja_label(a, "mvr_mw_ok");
@@ -8352,9 +8352,9 @@ static inline int jytronc_compile_prog(const Prog *pr, const char *out_path, cha
         ja_label(a, "mvr_k_ok");
         ja_e(a, ja_add_i(10, 23, 3));
         ja_e(a, ja_lsr_i(10, 10, 2));           /* n_tiles = (rows+3)>>2 */
-        ja_e(a, ja_cmp_i(8, 20));
+        ja_e(a, ja_cmp_i(8, 31));
         ja_e(a, 0x9A97014AULL); /* csel x10, x10, x23, eq */
-        ja_e(a, ja_str_o(10, 24, 0x48)); /* rows_left = n_tiles (mode 20) or rows */
+        ja_e(a, ja_str_o(10, 24, 0x48)); /* rows_left = n_tiles (mode 31) or rows */
         ja_e(a, ja_ldr_o(15, 31, 120));  /* act_sum */
         ja_e(a, ja_movz(26, 0, 0));
         ja_label(a, "mvr_fill");
@@ -8473,7 +8473,7 @@ static inline int jytronc_compile_prog(const Prog *pr, const char *out_path, cha
         ja_label(a, "mvr_sgl_ld");
         ja_e(a, ja_ldp_x(5, 6, 31, 96));
         ja_e(a, ja_ldr_o(8, 31, 112));
-        ja_e(a, ja_cmp_i(8, 20)); ja_bcond(a, JA_EQ, "mvr_ret");
+        ja_e(a, ja_cmp_i(8, 31)); ja_bcond(a, JA_EQ, "mvr_ret");
         ja_label(a, "mvr_sgl");
         ja_e(a, ja_ldr_o(15, 31, 120));  /* act_sum / orig_x */
         ja_e(a, ja_ldr_o(12, 28, 40));   /* hwcap */
@@ -8486,7 +8486,7 @@ static inline int jytronc_compile_prog(const Prog *pr, const char *out_path, cha
         ja_e(a, ja_str_o(14, 31, 0x40));
         ja_e(a, ja_add_i(10, 23, 3));
         ja_e(a, ja_lsr_i(10, 10, 2));
-        ja_e(a, ja_cmp_i(8, 20));
+        ja_e(a, ja_cmp_i(8, 31));
         ja_e(a, 0x9A97014AULL); /* csel x10, x10, x23, eq */
         ja_e(a, ja_str_o(10, 31, 0x48));
         ja_e(a, ja_str_o(8,  31, 0x50));

@@ -52,7 +52,7 @@ Real Qwen2.5-7B projection shape (`3584×3584 = 12.8M` params, `j2`):
 - **Zero-copy mmap tensor layout (`native/jquant/jquant.h`):** `JTQ2TensorHdr` (40 B, `pad0` explicit, `blob_bytes` at `+0x20`), embedded `dec[2048]` (8192 B), 8-byte-aligned optional `d_imp_f16[cols_pad]`, `tile_off[rows_pad/4 + 1]`, `blob[blob_bytes]`, and a 16-byte zero read guard for unaligned 64-bit bitstream loads.
 - **FP16 carry bug fixed (`jtq_f32_to_f16`):** Changed mantissa rounding `|` to `+` with overflow clamp so rounding `0x3FF -> 0x400` carries cleanly into the exponent (fixed rare half-scale rows; lifted `j6` `aSQNR` from `35.97 → 36.82 dB`).
 - **C11 VM (`native/jytron.c`):** Registered `jtq2_matvec_mmap` (`out_f32, mmap_meta, x_f32, abs_off, rows, cols, nt`) decoding directly from mmap.
-- **Standalone AArch64 ELF64 (`native/jytronc.h`, `mv_mode = 20`):**
+- **Standalone AArch64 ELF64 (`native/jytronc.h`, `mv_mode = 31`):**
   - `jc_jtq2_prep_x`: zero-libc activation quantizer (optional `D_imp` division, `fcvtns` round-half-even, `[-127, 127]` clamp, odd tail zeroing) reusing the 192 KB runtime slab.
   - `jc_jtq2_4tile`: 3 paths — zero-spill/zero-branch `j2t_2fast` (2-sym), inline `pair_esc` + FP16 escape `j2t_2esc`, and `JTQ2_FLAG_1SYM` `j2t_1sym`.
   - `mvd_jtq2`: atomic `ldaxr`/`stlxr` tile-stealing across up to 8 worker cores (1 MiB `blob_bytes` auto-1T threshold).
