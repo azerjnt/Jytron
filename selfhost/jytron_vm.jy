@@ -1,0 +1,227 @@
+# selfhost/jytron_vm.jy — Pure-Jytron Minimal Bytecode VM Core (Phase 3 foundation)
+# Replaces native/jytron.c interpreter loop foundation (zero C, zero Python, zero libc).
+# Opcodes:
+#   0=HALT, 1=PUSH imm, 2=POP, 3=ADD, 4=SUB, 5=MUL, 6=DIV, 7=MOD,
+#   8=LOAD gidx, 9=STORE gidx, 10=CMP_LT, 11=CMP_EQ, 12=JMP ip, 13=JZ ip,
+#   14=CALL ip, 15=RET, 16=PRINT, 17=DUP, 18=NEG, 19=BAND, 20=BOR, 21=BXOR
+
+array vm_code[16384]
+array vm_arg[16384]
+array vm_stack[4096]
+array vm_rstack[1024]
+array vm_globals[1024]
+array vm_out[4096]
+array vm_meta[8]
+# vm_meta: [0]=code_len, [1]=sp, [2]=rsp, [3]=out_len, [4]=steps, [5]=status (0=ok, 1=div0, 2=overflow, 3=bad_op)
+
+fn vm_reset()
+  vm_meta[0] = 0
+  vm_meta[1] = 0
+  vm_meta[2] = 0
+  vm_meta[3] = 0
+  vm_meta[4] = 0
+  vm_meta[5] = 0
+  return 0
+end
+
+fn vm_emit(op, arg)
+  pc = vm_meta[0]
+  if pc >= 16384
+    return 0 - 1
+  end
+  vm_code[pc] = op
+  vm_arg[pc] = arg
+  vm_meta[0] = pc + 1
+  return pc
+end
+
+fn vm_patch(pc, arg)
+  if pc >= 0
+    if pc < vm_meta[0]
+      vm_arg[pc] = arg
+    end
+  end
+  return 0
+end
+
+fn vm_push(v)
+  sp = vm_meta[1]
+  if sp >= 4096
+    vm_meta[5] = 2
+    return 0 - 1
+  end
+  vm_stack[sp] = v
+  vm_meta[1] = sp + 1
+  return 0
+end
+
+fn vm_pop()
+  sp = vm_meta[1]
+  if sp <= 0
+    vm_meta[5] = 2
+    return 0
+  end
+  sp = sp - 1
+  vm_meta[1] = sp
+  return vm_stack[sp]
+end
+
+fn vm_run(max_steps)
+  ip = 0
+  clen = vm_meta[0]
+  vm_meta[1] = 0
+  vm_meta[2] = 0
+  vm_meta[3] = 0
+  vm_meta[4] = 0
+  vm_meta[5] = 0
+  running = 1
+  while running == 1
+    if ip < 0
+      vm_meta[5] = 3
+      return 3
+    end
+    if ip >= clen
+      return vm_meta[5]
+    end
+    if vm_meta[4] >= max_steps
+      vm_meta[5] = 2
+      return 2
+    end
+    op = vm_code[ip]
+    arg = vm_arg[ip]
+    ip = ip + 1
+    vm_meta[4] = vm_meta[4] + 1
+    if op == 0
+      running = 0
+    elif op == 1
+      if vm_push(arg) != 0
+        return vm_meta[5]
+      end
+    elif op == 2
+      tmp = vm_pop()
+    elif op == 3
+      b = vm_pop()
+      a = vm_pop()
+      vm_push(a + b)
+    elif op == 4
+      b = vm_pop()
+      a = vm_pop()
+      vm_push(a - b)
+    elif op == 5
+      b = vm_pop()
+      a = vm_pop()
+      vm_push(a * b)
+    elif op == 6
+      b = vm_pop()
+      a = vm_pop()
+      if b == 0
+        vm_meta[5] = 1
+        return 1
+      end
+      vm_push(a / b)
+    elif op == 7
+      b = vm_pop()
+      a = vm_pop()
+      if b == 0
+        vm_meta[5] = 1
+        return 1
+      end
+      vm_push(a % b)
+    elif op == 8
+      if arg < 0
+        vm_meta[5] = 2
+        return 2
+      elif arg >= 1024
+        vm_meta[5] = 2
+        return 2
+      end
+      vm_push(vm_globals[arg])
+    elif op == 9
+      if arg < 0
+        vm_meta[5] = 2
+        return 2
+      elif arg >= 1024
+        vm_meta[5] = 2
+        return 2
+      end
+      vm_globals[arg] = vm_pop()
+    elif op == 10
+      b = vm_pop()
+      a = vm_pop()
+      if a < b
+        vm_push(1)
+      else
+        vm_push(0)
+      end
+    elif op == 11
+      b = vm_pop()
+      a = vm_pop()
+      if a == b
+        vm_push(1)
+      else
+        vm_push(0)
+      end
+    elif op == 12
+      ip = arg
+    elif op == 13
+      c = vm_pop()
+      if c == 0
+        ip = arg
+      end
+    elif op == 14
+      rsp = vm_meta[2]
+      if rsp >= 1024
+        vm_meta[5] = 2
+        return 2
+      end
+      vm_rstack[rsp] = ip
+      vm_meta[2] = rsp + 1
+      ip = arg
+    elif op == 15
+      rsp = vm_meta[2]
+      if rsp <= 0
+        vm_meta[5] = 2
+        return 2
+      end
+      rsp = rsp - 1
+      vm_meta[2] = rsp
+      ip = vm_rstack[rsp]
+    elif op == 16
+      v = vm_pop()
+      ol = vm_meta[3]
+      if ol < 4096
+        vm_out[ol] = v
+        vm_meta[3] = ol + 1
+      end
+    elif op == 17
+      sp = vm_meta[1]
+      if sp <= 0
+        vm_meta[5] = 2
+        return 2
+      end
+      vm_push(vm_stack[sp - 1])
+    elif op == 18
+      a = vm_pop()
+      vm_push(0 - a)
+    elif op == 19
+      b = vm_pop()
+      a = vm_pop()
+      vm_push(a & b)
+    elif op == 20
+      b = vm_pop()
+      a = vm_pop()
+      vm_push(a | b)
+    elif op == 21
+      b = vm_pop()
+      a = vm_pop()
+      vm_push(a ^ b)
+    else
+      vm_meta[5] = 3
+      return 3
+    end
+    if vm_meta[5] != 0
+      return vm_meta[5]
+    end
+  end
+  return vm_meta[5]
+end

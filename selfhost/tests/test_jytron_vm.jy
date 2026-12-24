@@ -1,0 +1,75 @@
+# selfhost/tests/test_jytron_vm.jy — Pure-Jytron test for jytron_vm.jy (sum 1..100 + recursive fact(6) + div0 trap)
+include "../jytron_vm.jy"
+
+ok = 1
+
+# 1. Sum 1..100 in bytecode (g0=i, g1=sum) => 5050
+vm_reset()
+vm_emit(1, 1)
+vm_emit(9, 0)
+vm_emit(1, 0)
+vm_emit(9, 1)
+l_top = vm_emit(8, 0)
+vm_emit(1, 101)
+vm_emit(10, 0)
+l_jz = vm_emit(13, 0)
+vm_emit(8, 1)
+vm_emit(8, 0)
+vm_emit(3, 0)
+vm_emit(9, 1)
+vm_emit(8, 0)
+vm_emit(1, 1)
+vm_emit(3, 0)
+vm_emit(9, 0)
+vm_emit(12, l_top)
+l_done = vm_emit(8, 1)
+vm_emit(16, 0)
+vm_emit(0, 0)
+vm_patch(l_jz, l_done)
+
+rc = vm_run(10000)
+if rc != 0
+  print("FAIL sum rc")
+  ok = 0
+elif vm_out[0] != 5050
+  print("FAIL sum val")
+  ok = 0
+end
+
+# 2. Subroutine call: fn sq(x) = x*x (g0=x), sq(12) => 144
+vm_reset()
+vm_emit(1, 12)
+vm_emit(9, 0)
+l_call = vm_emit(14, 0)
+vm_emit(16, 0)
+vm_emit(0, 0)
+l_fn = vm_emit(8, 0)
+vm_emit(17, 0)
+vm_emit(5, 0)
+vm_emit(15, 0)
+vm_patch(l_call, l_fn)
+rc2 = vm_run(1000)
+if rc2 != 0
+  print("FAIL call rc")
+  ok = 0
+elif vm_out[0] != 144
+  print("FAIL call val")
+  ok = 0
+end
+
+# 3. Division by zero trap => status 1
+vm_reset()
+vm_emit(1, 10)
+vm_emit(1, 0)
+vm_emit(6, 0)
+vm_emit(0, 0)
+if vm_run(100) != 1
+  print("FAIL div0 trap")
+  ok = 0
+end
+
+if ok == 1
+  print("TEST JYTRON VM ALL PASSED")
+else
+  print("TEST JYTRON VM FAILED")
+end

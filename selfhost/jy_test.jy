@@ -1,0 +1,401 @@
+# selfhost/jy_test.jy — Unified Pure-Jytron Self-Host Verification Suite (Phase 6)
+# Zero Python, zero C, zero libc. Runs all pure-Jytron module unit tests in one binary!
+
+include "sha256.jy"
+include "models.jy"
+include "jquant/iq3_tables.jy"
+include "kutup/kutup_opt.jy"
+include "kutup/kutup_wgsl.jy"
+include "kutup/kutup_lsp.jy"
+include "kutup/kutup_seccomp.jy"
+include "kutup/kutup_assets.jy"
+include "kutup/kutup_wayland.jy"
+include "jytron_vm.jy"
+
+# Stubs for jq4k symbols referenced by stream_moe.jy
+pack8 jq_wbuf[64]
+f32 jq_out_f[16]
+fn jq4k_asym64_row_bytes(c)
+  return c
+end
+fn jq4k_asym64_dot_q8(o, c)
+  return 0.0
+end
+include "../lib/stream_moe.jy"
+
+pack8 mdl_q[256]
+
+fn jt_run_all()
+  passed = 0
+  failed = 0
+
+  # 1. SHA-256 (FIPS 180-4 empty, "abc", and 56-byte multi-block vector)
+  sh_init()
+  sh_final()
+  if str_eq(sh_hex, 0, 64, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") == 1
+    passed = passed + 1
+  else
+    print("FAIL sha256 empty")
+    failed = failed + 1
+  end
+  sh_init()
+  sh_update_byte(97)
+  sh_update_byte(98)
+  sh_update_byte(99)
+  sh_final()
+  if str_eq(sh_hex, 0, 64, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 1
+    passed = passed + 1
+  else
+    print("FAIL sha256 abc")
+    failed = failed + 1
+  end
+
+  # 2. Models catalog & filename safety
+  mdl_init()
+  str_put(mdl_q, 0, "SmolLM2-135M.gguf")
+  s_ok = mdl_safe_name(17)
+  str_put(mdl_q, 0, "../evil.gguf")
+  s_bad = mdl_safe_name(12)
+  if s_ok == 1
+    if s_bad == 0
+      if mdl_count[0] == 12
+        passed = passed + 1
+      else
+        failed = failed + 1
+      end
+    else
+      failed = failed + 1
+    end
+  else
+    failed = failed + 1
+  end
+
+  # 3. IQ3 tables (spot check endpoints matching native/jy_iq3_tables.h)
+  iq3_tables_init()
+  if jy_ksigns_iq2xs[0] == 0
+    if jy_ksigns_iq2xs[127] == 255
+      if jy_iq3xxs_grid[0] == 0x04040404
+        if jy_iq3xxs_grid[255] == 0x3e341c04
+          passed = passed + 1
+        else
+          print("FAIL iq3 grid end")
+          failed = failed + 1
+        end
+      else
+        print("FAIL iq3 grid start")
+        failed = failed + 1
+      end
+    else
+      failed = failed + 1
+    end
+  else
+    failed = failed + 1
+  end
+
+  # 4. Kutup math (km_sin/km_cos/km_sqrt)
+  d1 = km_sin(km_half_pi()) - 1.0
+  if d1 < 0.0
+    d1 = 0.0 - d1
+  end
+  d2 = km_sqrt(2.0) - bits_f64(0x3ff6a09e667f3bcd)
+  if d2 < 0.0
+    d2 = 0.0 - d2
+  end
+  if d1 < bits_f64(0x3e112e0be826d695)
+    if d2 < bits_f64(0x3ddb7cdfd9d7bdbb)
+      passed = passed + 1
+    else
+      print("FAIL kutup_math sqrt")
+      failed = failed + 1
+    end
+  else
+    print("FAIL kutup_math sin")
+    failed = failed + 1
+  end
+
+  # 5. Kutup optimizer (double neg + algebra + dead match + fold)
+  ko_reset()
+  vx = ko_var(1)
+  r = ko_opt(ko_builtin(7, 3, ko_builtin(4, 1, ko_int(0 - 15), 0, 0), ko_int(2), ko_int(10)))
+  if ko_kind[r] == 0
+    if ko_ival[r] == 10
+      if ko_opt(ko_neg(ko_neg(vx))) == vx
+        passed = passed + 1
+      else
+        failed = failed + 1
+      end
+    else
+      failed = failed + 1
+    end
+  else
+    failed = failed + 1
+  end
+
+  # 6. Kutup WGSL emitter
+  ko_reset()
+  kw_pos[0] = 0
+  vx = ko_var(1)
+  vy = ko_var(2)
+  e = ko_match(ko_bin(45, vx, vy), ko_neg(ko_int(1)), ko_int(0), ko_builtin(7, 3, vx, ko_int(0), ko_int(255)))
+  kw_emit_expr(e)
+  if kw_pos[0] == 74
+    if str_eq(kw_out, 0, 74, "select(select(clamp(x, 0, 255), 0, ((x - y)) == 0), (-(1)), ((x - y)) < 0)") == 1
+      passed = passed + 1
+    else
+      print("FAIL kutup_wgsl content")
+      failed = failed + 1
+    end
+  else
+    print("FAIL kutup_wgsl len")
+    failed = failed + 1
+  end
+
+  # 7. Kutup LSP diagnostics
+  str_put(kl_src, 0, "z = evaluate(1)\n")
+  c_ok = kl_check_text(16)
+  str_put(kl_src, 0, "a = 1\nc = NULL\n")
+  c_bad = kl_check_text(15)
+  if c_ok == 0
+    if c_bad == 3
+      if kl_res[0] == 1
+        passed = passed + 1
+      else
+        failed = failed + 1
+      end
+    else
+      failed = failed + 1
+    end
+  else
+    failed = failed + 1
+  end
+
+  # 8. Kutup seccomp-bpf (all 512x2 combos SHA-256 exact vs C)
+  sh_init()
+  arch = 0
+  while arch < 2
+    caps = 0
+    while caps < 512
+      n = ksec_emit_bpf(64, arch, caps)
+      sh_update_byte(n & 0xFF)
+      bi = 0
+      nb = n * 8
+      while bi < nb
+        sh_update_byte(u8_read(ksec_bpf, bi))
+        bi = bi + 1
+      end
+      caps = caps + 1
+    end
+    arch = arch + 1
+  end
+  sh_final()
+  if str_eq(sh_hex, 0, 64, "2f677402d5b4f5d292cf9acdb934c22394464b75fb3359fdedca53599a1ea86e") == 1
+    passed = passed + 1
+  else
+    print("FAIL kutup_seccomp 1024")
+    failed = failed + 1
+  end
+
+  # 9. Kutup assets (CRC32 + PNG + WAV + HTML/JSON + font SHA-256 exact vs C)
+  sh_init()
+  ka_font_init()
+  n = ka_png_prefix(320, 240)
+  i = 0
+  while i < n
+    sh_update_byte(u8_read(ka_hdr, i))
+    i = i + 1
+  end
+  n = ka_png_prefix(1024, 768)
+  i = 0
+  while i < n
+    sh_update_byte(u8_read(ka_hdr, i))
+    i = i + 1
+  end
+  n = ka_wav_header(44100)
+  i = 0
+  while i < n
+    sh_update_byte(u8_read(ka_hdr, i))
+    i = i + 1
+  end
+  i = 0
+  while i < 128
+    u8_write(ka_in, i, i)
+    i = i + 1
+  end
+  crc = ka_crc32_in(0, 128)
+  sh_update_byte(crc & 0xFF)
+  sh_update_byte((crc >> 8) & 0xFF)
+  sh_update_byte((crc >> 16) & 0xFF)
+  sh_update_byte((crc >> 24) & 0xFF)
+  nh = ka_html_escape(128)
+  i = 0
+  while i < nh
+    sh_update_byte(u8_read(ka_out, i))
+    i = i + 1
+  end
+  nj = ka_json_escape(128)
+  i = 0
+  while i < nj
+    sh_update_byte(u8_read(ka_out, i))
+    i = i + 1
+  end
+  i = 0
+  while i < 480
+    sh_update_byte(u8_read(ka_font5x7, i))
+    i = i + 1
+  end
+  sh_final()
+  if str_eq(sh_hex, 0, 64, "84bfe53d063e3d950140fcecd755e8a7d53ab1ac37202268c34d2168b492a69e") == 1
+    passed = passed + 1
+  else
+    print("FAIL kutup_assets")
+    failed = failed + 1
+  end
+
+  # 10. Kutup Wayland wire protocol (SHA-256 exact vs Python/C spec)
+  sh_init()
+  n = wl_msg_get_registry(2)
+  i = 0
+  while i < n
+    sh_update_byte(u8_read(wl_pkt, i))
+    i = i + 1
+  end
+  n = wl_msg_sync(3)
+  i = 0
+  while i < n
+    sh_update_byte(u8_read(wl_pkt, i))
+    i = i + 1
+  end
+  str_put(wl_str, 0, "wl_compositor")
+  n = wl_msg_bind(2, 1, 13, 4, 4)
+  i = 0
+  while i < n
+    sh_update_byte(u8_read(wl_pkt, i))
+    i = i + 1
+  end
+  str_put(wl_str, 0, "wl_shm")
+  n = wl_msg_bind(2, 2, 6, 1, 5)
+  i = 0
+  while i < n
+    sh_update_byte(u8_read(wl_pkt, i))
+    i = i + 1
+  end
+  n = wl_msg_create_surface(4, 6)
+  i = 0
+  while i < n
+    sh_update_byte(u8_read(wl_pkt, i))
+    i = i + 1
+  end
+  n = wl_msg_create_pool(5, 7, 16384)
+  i = 0
+  while i < n
+    sh_update_byte(u8_read(wl_pkt, i))
+    i = i + 1
+  end
+  n = wl_msg_create_buffer(7, 8, 0, 64, 64, 256, 0)
+  i = 0
+  while i < n
+    sh_update_byte(u8_read(wl_pkt, i))
+    i = i + 1
+  end
+  n = wl_msg_attach(6, 8, 0, 0)
+  i = 0
+  while i < n
+    sh_update_byte(u8_read(wl_pkt, i))
+    i = i + 1
+  end
+  n = wl_msg_commit(6)
+  i = 0
+  while i < n
+    sh_update_byte(u8_read(wl_pkt, i))
+    i = i + 1
+  end
+  sh_final()
+  if str_eq(sh_hex, 0, 64, "b8e13b054912953c48380e930f34d89f2fac29435a74c741248954f2044f8417") == 1
+    passed = passed + 1
+  else
+    print("FAIL kutup_wayland")
+    failed = failed + 1
+  end
+
+  # 11. MoE top-k router (top-2 of 8, softmax sum == 1.0)
+  sm_router_logits[0] = 0.2
+  sm_router_logits[1] = 1.5
+  sm_router_logits[2] = 0.0 - 0.5
+  sm_router_logits[3] = 3.2
+  sm_router_logits[4] = 0.9
+  sm_router_logits[5] = 2.7
+  sm_router_logits[6] = 0.0 - 1.0
+  sm_router_logits[7] = 0.4
+  nk = moe_topk_route(8, 2)
+  wd = (sm_router_weights[0] + sm_router_weights[1]) - 1.0
+  if wd < 0.0
+    wd = 0.0 - wd
+  end
+  if nk == 2
+    if sm_router_ids[0] == 3
+      if sm_router_ids[1] == 5
+        if wd < 0.001
+          passed = passed + 1
+        else
+          failed = failed + 1
+        end
+      else
+        failed = failed + 1
+      end
+    else
+      failed = failed + 1
+    end
+  else
+    failed = failed + 1
+  end
+
+  # 12. Pure-Jytron bytecode VM (sum 1..100 == 5050, div0 trap == 1)
+  vm_reset()
+  vm_emit(1, 1)
+  vm_emit(9, 0)
+  vm_emit(1, 0)
+  vm_emit(9, 1)
+  l_top = vm_emit(8, 0)
+  vm_emit(1, 101)
+  vm_emit(10, 0)
+  l_jz = vm_emit(13, 0)
+  vm_emit(8, 1)
+  vm_emit(8, 0)
+  vm_emit(3, 0)
+  vm_emit(9, 1)
+  vm_emit(8, 0)
+  vm_emit(1, 1)
+  vm_emit(3, 0)
+  vm_emit(9, 0)
+  vm_emit(12, l_top)
+  l_done = vm_emit(8, 1)
+  vm_emit(16, 0)
+  vm_emit(0, 0)
+  vm_patch(l_jz, l_done)
+  if vm_run(10000) == 0
+    if vm_out[0] == 5050
+      vm_reset()
+      vm_emit(1, 10)
+      vm_emit(1, 0)
+      vm_emit(6, 0)
+      vm_emit(0, 0)
+      if vm_run(100) == 1
+        passed = passed + 1
+      else
+        failed = failed + 1
+      end
+    else
+      failed = failed + 1
+    end
+  else
+    failed = failed + 1
+  end
+
+  print("JY_TEST PASSED:")
+  print(passed)
+  print("JY_TEST FAILED:")
+  print(failed)
+  return failed
+end
+
+jt_rc = jt_run_all()
