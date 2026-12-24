@@ -378,6 +378,77 @@ static int run_selftest(void) {
         jtq_free_tensor(&t1); jtq_free_tensor(&t2);
     }
 
+    /* JTQ2 v3 (VQ2D-K16) zero-copy mmap codec checks */
+    printf("\n=== JTQ2 v3 (VQ2D-K16) SELF-TEST (%dx%d) ===\n", rows, cols);
+    {
+        struct { const char *name; int sub16; double esc; } cfgs[3] = {
+            { "j2   (sub32)",     0, 0.0   },
+            { "j2h  (sub16)",     1, 0.0   },
+            { "j2+  (sub16+esc)", 1, 0.002 },
+        };
+        float *yv = (float *)malloc((size_t)rows * 4);
+        for (int ci = 0; ci < 3; ci++) {
+            JTQ2Tensor tv;
+            if (jtq_vq2d_encode_matrix(&tv, w, (uint32_t)rows, (uint32_t)cols,
+                                       cfgs[ci].sub16, cfgs[ci].esc, NULL, 0) != 0) {
+                printf("VQ2D ENCODE FAIL: %s\n", cfgs[ci].name);
+                fails++; continue;
+            }
+            size_t mb_sz = jtq_mmap_tensor_bytes(&tv);
+            uint8_t *mb = (uint8_t *)malloc(mb_sz);
+            if (jtq_write_mmap_buf(mb, mb_sz, &tv) != 0) {
+                printf("VQ2D MMAP WRITE FAIL: %s\n", cfgs[ci].name);
+                free(mb); jtq_free_tensor(&tv); fails++; continue;
+            }
+            jtq_vq2d_dequant_buf(mb, wq);
+            jtq_vq2d_matvec_buf(mb, xm, yv);
+            double se2 = 0, sw2 = 0, fe2 = 0, fy2 = 0;
+            for (size_t i = 0; i < n; i++) {
+                double e = (double)w[i] - wq[i];
+                se2 += e * e; sw2 += (double)w[i] * w[i];
+            }
+            for (int r = 0; r < rows; r++) {
+                double yq = 0;
+                for (int c = 0; c < cols; c++) yq += (double)wq[(size_t)r * cols + c] * xm[c];
+                double e = yq - yv[r]; fe2 += e * e; fy2 += yq * yq;
+            }
+            double wsnr = 10.0 * log10(sw2 / (se2 + 1e-30));
+            double fsnr = 10.0 * log10(fy2 / (fe2 + 1e-30));
+            double bpw = (double)mb_sz * 8.0 / (double)n;
+            printf("VQ2D %-18s | %6.3f bpw | wSQNR=%6.2f dB | matvec_par=%5.1f dB | esc=%u\n",
+                   cfgs[ci].name, bpw, wsnr, fsnr, tv.hdr.pad0);
+            if (fsnr < 35.0) { printf("VQ2D PARITY FAIL: %s (%.2f dB)\n", cfgs[ci].name, fsnr); fails++; }
+            free(mb); jtq_free_tensor(&tv);
+        }
+        free(yv);
+
+        /* VQ2D odd shape (13x37 + 123.0 escape) & all-zero (64x64) */
+        float odd_w[13 * 37];
+        for (int i = 0; i < 13 * 37; i++) odd_w[i] = (float)rng_normal() * 0.1f;
+        odd_w[5] = 123.0f;
+        JTQ2Tensor tv_o;
+        jtq_vq2d_encode_matrix(&tv_o, odd_w, 13, 37, 1, 0.01, NULL, 0);
+        size_t ob_sz = jtq_mmap_tensor_bytes(&tv_o);
+        uint8_t *ob = (uint8_t *)malloc(ob_sz);
+        jtq_write_mmap_buf(ob, ob_sz, &tv_o);
+        float out[13 * 37];
+        jtq_dequant_matrix(&tv_o, out);
+        if (fabsf(out[5] - 123.0f) > 0.1f) { printf("VQ2D ODD/ESC FAIL: got %f\n", out[5]); fails++; }
+        else printf("VQ2D odd shape (13x37 + 123.0 escape): OK (got %.3f, esc=%u)\n", out[5], tv_o.hdr.pad0);
+        free(ob); jtq_free_tensor(&tv_o);
+
+        float z[64 * 64]; memset(z, 0, sizeof(z));
+        JTQ2Tensor tv_z;
+        jtq_vq2d_encode_matrix(&tv_z, z, 64, 64, 0, 0.0, NULL, 0);
+        float zo[64 * 64];
+        jtq_dequant_matrix(&tv_z, zo);
+        int zok = 1;
+        for (int i = 0; i < 64 * 64; i++) if (zo[i] != 0.0f) zok = 0;
+        printf("VQ2D all-zero (64x64): %s\n", zok ? "OK" : "FAIL");
+        if (!zok) fails++;
+        jtq_free_tensor(&tv_z);
+    }
+
     free(w); free(wq); free(xm); free(dimp);
     remove("/tmp/jtq2_selftest.bin");
     printf("\nSELF-TEST RESULT: %s (%d failures)\n", fails == 0 ? "ALL PASSED" : "FAILED", fails);

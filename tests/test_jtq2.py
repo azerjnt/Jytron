@@ -482,6 +482,120 @@ rc1 = file_mmap_close(m1)
             self.assertEqual(comp.returncode, 0, f"{comp.stdout}\n{comp.stderr}")
             self.assertTrue(elf.is_file() and elf.stat().st_size > 100000)
 
+    def test_vq2d_v3_presets_and_gemm_mmap(self) -> None:
+        rng = random.Random(2026)
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td)
+            rows, cols = 32, 256
+            raw = _make_random_block_tensor(GGML_TYPE_F32, rows, cols, rng)
+            # Inject large outlier so escape entries are exercised
+            vals = list(struct.unpack(f"<{rows * cols}f", raw))
+            vals[3 * cols + 17] = 14.5
+            vals[7 * cols + 211] = -12.25
+            raw = struct.pack(f"<{rows * cols}f", *vals)
+            src = tdir / "vq_src.gguf"
+            _write_gguf_v3(src, [], [("w.weight", (cols, rows), GGML_TYPE_F32, raw)])
+
+            x = [((i % 19) - 9) * 0.08 for i in range(cols)]
+            x_inits = "\n".join(f"x[{i}] = {x[i]:.6f}" for i in range(cols))
+            xm_inits = []
+            for tk in range(7):
+                sc = 0.4 + 0.15 * tk
+                for i in range(cols):
+                    xm_inits.append(f"xm[{tk * cols + i}] = {x[i] * sc:.6f}")
+            xm_txt = "\n".join(xm_inits)
+
+            for preset, expect_vq, expect_sub16, expect_esc in (
+                ("j2", True, False, False),
+                ("j2vq16", True, True, False),
+                ("j2+", True, True, True),
+                ("j2-tans", False, False, False),
+            ):
+                out = tdir / f"vq_{preset}.gguf"
+                conv = subprocess.run(
+                    [GGUF2JTQ2_BIN, str(src), str(out), "--preset", preset, "--threads", "2"],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(conv.returncode, 0, f"{preset}: {conv.stdout}\n{conv.stderr}")
+                gtype, off = _parse_tensor_offset_and_type(out, "w.weight")
+                self.assertEqual(gtype, GGML_TYPE_JTQ2)
+                # Inspect JTQ2TensorHdr directly at absolute file offset returned by _parse_tensor_offset_and_type
+                data = out.read_bytes()
+                # JTQ2TensorHdr: rows(0), cols(4), rpad(8), cpad(12), flags(16), n_sym(20), kmax(22), delta(24), dz(26), n_esc(28), blob_bytes(32)
+                t_rows, t_cols, _, _, flags, _, _, _, _, n_esc, _ = struct.unpack_from("<IIIIIHHHHIQ", data, off)
+                self.assertEqual((t_rows, t_cols), (rows, cols))
+                self.assertEqual(bool(flags & 8), expect_vq, f"{preset}: flags={flags:#x}")
+                if expect_vq:
+                    self.assertEqual(bool(flags & 32), expect_sub16, f"{preset}: flags={flags:#x}")
+                    self.assertEqual(bool(flags & 16), expect_esc, f"{preset}: flags={flags:#x}")
+                    if expect_esc:
+                        self.assertGreater(n_esc, 0)
+                else:
+                    continue
+
+                # Parity between jtq2_matvec_mmap and gemm_mmap (m=1,3,7, ttype=100)
+                drv = tdir / f"par_{preset}.jy"
+                drv.write_text(
+                    f"""
+pack8 p1[256]
+array m1[4]
+f32 x[{cols}]
+f32 xm[{7 * cols}]
+f32 ymv[{rows}]
+f32 yg[{7 * rows}]
+{x_inits}
+{xm_txt}
+l1 = str_put(p1, 0, "{out}")
+rc = file_mmap_open(p1, m1, l1)
+r0 = jtq2_matvec_mmap(ymv, m1, x, {off}, {rows}, {cols}, 1)
+g1 = gemm_mmap(yg, m1, xm, {off}, {rows}, {cols}, 1, 100)
+i = 0
+while i < {rows}
+  print(ymv[i])
+  i = i + 1
+end
+i = 0
+while i < {rows}
+  print(yg[i])
+  i = i + 1
+end
+g3 = gemm_mmap(yg, m1, xm, {off}, {rows}, {cols}, 3, 100)
+s3 = 0.0
+i = 0
+while i < {3 * rows}
+  s3 = s3 + yg[i]
+  i = i + 1
+end
+print(s3)
+g7 = gemm_mmap(yg, m1, xm, {off}, {rows}, {cols}, 7, 100)
+s7 = 0.0
+i = 0
+while i < {7 * rows}
+  s7 = s7 + yg[i]
+  i = i + 1
+end
+print(s7)
+rc = file_mmap_close(m1)
+""".lstrip(),
+                    encoding="utf-8",
+                )
+                run = subprocess.run([JY, str(drv)], capture_output=True, text=True)
+                self.assertEqual(run.returncode, 0, f"{preset}: {run.stdout}\n{run.stderr}")
+                nums = [float(ln.strip()) for ln in run.stdout.splitlines() if ln.strip()]
+                self.assertEqual(len(nums), 2 * rows + 2)
+                ymv = nums[:rows]
+                yg1 = nums[rows:2 * rows]
+                for a, b in zip(ymv, yg1):
+                    # xm[0] == 0.4 * x, so gemm m=1 should equal 0.4 * matvec closely
+                    self.assertLess(abs(b - 0.4 * a), 2e-2, f"{preset}: ymv={a} yg1={b}")
+                self.assertTrue(all(math.isfinite(v) for v in nums))
+
+                # Also verify zero-libc ARM64 compile succeeds with gemm_mmap(ttype=100)
+                elf = tdir / f"par_{preset}.elf"
+                comp = subprocess.run([JYC, str(drv), "-o", str(elf)], capture_output=True, text=True)
+                self.assertEqual(comp.returncode, 0, f"{preset}: {comp.stdout}\n{comp.stderr}")
+                self.assertTrue(elf.is_file() and elf.stat().st_size > 80000)
+
 
 if __name__ == "__main__":
     unittest.main()

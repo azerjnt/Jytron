@@ -374,6 +374,240 @@ static int should_convert(const TensorInfo *ti, int quant_embd) {
     return 1;
 }
 
+/* Streaming low-RAM multi-threaded VQ2D tensor encoder (<16 MB RAM even on 7B output.weight!) */
+typedef struct {
+    FILE *fin;
+    uint64_t data_start;
+    const TensorInfo *ti;
+    uint32_t r0, r1;
+    uint32_t cols, cols_pad;
+    int sub16, use_gptq, calc_sqnr;
+    uint32_t k_esc;
+    const int8_t *cb0, *cb1;
+    const float *dimp;
+    uint8_t *raw_band;
+    uint8_t *enc_band;
+    JTQ2VqEsc *esc_band;
+    uint32_t *esc_cnt_band;
+    double sig, err;
+} VqRowJob;
+
+static void *vq_row_worker(void *arg) {
+    VqRowJob *j = (VqRowJob *)arg;
+    uint32_t blk_bytes = j->sub16 ? 74u : 70u;
+    uint32_t nb = j->cols_pad / 256u;
+    uint32_t row_enc_b = nb * blk_bytes;
+    uint64_t rb = j->ti->orig_bytes / j->ti->dims[1];
+    float *w_orig = (float *)malloc((size_t)j->cols * 4u);
+    float *w_work = (float *)malloc((size_t)j->cols_pad * 4u);
+    float *w_rec  = (j->calc_sqnr || j->k_esc > 0) ? (float *)malloc((size_t)j->cols * 4u) : NULL;
+    double *top_e2 = (j->k_esc > 0) ? (double *)malloc((size_t)j->k_esc * sizeof(double)) : NULL;
+    uint16_t *top_c = (j->k_esc > 0) ? (uint16_t *)malloc((size_t)j->k_esc * 2u) : NULL;
+    float *top_d = (j->k_esc > 0) ? (float *)malloc((size_t)j->k_esc * 4u) : NULL;
+    if (!w_orig || !w_work) { free(w_orig); free(w_work); free(w_rec); free(top_e2); free(top_c); free(top_d); return (void *)1; }
+
+    double sig = 0.0, err = 0.0;
+    for (uint32_t r = j->r0; r < j->r1; r++) {
+        uint32_t lr = r - j->r0;
+        dequant_row(j->ti->type, j->raw_band + (size_t)lr * rb, j->cols, w_orig);
+        jtq_vq2d_encode_row(j->enc_band + (size_t)lr * row_enc_b,
+                            w_orig, j->cols, j->cols_pad, j->cb0, j->cb1, j->dimp,
+                            j->sub16, j->use_gptq, w_work, w_rec);
+        if (j->k_esc > 0 && w_rec && top_e2 && top_c && top_d) {
+            uint32_t kn = 0, min_i = 0;
+            for (uint32_t c = 0; c < j->cols; c++) {
+                double wi = j->dimp ? ((double)j->dimp[c] * j->dimp[c]) : 1.0;
+                double d = (double)w_orig[c] - (double)w_rec[c];
+                double e2 = wi * d * d;
+                if (e2 <= 0.0) continue;
+                if (kn < j->k_esc) {
+                    top_e2[kn] = e2; top_c[kn] = (uint16_t)c; top_d[kn] = (float)d;
+                    if (kn == 0 || e2 < top_e2[min_i]) min_i = kn;
+                    kn++;
+                } else if (e2 > top_e2[min_i]) {
+                    top_e2[min_i] = e2; top_c[min_i] = (uint16_t)c; top_d[min_i] = (float)d;
+                    min_i = 0;
+                    for (uint32_t m = 1; m < j->k_esc; m++) if (top_e2[m] < top_e2[min_i]) min_i = m;
+                }
+            }
+            for (uint32_t a = 0; a < kn; a++) {
+                for (uint32_t b = a + 1; b < kn; b++) {
+                    if (top_c[b] < top_c[a]) {
+                        uint16_t tc = top_c[a]; top_c[a] = top_c[b]; top_c[b] = tc;
+                        float td = top_d[a]; top_d[a] = top_d[b]; top_d[b] = td;
+                    }
+                }
+            }
+            JTQ2VqEsc *ed = j->esc_band + (size_t)lr * j->k_esc;
+            for (uint32_t m = 0; m < kn; m++) {
+                uint16_t df16 = jtq_f32_to_f16(top_d[m]);
+                ed[m].col = top_c[m];
+                ed[m].delta_f16 = df16;
+                w_rec[top_c[m]] += jtq_f16_lut[df16];
+            }
+            j->esc_cnt_band[lr] = kn;
+        }
+        if (j->calc_sqnr && w_rec) {
+            for (uint32_t c = 0; c < j->cols; c++) {
+                double wv = (double)w_orig[c], d = wv - (double)w_rec[c];
+                sig += wv * wv; err += d * d;
+            }
+        }
+    }
+    j->sig = sig; j->err = err;
+    free(w_orig); free(w_work); free(w_rec); free(top_e2); free(top_c); free(top_d);
+    return NULL;
+}
+
+static int stream_encode_vq2d(FILE *fin, FILE *fout, uint64_t data_start, TensorInfo *ti,
+                              int sub16, double esc_frac, int use_gptq, int calc_sqnr,
+                              int n_threads, const float *dimp) {
+    uint32_t cols = (uint32_t)ti->dims[0];
+    uint32_t rows = (uint32_t)ti->dims[1];
+    uint32_t rows_pad = (rows + 3u) & ~3u;
+    uint32_t cols_pad = (cols + 255u) & ~255u;
+    uint32_t flags = JTQ2_FLAG_VQ2D | (sub16 ? JTQ2_FLAG_SUB16 : 0u) | (use_gptq ? JTQ2_FLAG_GPTQ : 0u);
+    uint32_t blk_bytes = jtq_vq2d_blk_bytes(flags);
+    uint32_t nb = cols_pad / 256u;
+    uint32_t row_enc_b = nb * blk_bytes;
+    uint64_t rb = ti->orig_bytes / rows;
+    uint32_t k_esc = (esc_frac > 0.0 && cols <= 65536u) ? (uint32_t)((double)cols * esc_frac) : 0u;
+    if (esc_frac > 0.0 && cols <= 65536u && k_esc == 0u) k_esc = 1u;
+    if (k_esc > 0u) flags |= JTQ2_FLAG_ESC;
+
+    uint32_t s_rows = rows < 64u ? rows : 64u;
+    float *samp_W = (float *)malloc((size_t)s_rows * cols * 4u);
+    uint8_t *raw_row = (uint8_t *)malloc((size_t)rb);
+    if (!samp_W || !raw_row) { free(samp_W); free(raw_row); return -1; }
+    for (uint32_t si = 0; si < s_rows; si++) {
+        uint32_t r = (uint32_t)(((uint64_t)si * rows) / s_rows);
+        if (fseek(fin, (long)(data_start + ti->orig_off + (uint64_t)r * rb), SEEK_SET) != 0) {
+            free(samp_W); free(raw_row); return -1;
+        }
+        if (fread(raw_row, 1, (size_t)rb, fin) != rb) { free(samp_W); free(raw_row); return -1; }
+        dequant_row(ti->type, raw_row, cols, samp_W + (size_t)si * cols);
+    }
+    free(raw_row);
+    int8_t cb0[16], cb1[16];
+    jtq_vq2d_train_cb(samp_W, s_rows, cols, dimp, cb0, cb1);
+    free(samp_W);
+
+    long hdr_pos = ftell(fout);
+    JTQ2TensorHdr hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.rows = rows; hdr.cols = cols; hdr.rows_pad = rows_pad; hdr.cols_pad = cols_pad;
+    hdr.flags = flags; hdr.n_sym = 16u; hdr.kmax = sub16 ? 16u : 32u;
+    if (fwrite(&hdr, sizeof(hdr), 1, fout) != 1 ||
+        fwrite(cb0, 1, 16u, fout) != 16u ||
+        fwrite(cb1, 1, 16u, fout) != 16u) return -1;
+
+    uint32_t band_rows = 256u;
+    if (band_rows > rows) band_rows = rows;
+    size_t per_row_est = (size_t)rb + (size_t)row_enc_b + (size_t)k_esc * sizeof(JTQ2VqEsc);
+    while (band_rows > 16u && (size_t)band_rows * per_row_est > 16u * 1024u * 1024u) band_rows >>= 1;
+    uint8_t *raw_band = (uint8_t *)malloc((size_t)band_rows * rb);
+    uint8_t *enc_band = (uint8_t *)malloc((size_t)band_rows * row_enc_b);
+    JTQ2VqEsc *esc_band = (k_esc > 0u) ? (JTQ2VqEsc *)malloc((size_t)band_rows * k_esc * sizeof(JTQ2VqEsc)) : NULL;
+    uint32_t *esc_cnt_band = (k_esc > 0u) ? (uint32_t *)malloc((size_t)band_rows * 4u) : NULL;
+    uint32_t *all_roff = (k_esc > 0u) ? (uint32_t *)calloc((size_t)rows_pad + 1u, 4u) : NULL;
+    JTQ2VqEsc *all_esc = NULL;
+    size_t all_esc_n = 0;
+    if (!raw_band || !enc_band || (k_esc > 0u && (!esc_band || !esc_cnt_band || !all_roff))) {
+        free(raw_band); free(enc_band); free(esc_band); free(esc_cnt_band); free(all_roff);
+        return -1;
+    }
+    if (k_esc > 0u) {
+        all_esc = (JTQ2VqEsc *)malloc((size_t)rows * k_esc * sizeof(JTQ2VqEsc));
+        if (!all_esc) { free(raw_band); free(enc_band); free(esc_band); free(esc_cnt_band); free(all_roff); return -1; }
+    }
+
+    double tot_sig = 0.0, tot_err = 0.0;
+    for (uint32_t base = 0; base < rows; base += band_rows) {
+        uint32_t nr = rows - base;
+        if (nr > band_rows) nr = band_rows;
+        if (fseek(fin, (long)(data_start + ti->orig_off + (uint64_t)base * rb), SEEK_SET) != 0) return -1;
+        if (fread(raw_band, 1, (size_t)nr * rb, fin) != (size_t)nr * rb) return -1;
+
+        int nt = n_threads;
+        if ((uint32_t)nt > nr) nt = (int)nr;
+        if (nt < 1) nt = 1;
+        pthread_t th[16];
+        VqRowJob jb[16];
+        for (int t = 0; t < nt; t++) {
+            uint32_t a = base + (uint32_t)(((uint64_t)t * nr) / (uint64_t)nt);
+            uint32_t b = base + (uint32_t)(((uint64_t)(t + 1) * nr) / (uint64_t)nt);
+            jb[t].fin = fin; jb[t].data_start = data_start; jb[t].ti = ti;
+            jb[t].r0 = a; jb[t].r1 = b; jb[t].cols = cols; jb[t].cols_pad = cols_pad;
+            jb[t].sub16 = sub16; jb[t].use_gptq = use_gptq; jb[t].calc_sqnr = calc_sqnr;
+            jb[t].k_esc = k_esc; jb[t].cb0 = cb0; jb[t].cb1 = cb1; jb[t].dimp = dimp;
+            jb[t].raw_band = raw_band + (size_t)(a - base) * rb;
+            jb[t].enc_band = enc_band + (size_t)(a - base) * row_enc_b;
+            jb[t].esc_band = (k_esc > 0u) ? (esc_band + (size_t)(a - base) * k_esc) : NULL;
+            jb[t].esc_cnt_band = (k_esc > 0u) ? (esc_cnt_band + (size_t)(a - base)) : NULL;
+            jb[t].sig = 0.0; jb[t].err = 0.0;
+        }
+        if (nt == 1) {
+            if (vq_row_worker(&jb[0]) != NULL) return -1;
+        } else {
+            for (int t = 0; t < nt; t++) pthread_create(&th[t], NULL, vq_row_worker, &jb[t]);
+            for (int t = 0; t < nt; t++) {
+                void *ret = NULL; pthread_join(th[t], &ret);
+                if (ret != NULL) return -1;
+            }
+        }
+        for (int t = 0; t < nt; t++) { tot_sig += jb[t].sig; tot_err += jb[t].err; }
+        if (fwrite(enc_band, 1, (size_t)nr * row_enc_b, fout) != (size_t)nr * row_enc_b) return -1;
+        if (k_esc > 0u) {
+            for (uint32_t lr = 0; lr < nr; lr++) {
+                all_roff[base + lr] = (uint32_t)all_esc_n;
+                uint32_t kn = esc_cnt_band[lr];
+                if (kn > 0u) {
+                    memcpy(all_esc + all_esc_n, esc_band + (size_t)lr * k_esc, (size_t)kn * sizeof(JTQ2VqEsc));
+                    all_esc_n += kn;
+                }
+            }
+        }
+    }
+    free(raw_band); free(enc_band); free(esc_band); free(esc_cnt_band);
+
+    uint8_t zero[16] = {0};
+    size_t raw_blks = (size_t)rows * row_enc_b;
+    size_t esc_rel = jtq_vq2d_esc_rel_off(rows_pad, cols_pad, flags);
+    size_t pad_blks = esc_rel - raw_blks;
+    while (pad_blks > 0u) {
+        size_t c = pad_blks > 16u ? 16u : pad_blks;
+        if (fwrite(zero, 1, c, fout) != c) return -1;
+        pad_blks -= c;
+    }
+
+    size_t esc_bytes = 0u;
+    if (k_esc > 0u) {
+        for (uint32_t r = rows; r <= rows_pad; r++) all_roff[r] = (uint32_t)all_esc_n;
+        size_t roff_bytes = (((size_t)rows_pad + 1u) * 4u + 7u) & ~(size_t)7u;
+        size_t raw_roff = ((size_t)rows_pad + 1u) * 4u;
+        if (fwrite(all_roff, 1, raw_roff, fout) != raw_roff) return -1;
+        if (roff_bytes > raw_roff && fwrite(zero, 1, roff_bytes - raw_roff, fout) != roff_bytes - raw_roff) return -1;
+        if (all_esc_n > 0u && fwrite(all_esc, sizeof(JTQ2VqEsc), all_esc_n, fout) != all_esc_n) return -1;
+        esc_bytes = roff_bytes + all_esc_n * sizeof(JTQ2VqEsc);
+        hdr.pad0 = (uint32_t)all_esc_n;
+        if (all_esc_n == 0u) hdr.flags &= ~JTQ2_FLAG_ESC;
+        free(all_roff); free(all_esc);
+    }
+    if (fwrite(zero, 1, 16u, fout) != 16u) return -1;
+    long end_pos = ftell(fout);
+
+    hdr.blob_bytes = (uint64_t)(esc_rel + esc_bytes + 16u);
+    if (fseek(fout, hdr_pos, SEEK_SET) != 0) return -1;
+    if (fwrite(&hdr, sizeof(hdr), 1, fout) != 1) return -1;
+    if (fseek(fout, end_pos, SEEK_SET) != 0) return -1;
+
+    ti->encoded_len = sizeof(JTQ2TensorHdr) + 32u + (size_t)hdr.blob_bytes;
+    ti->new_type = GGML_TYPE_JTQ2;
+    ti->new_bytes = (uint64_t)ti->encoded_len;
+    ti->sqnr = (calc_sqnr && tot_err > 0.0) ? (10.0 * log10(tot_sig / tot_err)) : (calc_sqnr ? 99.9 : 0.0);
+    return 0;
+}
+
 typedef struct {
     TensorInfo *tis;
     uint64_t start_idx;
@@ -463,13 +697,17 @@ int main(int argc, char **argv) {
         return 1;
     }
     const char *in_path = argv[1], *out_path = argv[2], *preset_name = "j2", *dimp_path = NULL;
-    int quant_embd = 0;
+    int quant_embd = 0, use_gptq = 0, calc_sqnr = 1;
+    double esc_override = -1.0;
     long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
     int n_threads = (ncpu > 0) ? (int)(ncpu > 8 ? 8 : ncpu) : 1;
     for (int i = 3; i < argc; i++) {
         if (strcmp(argv[i], "--preset") == 0 && i + 1 < argc) preset_name = argv[++i];
         else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) n_threads = atoi(argv[++i]);
         else if (strcmp(argv[i], "--dimp") == 0 && i + 1 < argc) dimp_path = argv[++i];
+        else if (strcmp(argv[i], "--esc") == 0 && i + 1 < argc) esc_override = atof(argv[++i]);
+        else if (strcmp(argv[i], "--gptq") == 0) use_gptq = 1;
+        else if (strcmp(argv[i], "--no-sqnr") == 0) calc_sqnr = 0;
         else if (strcmp(argv[i], "--quant-embd") == 0) quant_embd = 1;
         else if (strcmp(argv[i], "--keep-embd") == 0) quant_embd = 0;
         else { fprintf(stderr, "unknown flag: %s\n", argv[i]); return 1; }
@@ -477,7 +715,19 @@ int main(int argc, char **argv) {
     if (n_threads < 1) n_threads = 1;
     if (n_threads > 16) n_threads = 16;
 
-    JTQ2Preset preset = jtq_get_preset(preset_name);
+    int use_vq2d = 0, vq_sub16 = 0;
+    double vq_esc = 0.0;
+    if (strcmp(preset_name, "j2") == 0 || strcmp(preset_name, "j2vq") == 0 || strcmp(preset_name, "vq2d32") == 0) {
+        use_vq2d = 1; vq_sub16 = 0; vq_esc = 0.0;
+    } else if (strcmp(preset_name, "j2+") == 0 || strcmp(preset_name, "j2vq+") == 0) {
+        use_vq2d = 1; vq_sub16 = 1; vq_esc = 0.002;
+    } else if (strcmp(preset_name, "j2vq16") == 0 || strcmp(preset_name, "j2h") == 0) {
+        use_vq2d = 1; vq_sub16 = 1; vq_esc = 0.0;
+    }
+    if (esc_override >= 0.0) vq_esc = esc_override;
+    const char *jtq_pname = (strcmp(preset_name, "j2-tans") == 0) ? "j2" : preset_name;
+    JTQ2Preset preset = jtq_get_preset(jtq_pname);
+    jtq_init_tables();
     float *dimp = NULL;
     uint32_t dimp_cols = 0;
     if (dimp_path) dimp = load_dimp(dimp_path, &dimp_cols);
@@ -538,9 +788,36 @@ int main(int argc, char **argv) {
     uint64_t out_data_start = align_up((uint64_t)ftell(fout), align);
     for (uint64_t p = (uint64_t)ftell(fout); p < out_data_start; p++) fputc(0, fout);
 
-    /* Process in bounded batches of n_threads tensors to keep peak RAM low even on 7B+ models! */
+    /* Process in bounded batches (VQ2D streams row bands in <16 MB peak RAM!) */
     uint64_t cur_off = 0u, tot_orig = 0u, tot_new = 0u, converted = 0u;
-    for (uint64_t base = 0; base < n_tensors; base += (uint64_t)n_threads) {
+    if (use_vq2d) {
+        for (uint64_t i = 0; i < n_tensors; i++) {
+            TensorInfo *ti = &tis[i];
+            uint64_t aligned = align_up(cur_off, align);
+            for (uint64_t p = cur_off; p < aligned; p++) fputc(0, fout);
+            cur_off = aligned;
+            ti->new_off = cur_off;
+            tot_orig += ti->orig_bytes;
+            if (ti->convert) {
+                uint32_t cols = (uint32_t)ti->dims[0], rows = (uint32_t)ti->dims[1];
+                const float *dp = (dimp && dimp_cols == cols) ? dimp : NULL;
+                if (stream_encode_vq2d(fin, fout, data_start, ti, vq_sub16, vq_esc, use_gptq, calc_sqnr, n_threads, dp) != 0) {
+                    fprintf(stderr, "vq2d stream encode error on %s\n", ti->name);
+                    return 1;
+                }
+                printf("  [VQ2D %-6s] %-36s %4ux%-5u | %8llu -> %8llu B (%.3f bpw) | SQNR=%5.2f dB\n",
+                       preset_name, ti->name, rows, cols,
+                       (unsigned long long)ti->orig_bytes, (unsigned long long)ti->encoded_len,
+                       (double)ti->encoded_len * 8.0 / ((double)rows * cols), ti->sqnr);
+                converted++;
+            } else {
+                if (fseek(fin, (long)(data_start + ti->orig_off), SEEK_SET) != 0) { perror("fseek copy"); return 1; }
+                copy_bytes(fin, fout, ti->orig_bytes);
+            }
+            cur_off += ti->new_bytes;
+            tot_new += ti->new_bytes;
+        }
+    } else for (uint64_t base = 0; base < n_tensors; base += (uint64_t)n_threads) {
         uint64_t batch_n = n_tensors - base;
         if (batch_n > (uint64_t)n_threads) batch_n = (uint64_t)n_threads;
         for (uint64_t j = 0; j < batch_n; j++) {

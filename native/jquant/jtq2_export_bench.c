@@ -210,6 +210,33 @@ int main(int argc, char **argv) {
     append_pad(&pack, &sz, &cap, xb, (size_t)BC * 4, &hdr[4]);
     append_pad(&pack, &sz, &cap, y_q2k, (size_t)BR * 4, &hdr[5]);
     append_pad(&pack, &sz, &cap, y_j2b, (size_t)BR * 4, &hdr[6]);
+
+    /* 1b. JTQ2 v3 VQ2D-K16 (sub32 + sub16+0.2%esc) at 3584x3584 */
+    JTQ2Tensor tv32, tv16;
+    jtq_vq2d_encode_matrix(&tv32, Wb, BR, BC, 0, 0.0, NULL, 0);
+    size_t v32_bytes = jtq_mmap_tensor_bytes(&tv32);
+    uint8_t *v32_buf = (uint8_t *)malloc(v32_bytes);
+    jtq_write_mmap_buf(v32_buf, v32_bytes, &tv32);
+    float *y_v32 = (float *)malloc((size_t)BR * 4);
+    jtq_vq2d_matvec_buf(v32_buf, xb, y_v32);
+    printf("[big 3584x3584] VQ2D sub32=%zu B (%.3f bpw) | flags=0x%x\n",
+           v32_bytes, (double)v32_bytes * 8.0 / ((double)BR * BC), tv32.hdr.flags);
+    append_pad(&pack, &sz, &cap, v32_buf, v32_bytes, &hdr[19]); hdr[20] = v32_bytes;
+    append_pad(&pack, &sz, &cap, y_v32, (size_t)BR * 4, &hdr[21]);
+
+    jtq_vq2d_encode_matrix(&tv16, Wb, BR, BC, 1, 0.002, NULL, 0);
+    size_t v16_bytes = jtq_mmap_tensor_bytes(&tv16);
+    uint8_t *v16_buf = (uint8_t *)malloc(v16_bytes);
+    jtq_write_mmap_buf(v16_buf, v16_bytes, &tv16);
+    float *y_v16 = (float *)malloc((size_t)BR * 4);
+    jtq_vq2d_matvec_buf(v16_buf, xb, y_v16);
+    printf("[big 3584x3584] VQ2D sub16+esc=%zu B (%.3f bpw, esc=%u) | flags=0x%x\n",
+           v16_bytes, (double)v16_bytes * 8.0 / ((double)BR * BC), tv16.hdr.pad0, tv16.hdr.flags);
+    append_pad(&pack, &sz, &cap, v16_buf, v16_bytes, &hdr[22]); hdr[23] = v16_bytes;
+    append_pad(&pack, &sz, &cap, y_v16, (size_t)BR * 4, &hdr[24]);
+
+    jtq_free_tensor(&tv32); free(v32_buf); free(y_v32);
+    jtq_free_tensor(&tv16); free(v16_buf); free(y_v16);
     jtq_free_tensor(&tb); free(q2k_buf); free(j2b_buf); free(Wb); free(xb); free(y_q2k); free(y_j2b);
 
     /* 2. 512 x 1024 j2 + D_imp + escapes (exercises j2t_2esc!) */

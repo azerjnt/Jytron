@@ -954,7 +954,7 @@ static int run_models_run_cli(const char *argv0, int argc, char **argv, bool for
     uint64_t avail_mb = jm_avail_ram_mb();
     int ncpu = jm_online_cpus();
     uint64_t model_mb = model_sz / (1024ULL * 1024ULL);
-    int auto_nt = (model_sz <= 150ULL * 1024ULL * 1024ULL) ? 1 : (ncpu > 4 ? 4 : ncpu);
+    int auto_nt = (model_sz <= 150ULL * 1024ULL * 1024ULL) ? 1 : (ncpu > 8 ? 8 : ncpu);
     const char *auto_kv = (avail_mb >= model_mb + 1500ULL) ? "fp16" : (avail_mb >= 900ULL ? "int8" : "int4");
     char nt_buf[16];
     snprintf(nt_buf, sizeof(nt_buf), "%d", auto_nt);
