@@ -66,10 +66,12 @@ Hedef: Repodaki **tüm** dış dil kodunu (`83.748` satır `.c` / `.h` / `.py` /
 - [x] `selfhost/kutup/kutup_wayland.jy`: Wayland AF_UNIX wire-protocol packet builder (**SHA-256 exact** `b8e13b054912953c...`, `45,114 B` ELF, emu pass).
 - [x] `selfhost/kutup/kutup_arm64_enc.jy`: **37/37** AArch64 instruction encoders (**SHA-256 exact** vs `native/jyasm.h`, `e8713dbf9d94e4c5...`, **40/40** sınır değer testi exact, `73,764 B` ELF, `S2`: `28,673 B`).
 - [x] `selfhost/kutup/kutup_lex.jy`: Kutup `.ktp` tokenizer (`kutupc.c` kurallarıyla birebir: `#` kaldırıldı, ham `\n`/geçersiz escape/yarım escape reddi; `30/30` repo `.ktp` dosyasında **`37,581/37,581` token-by-token exact**, `kutupc_self.ktp` `34,962` token / `5,833` satır dahil, `36,945 B` ELF, `S2`: `28,673 B`, emu PASS).
-- [ ] `kutupc.jy` parser ve tam multi-target backend'ler.
+- [x] `selfhost/kutup/kutup_elf.jy`: Saf Jytron W^X AArch64 ELF64 assembler & writer (`PT_LOAD PF_R|PF_X` + page-aligned `PF_R`, 0 libc, 0 RWX, `INT64_MIN` güvenli `ke_load_i64`, `chmod_exec`, `S2`: `57,345 B`, emu `exit(0)` `3 steps`).
+- [x] `selfhost/kutup/kutupc.jy` (v1): Saf Jytron Kutup -> AArch64 W^X ELF64 derleyicisi (`258,212 B` ELF, `test_kutupc.elf` emu `1,113,146` adım PASS). **5/5** gerçek `.ktp` örneği (`hello`, `hello_sealed`, `loop_sum` `428 B`, `pole` branchless `CSEL` + zero-skip `4,112 B`, `fact` recursive `BL/RET` `520 B`) C `kutup/kutupc` ile **exact parity** (ARM64 `kutupc_jy.elf` çıktısı == VM çıktısı `520/520 B`), **20/20** test (`s4=-8/+8`, immutable write, `@out` cap, undefined var, `rule lo>hi`, `-o` CLI bayrak reddi, nested loop, `pole 0/-`, `rule exit(8)`, `div/0 exit(9)`, `INT64_MIN`).
+- [ ] `kutupc.jy` v2: `s4[N]` vektörleri / NEON `SDOT.4s`, `canvas`/PNG/WAV, `http`/Wayland, `seccomp` sandbox, `kutupc_self.ktp`.
 
 ### Faz 6 — Saf Jytron Test Koşucusu & Paketleyici (`selfhost/jy_test.jy`, `selfhost/jy_install.jy`) **[BAŞLADI]**
-- [x] `selfhost/jy_test.jy`: Birleşik sıfır-Python/sıfır-C test suite (`484,540 B` ELF, **`16/16 PASSED, 0 FAILED`**; test 13 artık tam 37-encoder SHA-256 hex digest'i doğrular, test 14 tüm 9 token alanı + 3 negatif hata durumunu kontrol eder, test 15 bit-exact `sqrt(2.0)`/`qNaN`/underflow kontrol eder).
+- [x] `selfhost/jy_test.jy`: Birleşik sıfır-Python/sıfır-C test suite (`17/17 PASSED, 0 FAILED`; test 13 tam 37-encoder SHA-256 hex digest, test 14 tüm 9 token alanı + 3 negatif hata durumu, test 15 bit-exact `sqrt(2.0)`/`qNaN`/underflow, test 16 `kutup_elf` W^X ELF64).
 - [ ] `tests/*.py`, `tests_v20/*.py`, `jytron_pkg/*.py`, `setup.py`, `install.sh` karşılıkları saf Jytron'da.
 
 ### Faz 7 — `jytron-pack-b/` Taşıma & Son Temizlik

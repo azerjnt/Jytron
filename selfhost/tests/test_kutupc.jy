@@ -1,0 +1,70 @@
+# selfhost/tests/test_kutupc.jy — Pure-Jytron Kutup v1 compiler end-to-end test
+include "../kutup/kutupc.jy"
+
+ok = 1
+
+# 1. Valid compile: hello string + cap @out 16B
+str_put(kl_src, 0, "[cap: @out 16B, arena 0B, ops 16]\n\"hello world\\n\" -> @out\n")
+str_put(ke_path, 0, "/tmp/tk_hello.elf")
+sz = kc_compile(58, 17)
+if sz != 4108
+  print("FAIL tk hello size")
+  print(sz)
+  ok = 0
+end
+
+# 2. Reject symmetric s4 = -8 (err_code 2)
+str_put(kl_src, 0, "x: s4 = -8\n")
+if kc_compile(11, 17) >= 0
+  print("FAIL tk s4=-8 accepted")
+  ok = 0
+elif kc_st[25] != 2
+  print("FAIL tk s4=-8 code")
+  ok = 0
+end
+
+# 3. Reject immutable binding write (err_code 3)
+str_put(kl_src, 0, "x: i64 = 5\nx + 1 -> x\n")
+if kc_compile(22, 17) >= 0
+  print("FAIL tk immut accepted")
+  ok = 0
+elif kc_st[25] != 3
+  print("FAIL tk immut code")
+  ok = 0
+end
+
+# 4. Reject @out cap exceeded (err_code 4)
+str_put(kl_src, 0, "[cap: @out 4B]\n\"hello\" -> @out\n")
+if kc_compile(31, 17) >= 0
+  print("FAIL tk cap accepted")
+  ok = 0
+elif kc_st[25] != 4
+  print("FAIL tk cap code")
+  ok = 0
+end
+
+# 5. Reject rule lo > hi (err_code 1)
+str_put(kl_src, 0, "rule f(n: 10..5) -> i64\n  n\n")
+if kc_compile(28, 17) >= 0
+  print("FAIL tk bad rule accepted")
+  ok = 0
+elif kc_st[25] != 1
+  print("FAIL tk bad rule code")
+  ok = 0
+end
+
+# 6. Verify recursive rule + branchless match compile cleanly
+str_put(kl_src, 0, "rule fact(n: 0..20) -> i64\n  n - 1 ?\n    - : 1\n    0 : 1\n    + : n * fact(n - 1)\nfact(6) -> @1\n")
+str_put(ke_path, 0, "/tmp/tk_fact.elf")
+fsz = kc_compile(95, 16)
+if fsz <= 0
+  print("FAIL tk fact compile")
+  print(kc_st[25])
+  ok = 0
+end
+
+if ok == 1
+  print("TEST KUTUPC ALL PASSED")
+else
+  print("TEST KUTUPC FAILED")
+end

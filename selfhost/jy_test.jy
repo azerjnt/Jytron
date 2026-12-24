@@ -12,6 +12,7 @@ include "kutup/kutup_assets.jy"
 include "kutup/kutup_wayland.jy"
 include "kutup/kutup_arm64_enc.jy"
 include "kutup/kutup_lex.jy"
+include "kutup/kutup_elf.jy"
 include "jytron_vm.jy"
 
 # Stubs for jq4k symbols referenced by stream_moe.jy
@@ -537,6 +538,31 @@ fn jt_run_all()
     passed = passed + 1
   else
     print("FAIL jytron_vm v2")
+    failed = failed + 1
+  end
+
+  # 16. kutup_elf W^X AArch64 ELF64 header/linker check (exit(0) program)
+  ke_reset()
+  ke_load_u64(0, 0)
+  ke_load_u64(8, 93)
+  ke_e(ja_svc(0))
+  str_put(ke_path, 0, "/tmp/jt_wx.elf")
+  esz = ke_write_elf(14)
+  elf_ok = 0
+  if esz == 132
+    # Magic 0x7F 'E' 'L' 'F', EM_AARCH64=183, PT_LOAD PF_R|PF_X=5 (no PF_W!)
+    if u8_read(ke_out, 0) == 0x7F
+      if u8_read(ke_out, 18) == 183
+        if u8_read(ke_out, 68) == 5
+          elf_ok = 1
+        end
+      end
+    end
+  end
+  if elf_ok == 1
+    passed = passed + 1
+  else
+    print("FAIL kutup_elf W^X")
     failed = failed + 1
   end
 

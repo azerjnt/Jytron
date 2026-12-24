@@ -1,0 +1,1569 @@
+# selfhost/kutup/kutupc.jy — Pure-Jytron Kutup v1 AArch64 W^X ELF64 Compiler
+# Uses kutup_lex.jy (37,581/37,581 token-exact) + kutup_elf.jy + kutup_arm64_enc.jy (37/37 SHA-256 exact).
+# Zero C, zero libc, zero heap, zero RWX.
+# Supports:
+#   - [cap: @out N, @err N, arena N, ops N] with compile-time @out byte cap check
+#   - "str\n" -> @1/@out/@ekran/@2/@err/ekran (escapes: \n \t \r \\ \")
+#   - name: s4 = expr   (compile-time symmetric [-7..+7] check; -8 rejected!)
+#   - name: i64 = expr, name = expr (immutable bindings)
+#   - state name: i64 = expr, expr -> name (only state vars mutable)
+#   - lo..hi | i -> <indented body> (dynamic ARM64 loop)
+#   - expr ? (+: ..., 0: _/..., -: ...) statement form (0:_ zero-skip) & expression form
+#     (branchless ARM64 CSEL when arms are pure; short-circuit branch when an arm has CALL/DIV/MOD)
+#   - rule name(p: lo..hi) -> i64 <indented expr> (recursive ARM64 BL/RET + runtime range guard exit 8)
+#   - Full int64 exprs (+ - * / % unary - + parens) with runtime div/0 trap (exit 9)
+
+include "kutup_lex.jy"
+include "kutup_elf.jy"
+
+# Parser state: [0]=pos, [1]=ntok, [2]=err_line, [3]=has_cap_out, [4]=cap_out_bytes, [5]=used_out_bytes,
+#               [6]=has_cap_err, [7]=cap_err_bytes, [8]=used_err_bytes, [9]=arena_off, [10]=need_print,
+#               [11]=need_err_range, [12]=need_err_div0, [13]=lbl_print, [14]=lbl_err_range, [15]=lbl_err_div0,
+#               [16]=n_vars, [17]=n_rules, [18]=n_expr, [19]=n_stmt, [20]=cur_param_tok, [21]=has_cap_arena,
+#               [22]=cap_arena_bytes, [23]=lbl_start, [24]=in_rule, [25]=err_code
+array kc_st[32]
+
+# Error codes (printed clearly on compile failure):
+# 1=syntax, 2=s4 range, 3=immutable write, 4=cap @out exceeded, 5=undefined var, 6=bad escape, 7=cap arena exceeded, 8=limit
+
+# Variables: kind 1=s4, 2=i64, 3=state
+array kv_tok[512]
+array kv_kind[512]
+array kv_slot[512]
+
+# Rules: param stored at [x29, -16], runtime range guard [lo..hi]
+array kr_tok[64]
+array kr_ptok[64]
+array kr_lo[64]
+array kr_hi[64]
+array kr_body[64]
+array kr_lbl[64]
+
+# Expressions:
+#   1=INT (a=val), 2=VAR (a=tok), 3=NEG (a=sub), 4=BIN (op in e_op, a=lhs, b=rhs),
+#   5=CALL (a=rule_idx, b=arg_expr), 6=MATCH3 (a=cond, b=pos, c=zero, d=neg)
+array ke_kind[4096]
+array ke_op[4096]
+array ke_a[4096]
+array ke_b[4096]
+array ke_c[4096]
+array ke_d[4096]
+
+# Statements:
+#   1=OUT_STR (a=ro_off, b=ro_len, c=fd), 2=OUT_EXPR (a=expr, c=fd),
+#   3=BIND (a=name_tok, b=kind, c=expr), 4=UPDATE (a=name_tok, c=expr),
+#   5=LOOP (a=var_tok, b=lo_expr, c=hi_expr, d=body_start, op=body_count),
+#   6=MATCH_STMT (a=cond, b=pos_stmt, c=zero_stmt_or_m1, d=neg_stmt)
+array ks_kind[2048]
+array ks_op[2048]
+array ks_a[2048]
+array ks_b[2048]
+array ks_c[2048]
+array ks_d[2048]
+
+# Statement block buffers: ks_top_list holds top-level stmts; ks_blk_buf stages nested loop bodies
+# per recursion depth (max 16) before flushing contiguously into ks_list.
+array ks_list[4096]
+array ks_top_list[2048]
+array ks_blk_buf[2048]
+array kc_meta_list[4]
+# kc_meta_list: [0]=n_list, [1]=loop_depth
+
+# Temp buffer for strings & CLI paths
+pack8 kc_tmp[4096]
+pack8 kc_inpath[4096]
+pack8 kc_outpath[4096]
+pack8 kc_kw[64]
+
+fn kc_fail(line, code)
+  if kc_st[25] == 0
+    kc_st[2] = line
+    kc_st[25] = code
+  end
+  return 0 - 1
+end
+
+fn kc_tok_eq_kw(ti, tlen)
+  if ti < 0
+    return 0
+  elif ti >= kc_st[1]
+    return 0
+  end
+  if kl_tok_len[ti] != tlen
+    return 0
+  end
+  off = kl_tok_off[ti]
+  i = 0
+  while i < tlen
+    if u8_read(kl_src, off + i) != u8_read(kc_kw, i)
+      return 0
+    end
+    i = i + 1
+  end
+  return 1
+end
+
+fn kc_tok_same(t1, t2)
+  if kl_tok_len[t1] != kl_tok_len[t2]
+    return 0
+  end
+  o1 = kl_tok_off[t1]
+  o2 = kl_tok_off[t2]
+  ln = kl_tok_len[t1]
+  i = 0
+  while i < ln
+    if u8_read(kl_src, o1 + i) != u8_read(kl_src, o2 + i)
+      return 0
+    end
+    i = i + 1
+  end
+  return 1
+end
+
+fn kc_peek()
+  if kc_st[0] >= kc_st[1]
+    return 0 - 1
+  end
+  return kc_st[0]
+end
+
+fn kc_cur_line()
+  p = kc_st[0]
+  if p >= kc_st[1]
+    return kl_lex_meta[1]
+  end
+  return kl_tok_line[p]
+end
+
+fn kc_skip_nl()
+  while kc_st[0] < kc_st[1]
+    if kl_tok_kind[kc_st[0]] == 5
+      kc_st[0] = kc_st[0] + 1
+    else
+      return 0
+    end
+  end
+  return 0
+end
+
+fn kc_indent_from(p)
+  col = 0
+  while 1 == 1
+    ch = u8_read(kl_src, p)
+    if ch == 32
+      col = col + 1
+      p = p + 1
+    elif ch == 9
+      col = col + 2
+      p = p + 1
+    else
+      return col
+    end
+  end
+  return col
+end
+
+fn kc_line_indent(ti)
+  # Measure leading spaces/tabs on the source line containing token ti
+  p = kl_tok_off[ti]
+  while p > 0
+    if u8_read(kl_src, p - 1) == 10
+      return kc_indent_from(p)
+    end
+    p = p - 1
+  end
+  return kc_indent_from(0)
+end
+
+fn kc_is_sym(ti, ch)
+  if ti < 0
+    return 0
+  elif ti >= kc_st[1]
+    return 0
+  end
+  if kl_tok_kind[ti] == 10
+    if kl_tok_sub[ti] == ch
+      return 1
+    end
+  end
+  return 0
+end
+
+fn kc_match_sym(ch)
+  p = kc_peek()
+  if kc_is_sym(p, ch) == 1
+    kc_st[0] = p + 1
+    return 1
+  end
+  return 0
+end
+
+fn kc_match_kw_buf(tlen)
+  p = kc_peek()
+  if p < 0
+    return 0
+  end
+  if kl_tok_kind[p] != 1
+    return 0
+  end
+  if kc_tok_eq_kw(p, tlen) == 1
+    kc_st[0] = p + 1
+    return 1
+  end
+  return 0
+end
+
+fn kc_is_kw_tok(ti, tlen)
+  if ti < 0
+    return 0
+  elif ti >= kc_st[1]
+    return 0
+  end
+  if kl_tok_kind[ti] != 1
+    return 0
+  end
+  return kc_tok_eq_kw(ti, tlen)
+end
+
+fn kc_tok_int(ti)
+  off = kl_tok_off[ti]
+  ln = kl_tok_len[ti]
+  v = 0
+  i = 0
+  while i < ln
+    d = u8_read(kl_src, off + i) - 48
+    v = v * 10 + d
+    i = i + 1
+  end
+  return v
+end
+
+fn kc_find_var(ti)
+  i = kc_st[16] - 1
+  while i >= 0
+    if kc_tok_same(kv_tok[i], ti) == 1
+      return i
+    end
+    i = i - 1
+  end
+  return 0 - 1
+end
+
+fn kc_add_var(ti, kind)
+  nv = kc_st[16]
+  if nv >= 512
+    return kc_fail(kl_tok_line[ti], 8)
+  end
+  kv_tok[nv] = ti
+  kv_kind[nv] = kind
+  kv_slot[nv] = kc_st[9]
+  kc_st[9] = kc_st[9] + 8
+  kc_st[16] = nv + 1
+  return nv
+end
+
+fn kc_find_rule(ti)
+  i = 0
+  while i < kc_st[17]
+    if kc_tok_same(kr_tok[i], ti) == 1
+      return i
+    end
+    i = i + 1
+  end
+  return 0 - 1
+end
+
+fn kc_new_expr(kind, op, a, b, c, d)
+  ne = kc_st[18]
+  if ne >= 4096
+    return kc_fail(kc_cur_line(), 8)
+  end
+  ke_kind[ne] = kind
+  ke_op[ne] = op
+  ke_a[ne] = a
+  ke_b[ne] = b
+  ke_c[ne] = c
+  ke_d[ne] = d
+  kc_st[18] = ne + 1
+  return ne
+end
+
+fn kc_new_stmt(kind, op, a, b, c, d)
+  ns = kc_st[19]
+  if ns >= 2048
+    return kc_fail(kc_cur_line(), 8)
+  end
+  ks_kind[ns] = kind
+  ks_op[ns] = op
+  ks_a[ns] = a
+  ks_b[ns] = b
+  ks_c[ns] = c
+  ks_d[ns] = d
+  kc_st[19] = ns + 1
+  return ns
+end
+
+fn kc_read_chan()
+  p = kc_peek()
+  if p < 0
+    return kc_fail(kc_cur_line(), 1)
+  end
+  if kl_tok_kind[p] == 1
+    str_put(kc_kw, 0, "ekran")
+    if kc_tok_eq_kw(p, 5) == 1
+      kc_st[0] = p + 1
+      return 1
+    end
+    return kc_fail(kl_tok_line[p], 1)
+  elif kl_tok_kind[p] == 9
+    # @1, @2, @out, @err, @ekran
+    off = kl_tok_off[p] + 1
+    ln = kl_tok_len[p] - 1
+    if ln == 1
+      ch = u8_read(kl_src, off)
+      if ch == 49
+        kc_st[0] = p + 1
+        return 1
+      elif ch == 50
+        kc_st[0] = p + 1
+        return 2
+      end
+    elif ln == 3
+      if u8_read(kl_src, off) == 111
+        if u8_read(kl_src, off + 1) == 117
+          if u8_read(kl_src, off + 2) == 116
+            kc_st[0] = p + 1
+            return 1
+          end
+        end
+      elif u8_read(kl_src, off) == 101
+        if u8_read(kl_src, off + 1) == 114
+          if u8_read(kl_src, off + 2) == 114
+            kc_st[0] = p + 1
+            return 2
+          end
+        end
+      end
+    elif ln == 5
+      str_put(kc_kw, 0, "ekran")
+      eq = 1
+      i = 0
+      while i < 5
+        if u8_read(kl_src, off + i) != u8_read(kc_kw, i)
+          eq = 0
+        end
+        i = i + 1
+      end
+      if eq == 1
+        kc_st[0] = p + 1
+        return 1
+      end
+    end
+    return kc_fail(kl_tok_line[p], 1)
+  end
+  return kc_fail(kl_tok_line[p], 1)
+end
+
+fn kc_unescape_to_ro(str_tok)
+  ro_start = ke_meta[1]
+  off = kl_tok_off[str_tok] + 1
+  end_off = kl_tok_off[str_tok] + kl_tok_len[str_tok] - 1
+  while off < end_off
+    ch = u8_read(kl_src, off)
+    if ch == 92
+      off = off + 1
+      e = u8_read(kl_src, off)
+      if e == 110
+        ke_ro_byte(10)
+      elif e == 116
+        ke_ro_byte(9)
+      elif e == 114
+        ke_ro_byte(13)
+      elif e == 92
+        ke_ro_byte(92)
+      elif e == 34
+        ke_ro_byte(34)
+      else
+        return kc_fail(kl_tok_line[str_tok], 6)
+      end
+    else
+      ke_ro_byte(ch)
+    end
+    off = off + 1
+  end
+  return ke_meta[1] - ro_start
+end
+
+fn kc_is_const_expr(eid)
+  k = ke_kind[eid]
+  if k == 1
+    return 1
+  elif k == 3
+    return kc_is_const_expr(ke_a[eid])
+  end
+  return 0
+end
+
+fn kc_eval_const(eid)
+  k = ke_kind[eid]
+  if k == 1
+    return ke_a[eid]
+  elif k == 3
+    return 0 - kc_eval_const(ke_a[eid])
+  end
+  return 0
+end
+
+fn kc_expr_has_effect(eid)
+  if eid < 0
+    return 0
+  end
+  k = ke_kind[eid]
+  if k == 5
+    return 1
+  elif k == 4
+    op = ke_op[eid]
+    if op == 47
+      return 1
+    elif op == 37
+      return 1
+    end
+    if kc_expr_has_effect(ke_a[eid]) == 1
+      return 1
+    end
+    return kc_expr_has_effect(ke_b[eid])
+  elif k == 3
+    return kc_expr_has_effect(ke_a[eid])
+  elif k == 6
+    if kc_expr_has_effect(ke_a[eid]) == 1
+      return 1
+    elif kc_expr_has_effect(ke_b[eid]) == 1
+      return 1
+    elif kc_expr_has_effect(ke_c[eid]) == 1
+      return 1
+    end
+    return kc_expr_has_effect(ke_d[eid])
+  end
+  return 0
+end
+
+# Forward-declared pattern: Jytron requires callee defined before caller;
+# use a simple two-level parse_primary/mul/add/match with explicit recursion only via helper.
+fn kc_parse_primary()
+  p = kc_peek()
+  if p < 0
+    return kc_fail(kc_cur_line(), 1)
+  end
+  tk = kl_tok_kind[p]
+  if tk == 2
+    kc_st[0] = p + 1
+    return kc_new_expr(1, 0, kc_tok_int(p), 0, 0, 0)
+  elif kc_is_sym(p, 45) == 1
+    kc_st[0] = p + 1
+    sub = kc_parse_primary()
+    if sub < 0
+      return 0 - 1
+    end
+    return kc_new_expr(3, 0, sub, 0, 0, 0)
+  elif kc_is_sym(p, 43) == 1
+    kc_st[0] = p + 1
+    return kc_parse_primary()
+  elif tk == 1
+    kc_st[0] = p + 1
+    # Function / rule call: name(expr)
+    if kc_match_sym(40) == 1
+      ri = kc_find_rule(p)
+      if ri < 0
+        return kc_fail(kl_tok_line[p], 5)
+      end
+      arg = kc_parse_expr()
+      if arg < 0
+        return 0 - 1
+      end
+      if kc_match_sym(41) == 0
+        return kc_fail(kc_cur_line(), 1)
+      end
+      return kc_new_expr(5, 0, ri, arg, 0, 0)
+    end
+    return kc_new_expr(2, 0, p, 0, 0, 0)
+  elif kc_is_sym(p, 40) == 1
+    kc_st[0] = p + 1
+    inner = kc_parse_expr()
+    if inner < 0
+      return 0 - 1
+    end
+    if kc_match_sym(41) == 0
+      return kc_fail(kc_cur_line(), 1)
+    end
+    return inner
+  end
+  return kc_fail(kl_tok_line[p], 1)
+end
+
+fn kc_parse_mul()
+  lhs = kc_parse_primary()
+  if lhs < 0
+    return 0 - 1
+  end
+  go = 1
+  while go == 1
+    p = kc_peek()
+    if kc_is_sym(p, 42) == 1
+      kc_st[0] = p + 1
+      rhs = kc_parse_primary()
+      if rhs < 0
+        return 0 - 1
+      end
+      lhs = kc_new_expr(4, 42, lhs, rhs, 0, 0)
+    elif kc_is_sym(p, 47) == 1
+      kc_st[0] = p + 1
+      rhs = kc_parse_primary()
+      if rhs < 0
+        return 0 - 1
+      end
+      lhs = kc_new_expr(4, 47, lhs, rhs, 0, 0)
+    elif kc_is_sym(p, 37) == 1
+      kc_st[0] = p + 1
+      rhs = kc_parse_primary()
+      if rhs < 0
+        return 0 - 1
+      end
+      lhs = kc_new_expr(4, 37, lhs, rhs, 0, 0)
+    else
+      go = 0
+    end
+  end
+  return lhs
+end
+
+fn kc_parse_add()
+  lhs = kc_parse_mul()
+  if lhs < 0
+    return 0 - 1
+  end
+  go = 1
+  while go == 1
+    p = kc_peek()
+    if kc_is_sym(p, 43) == 1
+      kc_st[0] = p + 1
+      rhs = kc_parse_mul()
+      if rhs < 0
+        return 0 - 1
+      end
+      lhs = kc_new_expr(4, 43, lhs, rhs, 0, 0)
+    elif kc_is_sym(p, 45) == 1
+      kc_st[0] = p + 1
+      rhs = kc_parse_mul()
+      if rhs < 0
+        return 0 - 1
+      end
+      lhs = kc_new_expr(4, 45, lhs, rhs, 0, 0)
+    else
+      go = 0
+    end
+  end
+  return lhs
+end
+
+fn kc_parse_expr()
+  lhs = kc_parse_add()
+  if lhs < 0
+    return 0 - 1
+  end
+  # Check 3-pole value form: expr ? \n  + : e1 \n  0 : e2 \n  - : e3
+  if kc_match_sym(63) == 1
+    kc_skip_nl()
+    epos = 0 - 1
+    ezero = 0 - 1
+    eneg = 0 - 1
+    got = 0
+    while got < 3
+      kc_skip_nl()
+      p = kc_peek()
+      if p < 0
+        return kc_fail(kc_cur_line(), 1)
+      end
+      arm = 0
+      if kc_is_sym(p, 43) == 1
+        arm = 1
+      elif kc_is_sym(p, 45) == 1
+        arm = 3
+      elif kl_tok_kind[p] == 2
+        if kc_tok_int(p) == 0
+          arm = 2
+        end
+      end
+      if arm == 0
+        return kc_fail(kl_tok_line[p], 1)
+      end
+      kc_st[0] = p + 1
+      if kc_match_sym(58) == 0
+        return kc_fail(kc_cur_line(), 1)
+      end
+      val = kc_parse_add()
+      if val < 0
+        return 0 - 1
+      end
+      if arm == 1
+        epos = val
+      elif arm == 2
+        ezero = val
+      else
+        eneg = val
+      end
+      got = got + 1
+    end
+    if epos < 0
+      return kc_fail(kc_cur_line(), 1)
+    elif ezero < 0
+      return kc_fail(kc_cur_line(), 1)
+    elif eneg < 0
+      return kc_fail(kc_cur_line(), 1)
+    end
+    return kc_new_expr(6, 0, lhs, epos, ezero, eneg)
+  end
+  return lhs
+end
+
+fn kc_parse_size_lit()
+  p = kc_peek()
+  if p < 0
+    return kc_fail(kc_cur_line(), 1)
+  end
+  if kl_tok_kind[p] != 2
+    return kc_fail(kl_tok_line[p], 1)
+  end
+  v = kc_tok_int(p)
+  kc_st[0] = p + 1
+  q = kc_peek()
+  if q >= 0
+    if kl_tok_kind[q] == 1
+      c0 = u8_read(kl_src, kl_tok_off[q])
+      if c0 == 66
+        kc_st[0] = q + 1
+      elif c0 == 98
+        kc_st[0] = q + 1
+      elif c0 == 75
+        v = v * 1024
+        kc_st[0] = q + 1
+      elif c0 == 107
+        v = v * 1024
+        kc_st[0] = q + 1
+      elif c0 == 77
+        v = v * 1024 * 1024
+        kc_st[0] = q + 1
+      elif c0 == 109
+        v = v * 1024 * 1024
+        kc_st[0] = q + 1
+      end
+    end
+  end
+  return v
+end
+
+fn kc_parse_cap()
+  # [cap: @out 16B, arena 0B, ops 16]
+  kc_st[0] = kc_st[0] + 1
+  str_put(kc_kw, 0, "cap")
+  if kc_match_kw_buf(3) == 0
+    return kc_fail(kc_cur_line(), 1)
+  end
+  if kc_match_sym(58) == 0
+    return kc_fail(kc_cur_line(), 1)
+  end
+  go = 1
+  while go == 1
+    p = kc_peek()
+    if p < 0
+      return kc_fail(kc_cur_line(), 1)
+    end
+    if kc_match_sym(93) == 1
+      go = 0
+    elif kc_match_sym(44) == 1
+      # skip comma
+      tmp = 0
+    elif kl_tok_kind[p] == 9
+      fd = kc_read_chan()
+      if fd < 0
+        return 0 - 1
+      end
+      sz = kc_parse_size_lit()
+      if sz < 0
+        return 0 - 1
+      end
+      if fd == 1
+        kc_st[3] = 1
+        kc_st[4] = sz
+      elif fd == 2
+        kc_st[6] = 1
+        kc_st[7] = sz
+      end
+    elif kl_tok_kind[p] == 1
+      str_put(kc_kw, 0, "arena")
+      if kc_is_kw_tok(p, 5) == 1
+        kc_st[0] = p + 1
+        sz = kc_parse_size_lit()
+        if sz < 0
+          return 0 - 1
+        end
+        kc_st[21] = 1
+        kc_st[22] = sz
+      else
+        str_put(kc_kw, 0, "ops")
+        if kc_is_kw_tok(p, 3) == 1
+          kc_st[0] = p + 1
+          sz = kc_parse_size_lit()
+          if sz < 0
+            return 0 - 1
+          end
+        else
+          return kc_fail(kl_tok_line[p], 1)
+        end
+      end
+    else
+      return kc_fail(kl_tok_line[p], 1)
+    end
+  end
+  return 0
+end
+
+fn kc_parse_one_stmt()
+  kc_skip_nl()
+  p = kc_peek()
+  if p < 0
+    return 0 - 2
+  end
+  line = kl_tok_line[p]
+  tk = kl_tok_kind[p]
+
+  # [cap: ...]
+  if kc_is_sym(p, 91) == 1
+    if kc_parse_cap() < 0
+      return 0 - 1
+    end
+    return 0 - 3
+  end
+
+  # rule name(param: lo..hi) -> i64
+  str_put(kc_kw, 0, "rule")
+  if kc_is_kw_tok(p, 4) == 1
+    kc_st[0] = p + 1
+    rtok = kc_peek()
+    if rtok < 0
+      return kc_fail(line, 1)
+    end
+    kc_st[0] = rtok + 1
+    if kc_match_sym(40) == 0
+      return kc_fail(kc_cur_line(), 1)
+    end
+    ptok = kc_peek()
+    if ptok < 0
+      return kc_fail(kc_cur_line(), 1)
+    end
+    kc_st[0] = ptok + 1
+    if kc_match_sym(58) == 0
+      return kc_fail(kc_cur_line(), 1)
+    end
+    lo_e = kc_parse_add()
+    if lo_e < 0
+      return 0 - 1
+    end
+    q = kc_peek()
+    if q < 0
+      return kc_fail(kc_cur_line(), 1)
+    elif kl_tok_kind[q] != 8
+      return kc_fail(kl_tok_line[q], 1)
+    end
+    kc_st[0] = q + 1
+    hi_e = kc_parse_add()
+    if hi_e < 0
+      return 0 - 1
+    end
+    if kc_match_sym(41) == 0
+      return kc_fail(kc_cur_line(), 1)
+    end
+    q = kc_peek()
+    if q < 0
+      return kc_fail(kc_cur_line(), 1)
+    elif kl_tok_kind[q] != 6
+      return kc_fail(kl_tok_line[q], 1)
+    end
+    kc_st[0] = q + 1
+    str_put(kc_kw, 0, "i64")
+    if kc_match_kw_buf(3) == 0
+      return kc_fail(kc_cur_line(), 1)
+    end
+    ri = kc_st[17]
+    if ri >= 64
+      return kc_fail(line, 8)
+    end
+    if kc_is_const_expr(lo_e) == 0
+      return kc_fail(line, 1)
+    elif kc_is_const_expr(hi_e) == 0
+      return kc_fail(line, 1)
+    end
+    rlo = kc_eval_const(lo_e)
+    rhi = kc_eval_const(hi_e)
+    if rlo > rhi
+      return kc_fail(line, 1)
+    end
+    kr_tok[ri] = rtok
+    kr_ptok[ri] = ptok
+    kr_lo[ri] = rlo
+    kr_hi[ri] = rhi
+    kr_lbl[ri] = ke_new_lbl()
+    kc_st[17] = ri + 1
+    kc_skip_nl()
+    body = kc_parse_expr()
+    if body < 0
+      return 0 - 1
+    end
+    kr_body[ri] = body
+    return 0 - 3
+  end
+
+  # "string" -> @1/@out/@err/ekran
+  if tk == 4
+    kc_st[0] = p + 1
+    ro_off = ke_meta[1]
+    ro_len = kc_unescape_to_ro(p)
+    if ro_len < 0
+      return 0 - 1
+    end
+    q = kc_peek()
+    if q < 0
+      return kc_fail(line, 1)
+    elif kl_tok_kind[q] != 6
+      return kc_fail(line, 1)
+    end
+    kc_st[0] = q + 1
+    fd = kc_read_chan()
+    if fd < 0
+      return 0 - 1
+    end
+    if fd == 1
+      kc_st[5] = kc_st[5] + ro_len
+      if kc_st[3] == 1
+        if kc_st[5] > kc_st[4]
+          return kc_fail(line, 4)
+        end
+      end
+    elif fd == 2
+      kc_st[8] = kc_st[8] + ro_len
+      if kc_st[6] == 1
+        if kc_st[8] > kc_st[7]
+          return kc_fail(line, 4)
+        end
+      end
+    end
+    return kc_new_stmt(1, 0, ro_off, ro_len, fd, 0)
+  end
+
+  # state name: i64 = expr
+  str_put(kc_kw, 0, "state")
+  if kc_is_kw_tok(p, 5) == 1
+    kc_st[0] = p + 1
+    ntok = kc_peek()
+    if ntok < 0
+      return kc_fail(line, 1)
+    end
+    kc_st[0] = ntok + 1
+    if kc_match_sym(58) == 0
+      return kc_fail(kc_cur_line(), 1)
+    end
+    str_put(kc_kw, 0, "i64")
+    if kc_match_kw_buf(3) == 0
+      return kc_fail(kc_cur_line(), 1)
+    end
+    if kc_match_sym(61) == 0
+      return kc_fail(kc_cur_line(), 1)
+    end
+    e = kc_parse_expr()
+    if e < 0
+      return 0 - 1
+    end
+    return kc_new_stmt(3, 0, ntok, 3, e, 0)
+  end
+
+  # name: s4/i64 = expr  OR  name = expr
+  if tk == 1
+    p1 = p + 1
+    if p1 < kc_st[1]
+      if kc_is_sym(p1, 58) == 1
+        kc_st[0] = p1 + 1
+        kind = 0
+        str_put(kc_kw, 0, "s4")
+        if kc_match_kw_buf(2) == 1
+          kind = 1
+        else
+          str_put(kc_kw, 0, "i64")
+          if kc_match_kw_buf(3) == 1
+            kind = 2
+          end
+        end
+        if kind == 0
+          return kc_fail(line, 1)
+        end
+        if kc_match_sym(61) == 0
+          return kc_fail(kc_cur_line(), 1)
+        end
+        e = kc_parse_expr()
+        if e < 0
+          return 0 - 1
+        end
+        if kind == 1
+          if kc_is_const_expr(e) == 1
+            cv = kc_eval_const(e)
+            if cv < (0 - 7)
+              return kc_fail(line, 2)
+            elif cv > 7
+              return kc_fail(line, 2)
+            end
+          end
+        end
+        return kc_new_stmt(3, 0, p, kind, e, 0)
+      elif kc_is_sym(p1, 61) == 1
+        kc_st[0] = p1 + 1
+        e = kc_parse_expr()
+        if e < 0
+          return 0 - 1
+        end
+        return kc_new_stmt(3, 0, p, 2, e, 0)
+      end
+    end
+  end
+
+  # Fallback: expression statement -> (.. | var -> body) OR (-> @chan) OR (-> state_var) OR (? +:0:-:)
+  e = kc_parse_add()
+  if e < 0
+    return 0 - 1
+  end
+  q = kc_peek()
+  if q < 0
+    return kc_fail(line, 1)
+  end
+  if kl_tok_kind[q] == 8
+    # Bounded loop: lo..hi | i -> \n  <indented body>
+    base_ind = kc_line_indent(p)
+    kc_st[0] = q + 1
+    hi_e = kc_parse_add()
+    if hi_e < 0
+      return 0 - 1
+    end
+    if kc_match_sym(124) == 0
+      return kc_fail(kc_cur_line(), 1)
+    end
+    vtok = kc_peek()
+    if vtok < 0
+      return kc_fail(kc_cur_line(), 1)
+    end
+    kc_st[0] = vtok + 1
+    q2 = kc_peek()
+    if q2 < 0
+      return kc_fail(kc_cur_line(), 1)
+    elif kl_tok_kind[q2] != 6
+      return kc_fail(kl_tok_line[q2], 1)
+    end
+    kc_st[0] = q2 + 1
+    kc_skip_nl()
+    depth = kc_meta_list[1]
+    if depth >= 16
+      return kc_fail(line, 8)
+    end
+    kc_meta_list[1] = depth + 1
+    blk_base = depth * 128
+    b_cnt = 0
+    loop_on = 1
+    while loop_on == 1
+      kc_skip_nl()
+      np = kc_peek()
+      if np < 0
+        loop_on = 0
+      elif kc_line_indent(np) <= base_ind
+        loop_on = 0
+      else
+        bs = kc_parse_one_stmt()
+        if bs == (0 - 1)
+          kc_meta_list[1] = depth
+          return 0 - 1
+        elif bs >= 0
+          if b_cnt >= 128
+            kc_meta_list[1] = depth
+            return kc_fail(line, 8)
+          end
+          ks_blk_buf[blk_base + b_cnt] = bs
+          b_cnt = b_cnt + 1
+        end
+      end
+    end
+    kc_meta_list[1] = depth
+    body_start = kc_meta_list[0]
+    bi = 0
+    while bi < b_cnt
+      if kc_meta_list[0] >= 4096
+        return kc_fail(line, 8)
+      end
+      ks_list[kc_meta_list[0]] = ks_blk_buf[blk_base + bi]
+      kc_meta_list[0] = kc_meta_list[0] + 1
+      bi = bi + 1
+    end
+    return kc_new_stmt(5, b_cnt, vtok, e, hi_e, body_start)
+  elif kl_tok_kind[q] == 6
+    kc_st[0] = q + 1
+    t = kc_peek()
+    if t < 0
+      return kc_fail(line, 1)
+    end
+    if kl_tok_kind[t] == 9
+      fd = kc_read_chan()
+      if fd < 0
+        return 0 - 1
+      end
+      kc_st[10] = 1
+      return kc_new_stmt(2, 0, e, 0, fd, 0)
+    elif kl_tok_kind[t] == 1
+      str_put(kc_kw, 0, "ekran")
+      if kc_tok_eq_kw(t, 5) == 1
+        kc_st[0] = t + 1
+        kc_st[10] = 1
+        return kc_new_stmt(2, 0, e, 0, 1, 0)
+      end
+      kc_st[0] = t + 1
+      return kc_new_stmt(4, 0, t, 0, e, 0)
+    end
+    return kc_fail(kl_tok_line[t], 1)
+  elif kc_is_sym(q, 63) == 1
+    # Statement 3-pole decision: expr ? \n + : stmt \n 0 : _/stmt \n - : stmt
+    kc_st[0] = q + 1
+    spos = 0 - 2
+    szero = 0 - 2
+    sneg = 0 - 2
+    got = 0
+    while got < 3
+      kc_skip_nl()
+      ap = kc_peek()
+      if ap < 0
+        return kc_fail(kc_cur_line(), 1)
+      end
+      arm = 0
+      if kc_is_sym(ap, 43) == 1
+        arm = 1
+      elif kc_is_sym(ap, 45) == 1
+        arm = 3
+      elif kl_tok_kind[ap] == 2
+        if kc_tok_int(ap) == 0
+          arm = 2
+        end
+      end
+      if arm == 0
+        return kc_fail(kl_tok_line[ap], 1)
+      end
+      kc_st[0] = ap + 1
+      if kc_match_sym(58) == 0
+        return kc_fail(kc_cur_line(), 1)
+      end
+      vp = kc_peek()
+      if vp < 0
+        return kc_fail(kc_cur_line(), 1)
+      end
+      as = 0 - 1
+      str_put(kc_kw, 0, "_")
+      if kl_tok_kind[vp] == 1
+        if kc_tok_eq_kw(vp, 1) == 1
+          kc_st[0] = vp + 1
+          as = 0 - 1
+        else
+          as = kc_parse_one_stmt()
+          if as == (0 - 1)
+            return 0 - 1
+          end
+        end
+      else
+        as = kc_parse_one_stmt()
+        if as == (0 - 1)
+          return 0 - 1
+        end
+      end
+      if arm == 1
+        spos = as
+      elif arm == 2
+        szero = as
+      else
+        sneg = as
+      end
+      got = got + 1
+    end
+    return kc_new_stmt(6, 0, e, spos, szero, sneg)
+  end
+  return kc_fail(line, 1)
+end
+
+# ---------------- ARM64 Codegen ----------------
+
+fn kc_load_slot(reg, off)
+  ke_add_imm_any(9, 20, off, 15)
+  ke_e(ja_ldr_o(reg, 9, 0))
+  return 0
+end
+
+fn kc_store_slot(reg, off)
+  ke_add_imm_any(9, 20, off, 15)
+  ke_e(ja_str_o(reg, 9, 0))
+  return 0
+end
+
+fn kc_emit_expr(eid)
+  k = ke_kind[eid]
+  if k == 1
+    ke_load_i64(0, ke_a[eid])
+    return 0
+  elif k == 2
+    ti = ke_a[eid]
+    if kc_st[24] == 1
+      if kc_tok_same(ti, kc_st[20]) == 1
+        # Load rule parameter from [x29, -16]
+        ke_e(ja_sub_i(9, 29, 16))
+        ke_e(ja_ldr_o(0, 9, 0))
+        return 0
+      end
+    end
+    vi = kc_find_var(ti)
+    if vi < 0
+      return kc_fail(kl_tok_line[ti], 5)
+    end
+    kc_load_slot(0, kv_slot[vi])
+    return 0
+  elif k == 3
+    if kc_emit_expr(ke_a[eid]) < 0
+      return 0 - 1
+    end
+    ke_e(ja_sub_r(0, 31, 0))
+    # WAIT: xzr is 31 only in data-proc register! ja_sub_r(0, 31, 0) uses XZR=31 -> correct on AArch64!
+    return 0
+  elif k == 4
+    if kc_emit_expr(ke_a[eid]) < 0
+      return 0 - 1
+    end
+    ke_e(ja_sub_i(31, 31, 16))
+    ke_e(ja_str_o(0, 31, 0))
+    if kc_emit_expr(ke_b[eid]) < 0
+      return 0 - 1
+    end
+    ke_e(ja_mov(1, 0))
+    ke_e(ja_ldr_o(0, 31, 0))
+    ke_e(ja_add_i(31, 31, 16))
+    op = ke_op[eid]
+    if op == 43
+      ke_e(ja_add_r(0, 0, 1))
+    elif op == 45
+      ke_e(ja_sub_r(0, 0, 1))
+    elif op == 42
+      ke_e(ja_mul(0, 0, 1))
+    elif op == 47
+      kc_st[12] = 1
+      ke_cbz(1, kc_st[15])
+      ke_e(ja_sdiv(0, 0, 1))
+    elif op == 37
+      kc_st[12] = 1
+      ke_cbz(1, kc_st[15])
+      ke_e(ja_sdiv(2, 0, 1))
+      ke_e(ja_msub(0, 2, 1, 0))
+    end
+    return 0
+  elif k == 5
+    ri = ke_a[eid]
+    if kc_emit_expr(ke_b[eid]) < 0
+      return 0 - 1
+    end
+    ke_bl(kr_lbl[ri])
+    return 0
+  elif k == 6
+    # 3-pole value form: branchless CSEL for pure arms; short-circuit branch if any arm has CALL/DIV/MOD!
+    pure = 1
+    if kc_expr_has_effect(ke_b[eid]) == 1
+      pure = 0
+    elif kc_expr_has_effect(ke_c[eid]) == 1
+      pure = 0
+    elif kc_expr_has_effect(ke_d[eid]) == 1
+      pure = 0
+    end
+    if kc_emit_expr(ke_a[eid]) < 0
+      return 0 - 1
+    end
+    if pure == 1
+      # Save cond on stack (16B aligned), evaluate pos/zero/neg, select with CSEL GT/LT
+      ke_e(ja_sub_i(31, 31, 48))
+      ke_e(ja_str_o(0, 31, 0))
+      if kc_emit_expr(ke_b[eid]) < 0
+        return 0 - 1
+      end
+      ke_e(ja_str_o(0, 31, 8))
+      if kc_emit_expr(ke_c[eid]) < 0
+        return 0 - 1
+      end
+      ke_e(ja_str_o(0, 31, 16))
+      if kc_emit_expr(ke_d[eid]) < 0
+        return 0 - 1
+      end
+      ke_e(ja_mov(4, 0))
+      ke_e(ja_ldr_o(1, 31, 0))
+      ke_e(ja_ldr_o(2, 31, 8))
+      ke_e(ja_ldr_o(3, 31, 16))
+      ke_e(ja_add_i(31, 31, 48))
+      ke_e(ja_cmp_i(1, 0))
+      ke_e(ja_csel(0, 2, 3, 12))
+      ke_e(ja_csel(0, 4, 0, 11))
+      return 0
+    end
+    l_pos = ke_new_lbl()
+    l_neg = ke_new_lbl()
+    l_end = ke_new_lbl()
+    ke_e(ja_cmp_i(0, 0))
+    ke_bcond(12, l_pos)
+    ke_bcond(11, l_neg)
+    if kc_emit_expr(ke_c[eid]) < 0
+      return 0 - 1
+    end
+    ke_b(l_end)
+    ke_lbl_def(l_pos)
+    if kc_emit_expr(ke_b[eid]) < 0
+      return 0 - 1
+    end
+    ke_b(l_end)
+    ke_lbl_def(l_neg)
+    if kc_emit_expr(ke_d[eid]) < 0
+      return 0 - 1
+    end
+    ke_lbl_def(l_end)
+    return 0
+  end
+  return 0
+end
+
+fn kc_emit_stmt(si)
+  k = ks_kind[si]
+  if k == 1
+    # OUT_STR: write(fd, ro_base + off, len)
+    ro_len = ks_b[si]
+    if ro_len > 0
+      ke_load_u64(0, ks_c[si])
+      ke_add_imm_any(1, 19, ks_a[si], 15)
+      ke_load_u64(2, ro_len)
+      ke_load_u64(8, 64)
+      ke_e(ja_svc(0))
+    end
+    return 0
+  elif k == 2
+    # OUT_EXPR: eval x0, bl .k_print_i64 with x1=fd
+    if kc_emit_expr(ks_a[si]) < 0
+      return 0 - 1
+    end
+    ke_load_u64(1, ks_c[si])
+    ke_bl(kc_st[13])
+    return 0
+  elif k == 3
+    # BIND: eval rhs, store in variable slot (add variable after eval so self-shadowing works cleanly)
+    if kc_emit_expr(ks_c[si]) < 0
+      return 0 - 1
+    end
+    vi = kc_add_var(ks_a[si], ks_b[si])
+    if vi < 0
+      return 0 - 1
+    end
+    kc_store_slot(0, kv_slot[vi])
+    return 0
+  elif k == 4
+    # UPDATE: target MUST be VAR_STATE (kind==3)
+    ti = ks_a[si]
+    vi = kc_find_var(ti)
+    if vi < 0
+      return kc_fail(kl_tok_line[ti], 5)
+    elif kv_kind[vi] != 3
+      return kc_fail(kl_tok_line[ti], 3)
+    end
+    if kc_emit_expr(ks_c[si]) < 0
+      return 0 - 1
+    end
+    kc_store_slot(0, kv_slot[vi])
+    return 0
+  elif k == 5
+    # LOOP: lo..hi | v -> body (exclusive upper bound hi, matching kutupc.c loop_sum.ktp 0..101 -> 5050)
+    if kc_emit_expr(ks_b[si]) < 0
+      return 0 - 1
+    end
+    saved_nvars = kc_st[16]
+    vi = kc_add_var(ks_a[si], 2)
+    if vi < 0
+      return 0 - 1
+    end
+    kc_store_slot(0, kv_slot[vi])
+    if kc_emit_expr(ks_c[si]) < 0
+      return 0 - 1
+    end
+    hi_slot = kc_st[9]
+    kc_st[9] = kc_st[9] + 8
+    kc_store_slot(0, hi_slot)
+    l_top = ke_new_lbl()
+    l_done = ke_new_lbl()
+    ke_lbl_def(l_top)
+    kc_load_slot(0, kv_slot[vi])
+    kc_load_slot(1, hi_slot)
+    ke_e(ja_cmp_r(0, 1))
+    ke_bcond(10, l_done)
+    bi = 0
+    bstart = ks_d[si]
+    bcnt = ks_op[si]
+    while bi < bcnt
+      if kc_emit_stmt(ks_list[bstart + bi]) < 0
+        return 0 - 1
+      end
+      bi = bi + 1
+    end
+    kc_load_slot(0, kv_slot[vi])
+    ke_e(ja_add_i(0, 0, 1))
+    kc_store_slot(0, kv_slot[vi])
+    ke_b(l_top)
+    ke_lbl_def(l_done)
+    kc_st[16] = saved_nvars
+    return 0
+  elif k == 6
+    # MATCH_STMT: eval cond, branch +/0/- (zero-skip when szero == -1!)
+    if kc_emit_expr(ks_a[si]) < 0
+      return 0 - 1
+    end
+    l_pos = ke_new_lbl()
+    l_neg = ke_new_lbl()
+    l_end = ke_new_lbl()
+    ke_e(ja_cmp_i(0, 0))
+    ke_bcond(12, l_pos)
+    ke_bcond(11, l_neg)
+    if ks_c[si] >= 0
+      if kc_emit_stmt(ks_c[si]) < 0
+        return 0 - 1
+      end
+    end
+    ke_b(l_end)
+    ke_lbl_def(l_pos)
+    if ks_b[si] >= 0
+      if kc_emit_stmt(ks_b[si]) < 0
+        return 0 - 1
+      end
+    end
+    ke_b(l_end)
+    ke_lbl_def(l_neg)
+    if ks_d[si] >= 0
+      if kc_emit_stmt(ks_d[si]) < 0
+        return 0 - 1
+      end
+    end
+    ke_lbl_def(l_end)
+    return 0
+  end
+  return 0
+end
+
+fn kc_emit_print_i64()
+  # Input: x0 = signed int64, x1 = fd (1 or 2)
+  # Uses 32B stack buffer, udiv/msub so INT64_MIN prints accurately as -9223372036854775808\n
+  ke_lbl_def(kc_st[13])
+  ke_e(ja_mov(14, 1))
+  ke_e(ja_sub_i(31, 31, 32))
+  ke_e(ja_add_i(9, 31, 32))
+  ke_e(ja_sub_i(9, 9, 1))
+  ke_load_u64(13, 10)
+  ke_e(ja_strb_r(13, 9, 31))
+  # Wait: x31 in extended-reg store offset is XZR! Verified: ja_strb_r uses option 011 (LSL) => Rm=31 means XZR!
+  ke_load_u64(10, 0)
+  ke_e(ja_cmp_i(0, 0))
+  l_pos = ke_new_lbl()
+  ke_bcond(10, l_pos)
+  ke_load_u64(10, 1)
+  ke_e(ja_sub_r(0, 31, 0))
+  ke_lbl_def(l_pos)
+  ke_load_u64(12, 10)
+  l_loop = ke_new_lbl()
+  ke_lbl_def(l_loop)
+  ke_e(ja_udiv(11, 0, 12))
+  ke_e(ja_msub(13, 11, 12, 0))
+  ke_e(ja_add_i(13, 13, 48))
+  ke_e(ja_sub_i(9, 9, 1))
+  ke_e(ja_strb_r(13, 9, 31))
+  ke_e(ja_mov(0, 11))
+  ke_cbnz(0, l_loop)
+  l_nosign = ke_new_lbl()
+  ke_cbz(10, l_nosign)
+  ke_load_u64(13, 45)
+  ke_e(ja_sub_i(9, 9, 1))
+  ke_e(ja_strb_r(13, 9, 31))
+  ke_lbl_def(l_nosign)
+  ke_e(ja_add_i(2, 31, 32))
+  ke_e(ja_sub_r(2, 2, 9))
+  ke_e(ja_mov(1, 9))
+  ke_e(ja_mov(0, 14))
+  ke_load_u64(8, 64)
+  ke_e(ja_svc(0))
+  ke_e(ja_add_i(31, 31, 32))
+  ke_e(ja_ret())
+  return 0
+end
+
+fn kc_compile(src_len, out_len)
+  ke_reset()
+  i = 0
+  while i < 32
+    kc_st[i] = 0
+    i = i + 1
+  end
+  kc_meta_list[0] = 0
+  kc_meta_list[1] = 0
+  nt = kl_tokenize(src_len)
+  if nt < 0
+    kc_st[2] = kl_lex_meta[2]
+    kc_st[25] = 1
+    return 0 - 1
+  end
+  kc_st[1] = nt
+  kc_st[13] = ke_new_lbl()
+  kc_st[14] = ke_new_lbl()
+  kc_st[15] = ke_new_lbl()
+  kc_st[23] = ke_new_lbl()
+
+  # Pass 1: parse top-level program into dedicated ks_top_list
+  top_cnt = 0
+  parsing = 1
+  while parsing == 1
+    s = kc_parse_one_stmt()
+    if s == (0 - 2)
+      parsing = 0
+    elif s == (0 - 1)
+      return 0 - 1
+    elif s >= 0
+      if top_cnt >= 2048
+        return kc_fail(kc_cur_line(), 8)
+      end
+      ks_top_list[top_cnt] = s
+      top_cnt = top_cnt + 1
+    end
+  end
+
+  # Reserve generous aligned arena (max slots needed computed after codegen into sp patch)
+  # Pass 2: emit rules (skipped by initial branch to .kutup_start)
+  if kc_st[17] > 0
+    ke_b(kc_st[23])
+    ri = 0
+    while ri < kc_st[17]
+      ke_lbl_def(kr_lbl[ri])
+      ke_e(ja_stp_pre(29, 30, 31, 0 - 16))
+      ke_e(ja_add_i(29, 31, 0))
+      ke_e(ja_sub_i(31, 31, 16))
+      ke_e(ja_sub_i(9, 29, 16))
+      ke_e(ja_str_o(0, 9, 0))
+      # Runtime range guard: lo <= x0 <= hi else exit(8)
+      kc_st[11] = 1
+      ke_load_i64(1, kr_lo[ri])
+      ke_e(ja_cmp_r(0, 1))
+      ke_bcond(11, kc_st[14])
+      ke_load_i64(1, kr_hi[ri])
+      ke_e(ja_cmp_r(0, 1))
+      ke_bcond(12, kc_st[14])
+      kc_st[24] = 1
+      kc_st[20] = kr_ptok[ri]
+      if kc_emit_expr(kr_body[ri]) < 0
+        return 0 - 1
+      end
+      kc_st[24] = 0
+      ke_e(ja_add_i(31, 31, 16))
+      ke_e(ja_ldp_post(29, 30, 31, 16))
+      ke_e(ja_ret())
+      ri = ri + 1
+    end
+    ke_lbl_def(kc_st[23])
+  end
+
+  # _start prologue: ro base (x19) + stack arena (x20, patched after stmts know max slot)
+  ke_emit_ro_base(19)
+  arena_sub_idx = ke_e(ja_sub_i(31, 31, 0))
+  ke_e(ja_add_i(20, 31, 0))
+
+  ti = 0
+  while ti < top_cnt
+    if kc_emit_stmt(ks_top_list[ti]) < 0
+      return 0 - 1
+    end
+    ti = ti + 1
+  end
+
+  # Patch arena size (16-byte aligned) and verify [cap: arena N]
+  arena_bytes = (kc_st[9] + 15) & (0 - 16)
+  if kc_st[21] == 1
+    if arena_bytes > kc_st[22]
+      return kc_fail(0, 7)
+    end
+  end
+  if arena_bytes > 4095
+    return kc_fail(0, 8)
+  end
+  ke_code[arena_sub_idx] = ja_sub_i(31, 31, arena_bytes)
+
+  # Clean exit(0)
+  ke_load_u64(0, 0)
+  ke_load_u64(8, 93)
+  ke_e(ja_svc(0))
+
+  # Cold helpers
+  if kc_st[10] == 1
+    kc_emit_print_i64()
+  end
+  if kc_st[11] == 1
+    ke_lbl_def(kc_st[14])
+    ke_load_u64(0, 8)
+    ke_load_u64(8, 93)
+    ke_e(ja_svc(0))
+  end
+  if kc_st[12] == 1
+    ke_lbl_def(kc_st[15])
+    ke_load_u64(0, 9)
+    ke_load_u64(8, 93)
+    ke_e(ja_svc(0))
+  end
+
+  return ke_write_elf(out_len)
+end
+
+# CLI entry point: kutupc <in.ktp> -o <out.elf>
+na = argc()
+if na >= 4
+  in_len = argv(kc_inpath, 1)
+  flag_len = argv(kc_tmp, 2)
+  out_len = argv(ke_path, 3)
+  flag_ok = 0
+  if flag_len == 2
+    if u8_read(kc_tmp, 0) == 45
+      if u8_read(kc_tmp, 1) == 111
+        flag_ok = 1
+      end
+    end
+  end
+  if flag_ok == 0
+    print("kutupc: usage: kutupc <in.ktp> -o <out.elf>")
+  else
+    fd = file_open(kc_inpath, in_len)
+    if fd < 0
+      print("kutupc: cannot open input")
+    else
+      sz = file_size(fd)
+      got = file_read_at(kl_src, fd, 0, sz)
+      file_close(fd)
+      res = kc_compile(got, out_len)
+      if res < 0
+        print("kutupc: error code:")
+        print(kc_st[25])
+        print("at line:")
+        print(kc_st[2])
+      else
+        print("kutupc: OK bytes=")
+        print(res)
+      end
+    end
+  end
+end
