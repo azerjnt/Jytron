@@ -794,8 +794,22 @@ static inline float jtq_prep_x(const JTQ2Tensor *t, const float *x,
     return xs;
 }
 
+/* Forward declarations for VQ2D dispatch (definitions below and in jquant_vq2d.h) */
+static inline size_t jtq_mmap_tensor_bytes(const JTQ2Tensor *t);
+static inline int jtq_write_mmap_buf(uint8_t *dst, size_t cap, const JTQ2Tensor *t);
+static inline void jtq_vq2d_dequant_buf(const uint8_t *base, float *out);
+
 /* Exact FP32 dequantize (for verification, embedding lookup, or debugging) */
 static inline void jtq_dequant_matrix(const JTQ2Tensor *t, float *out) {
+    if (t->hdr.flags & JTQ2_FLAG_VQ2D) {
+        size_t sz = jtq_mmap_tensor_bytes(t);
+        uint8_t *mb = (uint8_t *)malloc(sz);
+        if (!mb) return;
+        jtq_write_mmap_buf(mb, sz, t);
+        jtq_vq2d_dequant_buf(mb, out);
+        free(mb);
+        return;
+    }
     uint32_t rows = t->hdr.rows, cols = t->hdr.cols, cols_pad = t->hdr.cols_pad;
     uint32_t np = cols_pad / 2u, n_tiles = t->hdr.rows_pad / 4u;
     const JTQ2PairE *tbl = t->dec;

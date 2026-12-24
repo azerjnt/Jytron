@@ -81,49 +81,80 @@ static inline void jtq_vq2d_train_cb(const float *W, uint32_t rows, uint32_t col
                                      0.0f, 1.0f, -1.0f, 1.0f, -1.0f, 2.2f, -2.2f, 0.0f};
     static const float init_y[16] = {0.0f, 0.0f, 0.0f, 0.7f, -0.7f, 0.0f, 0.0f, 1.4f,
                                      -1.4f, 1.0f, 1.0f, -1.0f, -1.0f, 0.0f, 0.0f, 2.2f};
-    float cx[16], cy[16], sx[16], sy[16], sw[16];
-    memcpy(cx, init_x, sizeof(cx));
-    memcpy(cy, init_y, sizeof(cy));
+    static const float clips[4] = {0.0f, 5.0f, 4.0f, 3.2f};
+    double best_score = 1e30;
+    int8_t best_cb0[16], best_cb1[16];
+    memset(best_cb0, 0, 16);
+    memset(best_cb1, 0, 16);
 
-    for (int it = 0; it < 20; it++) {
-        memset(sx, 0, sizeof(sx));
-        memset(sy, 0, sizeof(sy));
-        memset(sw, 0, sizeof(sw));
+    for (int ci = 0; ci < 4; ci++) {
+        float clip_s = clips[ci];
+        float cx[16], cy[16], sx[16], sy[16], sw[16];
+        memcpy(cx, init_x, sizeof(cx));
+        memcpy(cy, init_y, sizeof(cy));
+        for (int it = 0; it < 16; it++) {
+            memset(sx, 0, sizeof(sx));
+            memset(sy, 0, sizeof(sy));
+            memset(sw, 0, sizeof(sw));
+            for (uint32_t i = 0; i < ns; i++) {
+                if (clip_s > 0.0f && (fabsf(px[i]) > clip_s || fabsf(py[i]) > clip_s)) continue;
+                int bk = 0;
+                float bd = 1e30f;
+                for (int k = 0; k < 16; k++) {
+                    float dx = px[i] - cx[k], dy = py[i] - cy[k];
+                    float d = dx * dx + dy * dy;
+                    if (d < bd) { bd = d; bk = k; }
+                }
+                float wi = wt[i];
+                sx[bk] += px[i] * wi;
+                sy[bk] += py[i] * wi;
+                sw[bk] += wi;
+            }
+            for (int k = 0; k < 16; k++) {
+                if (sw[k] > 0.0f) { cx[k] = sx[k] / sw[k]; cy[k] = sy[k] / sw[k]; }
+            }
+        }
+        float mx = 0.0f;
+        for (int k = 0; k < 16; k++) {
+            if (fabsf(cx[k]) > mx) mx = fabsf(cx[k]);
+            if (fabsf(cy[k]) > mx) mx = fabsf(cy[k]);
+        }
+        if (mx < 1e-12f) mx = 1.0f;
+        int8_t tc0[16], tc1[16];
+        float fx[16], fy[16];
+        for (int k = 0; k < 16; k++) {
+            int q0 = (int)llroundf(cx[k] / mx * 127.0f);
+            int q1 = (int)llroundf(cy[k] / mx * 127.0f);
+            if (q0 > 127) q0 = 127;
+            if (q0 < -127) q0 = -127;
+            if (q1 > 127) q1 = 127;
+            if (q1 < -127) q1 = -127;
+            tc0[k] = (int8_t)q0; tc1[k] = (int8_t)q1;
+            fx[k] = (float)q0 / 127.0f * mx;
+            fy[k] = (float)q1 / 127.0f * mx;
+        }
+        /* Evaluate candidate codebook with soft Huber/Winsor cap (2.0*rms)^2 so ESC outliers
+         * NEVER hijack a centroid away from the 99.5% body weights! */
+        double score = 0.0;
         for (uint32_t i = 0; i < ns; i++) {
-            int bk = 0;
             float bd = 1e30f;
             for (int k = 0; k < 16; k++) {
-                float dx = px[i] - cx[k], dy = py[i] - cy[k];
+                float dx = px[i] - fx[k], dy = py[i] - fy[k];
                 float d = dx * dx + dy * dy;
-                if (d < bd) { bd = d; bk = k; }
+                if (d < bd) bd = d;
             }
-            float wi = wt[i];
-            sx[bk] += px[i] * wi;
-            sy[bk] += py[i] * wi;
-            sw[bk] += wi;
+            if (bd > 4.0f) bd = 4.0f;
+            score += (double)wt[i] * (double)bd;
         }
-        for (int k = 0; k < 16; k++) {
-            if (sw[k] > 0.0f) { cx[k] = sx[k] / sw[k]; cy[k] = sy[k] / sw[k]; }
+        if (score < best_score) {
+            best_score = score;
+            memcpy(best_cb0, tc0, 16);
+            memcpy(best_cb1, tc1, 16);
         }
     }
     free(px); free(py); free(wt);
-
-    float mx = 0.0f;
-    for (int k = 0; k < 16; k++) {
-        if (fabsf(cx[k]) > mx) mx = fabsf(cx[k]);
-        if (fabsf(cy[k]) > mx) mx = fabsf(cy[k]);
-    }
-    if (mx < 1e-12f) mx = 1.0f;
-    for (int k = 0; k < 16; k++) {
-        int q0 = (int)llroundf(cx[k] / mx * 127.0f);
-        int q1 = (int)llroundf(cy[k] / mx * 127.0f);
-        if (q0 > 127) q0 = 127;
-        if (q0 < -127) q0 = -127;
-        if (q1 > 127) q1 = 127;
-        if (q1 < -127) q1 = -127;
-        cb0_out[k] = (int8_t)q0;
-        cb1_out[k] = (int8_t)q1;
-    }
+    memcpy(cb0_out, best_cb0, 16);
+    memcpy(cb1_out, best_cb1, 16);
 }
 
 /* Encode one row into VQ2D blocks (zero-allocation except tiny stack buffers; safe for streaming & MT!) */
