@@ -26,6 +26,8 @@ typedef struct {
     size_t len, cap;
     JyLabel *labels;
     size_t n_labels, cap_labels;
+    size_t *lbl_ht;       /* open-addressed hash table of indices into labels[]; SIZE_MAX = empty */
+    size_t lbl_ht_cap;    /* power of two */
     JyFixup *fixups;
     size_t n_fixups, cap_fixups;
     uint8_t *ro;
@@ -45,6 +47,7 @@ static inline void ja_free(JyAsm *a) {
     free(a->w);
     for (size_t i = 0; i < a->n_labels; i++) free(a->labels[i].name);
     free(a->labels);
+    free(a->lbl_ht);
     for (size_t i = 0; i < a->n_fixups; i++) free(a->fixups[i].target);
     free(a->fixups);
     free(a->ro);
@@ -75,21 +78,67 @@ static inline void ja_e(JyAsm *a, uint32_t ins) {
     a->w[a->len++] = ins;
 }
 
-static inline void ja_label(JyAsm *a, const char *name) {
+static inline uint64_t ja_fnv1a(const char *s) {
+    uint64_t h = 14695981039346656037ULL;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        h ^= (uint64_t)(*p);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static inline void ja_lbl_ht_grow(JyAsm *a) {
+    size_t ncap = a->lbl_ht_cap ? a->lbl_ht_cap * 2 : 256;
+    size_t *ht = (size_t *)malloc(ncap * sizeof(size_t));
+    if (!ht) abort();
+    for (size_t i = 0; i < ncap; i++) ht[i] = SIZE_MAX;
+    size_t mask = ncap - 1;
     for (size_t i = 0; i < a->n_labels; i++) {
-        if (strcmp(a->labels[i].name, name) == 0) {
-            ja_fail(a, "duplicate internal label");
-            return;
+        size_t slot = (size_t)ja_fnv1a(a->labels[i].name) & mask;
+        while (ht[slot] != SIZE_MAX) slot = (slot + 1) & mask;
+        ht[slot] = i;
+    }
+    free(a->lbl_ht);
+    a->lbl_ht = ht;
+    a->lbl_ht_cap = ncap;
+}
+
+static inline int ja_find_label(const JyAsm *a, const char *name, size_t *out_pos) {
+    if (!a->lbl_ht_cap) return 0;
+    size_t mask = a->lbl_ht_cap - 1;
+    size_t slot = (size_t)ja_fnv1a(name) & mask;
+    while (a->lbl_ht[slot] != SIZE_MAX) {
+        size_t idx = a->lbl_ht[slot];
+        if (strcmp(a->labels[idx].name, name) == 0) {
+            if (out_pos) *out_pos = a->labels[idx].pos;
+            return 1;
         }
+        slot = (slot + 1) & mask;
+    }
+    return 0;
+}
+
+static inline void ja_label(JyAsm *a, const char *name) {
+    size_t dummy = 0;
+    if (ja_find_label(a, name, &dummy)) {
+        ja_fail(a, "duplicate internal label");
+        return;
+    }
+    if ((a->n_labels + 1) * 2 > a->lbl_ht_cap) {
+        ja_lbl_ht_grow(a);
     }
     if (a->n_labels == a->cap_labels) {
         a->cap_labels = a->cap_labels ? a->cap_labels * 2 : 128;
         a->labels = (JyLabel *)realloc(a->labels, a->cap_labels * sizeof(JyLabel));
         if (!a->labels) abort();
     }
-    a->labels[a->n_labels].name = ja_strdup(name);
-    a->labels[a->n_labels].pos = a->len;
-    a->n_labels++;
+    size_t idx = a->n_labels++;
+    a->labels[idx].name = ja_strdup(name);
+    a->labels[idx].pos = a->len;
+    size_t mask = a->lbl_ht_cap - 1;
+    size_t slot = (size_t)ja_fnv1a(name) & mask;
+    while (a->lbl_ht[slot] != SIZE_MAX) slot = (slot + 1) & mask;
+    a->lbl_ht[slot] = idx;
 }
 
 static inline void ja_br(JyAsm *a, uint32_t base, const char *target, int kind) {
@@ -103,16 +152,6 @@ static inline void ja_br(JyAsm *a, uint32_t base, const char *target, int kind) 
     a->fixups[a->n_fixups].kind = kind;
     a->n_fixups++;
     ja_e(a, base);
-}
-
-static inline int ja_find_label(const JyAsm *a, const char *name, size_t *out_pos) {
-    for (size_t i = 0; i < a->n_labels; i++) {
-        if (strcmp(a->labels[i].name, name) == 0) {
-            *out_pos = a->labels[i].pos;
-            return 1;
-        }
-    }
-    return 0;
 }
 
 static inline int ja_link(JyAsm *a) {

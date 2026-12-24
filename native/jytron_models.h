@@ -17,6 +17,9 @@
 #include <strings.h>
 #include <sys/statvfs.h>
 #include <sys/wait.h>
+#if defined(__linux__) && defined(__aarch64__)
+#include <sys/auxv.h>
+#endif
 
 typedef struct {
     const char *alias;
@@ -679,29 +682,39 @@ static bool jm_find_llm_source(const char *argv0, char *out_jy, size_t cap) {
 static bool jm_find_or_build_arm64_engine(const char *argv0, const char *llm_src, char *out_elf, size_t cap) {
 #if defined(__linux__) && defined(__aarch64__)
     /* Auto-compile examples/jytron_llm.jy once into ~/.cache/jytron/bin/jytron_llm.elf,
-     * keyed by JYTRON_VERSION + current binary size/mtime + SHA-256 of llm_src so
-     * upgrading jytron or the LLM source automatically rebuilds with the latest kernels. */
+     * keyed by JYTRON_VERSION + /proc/self/exe size + SHA-256 of llm_src (and sibling
+     * lib/transformer_stream.jy when present), so upgrades rebuild cleanly while
+     * repeated runs, cwd changes, and mtime-only reinstalls hit the cache immediately. */
     if (llm_src && *llm_src) {
-        char bdir[1024], src_sha[65], tag_path[1280], elf_path[1280];
+        char bdir[1024], src_sha[65], lib_sha[65], tag_path[1280], elf_path[1280];
         if (!jm_get_bin_cache_dir(bdir, sizeof(bdir))) return false;
         if (!jm_sha256_file(llm_src, src_sha)) return false;
-        struct stat bst;
-        unsigned long long b_sz = 0, b_mt = 0;
-        if (argv0 && stat(argv0, &bst) == 0) {
-            b_sz = (unsigned long long)bst.st_size;
-            b_mt = (unsigned long long)bst.st_mtime;
-        } else if (stat("/proc/self/exe", &bst) == 0) {
-            b_sz = (unsigned long long)bst.st_size;
-            b_mt = (unsigned long long)bst.st_mtime;
+        lib_sha[0] = '-'; lib_sha[1] = '\0';
+        const char *sl = strrchr(llm_src, '/');
+        if (sl && (size_t)(sl - llm_src) < 900) {
+            char lib_cand[1280];
+            size_t dl = (size_t)(sl - llm_src);
+            memcpy(lib_cand, llm_src, dl);
+            lib_cand[dl] = '\0';
+            snprintf(lib_cand + dl, sizeof(lib_cand) - dl, "/../lib/transformer_stream.jy");
+            char tmp_lsha[65];
+            if (jm_sha256_file(lib_cand, tmp_lsha)) memcpy(lib_sha, tmp_lsha, 65);
         }
-        char want_tag[192];
-        snprintf(want_tag, sizeof(want_tag), "%s %llu %llu %s\n", JYTRON_VERSION, b_sz, b_mt, src_sha);
+        struct stat bst;
+        unsigned long long b_sz = 0;
+        if (stat("/proc/self/exe", &bst) == 0) {
+            b_sz = (unsigned long long)bst.st_size;
+        } else if (argv0 && stat(argv0, &bst) == 0) {
+            b_sz = (unsigned long long)bst.st_size;
+        }
+        char want_tag[256];
+        snprintf(want_tag, sizeof(want_tag), "%s %llu %s %s\n", JYTRON_VERSION, b_sz, src_sha, lib_sha);
         snprintf(tag_path, sizeof(tag_path), "%s/jytron_llm.sha", bdir);
         snprintf(elf_path, sizeof(elf_path), "%s/jytron_llm.elf", bdir);
         if (access(elf_path, X_OK) == 0) {
             FILE *tf = fopen(tag_path, "rb");
             if (tf) {
-                char have[192];
+                char have[256];
                 size_t nr = fread(have, 1, sizeof(have) - 1, tf);
                 have[nr] = '\0';
                 fclose(tf);
@@ -711,21 +724,43 @@ static bool jm_find_or_build_arm64_engine(const char *argv0, const char *llm_src
                 }
             }
         }
-        fprintf(stderr, "[jytron] compiling optimized ARM64 NEON engine (one-time)...\n");
+        char tmp_elf[1320], tmp_tag[1320];
+        unsigned long pid = (unsigned long)getpid();
+        snprintf(tmp_elf, sizeof(tmp_elf), "%s/jytron_llm.elf.tmp.%lu", bdir, pid);
+        snprintf(tmp_tag, sizeof(tmp_tag), "%s/jytron_llm.sha.tmp.%lu", bdir, pid);
+        struct timespec t0, t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        fprintf(stderr, "[jytron] building optimized ARM64 engine (first run for v%s)... ", JYTRON_VERSION);
+        fflush(stderr);
         Prog pr; prog_init(&pr);
         if (!parse_source_file(&pr, llm_src) || pr.block_len != 0) {
+            fprintf(stderr, "failed\n");
             prog_free(&pr);
             return false;
         }
         char err[256] = {0};
-        int rc = jytronc_compile_prog(&pr, elf_path, err, sizeof(err));
+        int rc = jytronc_compile_prog(&pr, tmp_elf, err, sizeof(err));
         prog_free(&pr);
         if (rc != 0) {
-            fprintf(stderr, "[jytron] AOT build note (%s); falling back to VM\n", err);
+            (void)unlink(tmp_elf);
+            fprintf(stderr, "fallback to VM (%s)\n", err);
             return false;
         }
-        FILE *wf = fopen(tag_path, "wb");
-        if (wf) { fputs(want_tag, wf); fclose(wf); }
+        (void)chmod(tmp_elf, 0755);
+        if (rename(tmp_elf, elf_path) != 0) {
+            (void)unlink(tmp_elf);
+            fprintf(stderr, "failed (%s)\n", strerror(errno));
+            return false;
+        }
+        FILE *wf = fopen(tmp_tag, "wb");
+        if (wf) {
+            fputs(want_tag, wf);
+            fclose(wf);
+            if (rename(tmp_tag, tag_path) != 0) (void)unlink(tmp_tag);
+        }
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        double dt = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-9;
+        fprintf(stderr, "done (%.2fs)\n", dt);
         snprintf(out_elf, cap, "%s", elf_path);
         return true;
     }
@@ -939,9 +974,17 @@ static int run_models_run_cli(const char *argv0, int argc, char **argv, bool for
     const char *base = strrchr(model_path, '/');
     base = base ? base + 1 : model_path;
     bool repl = (prompt_len == 0);
+    const char *eng_name = "vm";
+#if defined(__linux__) && defined(__aarch64__)
+    if (have_elf) {
+        unsigned long hwcap = getauxval(AT_HWCAP);
+        eng_name = (hwcap & (1UL << 20)) ? "arm64-sdot" : "arm64-neon";
+    }
+#else
+    if (have_elf) eng_name = "arm64-sdot";
+#endif
     fprintf(stderr, "[jytron] %s (%.0f MB) | %sT | kv=%s | engine=%s\n",
-            base, (double)model_sz / (1024.0 * 1024.0), use_nt, use_kv,
-            have_elf ? "arm64-sdot" : "vm");
+            base, (double)model_sz / (1024.0 * 1024.0), use_nt, use_kv, eng_name);
     if (repl) {
         fprintf(stderr, "[jytron] ready. Type your question (/reset clears history, /exit quits).\n");
     }
