@@ -11,6 +11,8 @@ quality("fast")
 include "../lib/transformer_stream.jy"
 
 pack8 cli_arg[1024]
+pack8 cli_kv_save[1024]
+pack8 cli_kv_load[1024]
 
 fn cli_parse_int(ln)
   v = 0
@@ -333,6 +335,56 @@ fn cli_encode_chat_turn(plen_in, is_first, close_tok)
         u8_write(ts_enc_in, 1004, 10)
         n_out = ts_encode_append(n_out, 990, 15)
         return n_out
+      else
+        if cf == 4
+          u8_write(ts_pat, 0, 60)
+          u8_write(ts_pat, 1, 239)
+          u8_write(ts_pat, 2, 189)
+          u8_write(ts_pat, 3, 156)
+          str_put(ts_pat, 4, "User")
+          u8_write(ts_pat, 8, 239)
+          u8_write(ts_pat, 9, 189)
+          u8_write(ts_pat, 10, 156)
+          u8_write(ts_pat, 11, 62)
+          id_du = ts_find_pat_tok(12)
+          str_put(ts_pat, 4, "Assistant")
+          u8_write(ts_pat, 13, 239)
+          u8_write(ts_pat, 14, 189)
+          u8_write(ts_pat, 15, 156)
+          u8_write(ts_pat, 16, 62)
+          id_da = ts_find_pat_tok(17)
+          if is_first == 1
+            if ts_st[17] >= 0
+              ts_ptoks[n_out] = ts_st[17]
+              n_out = n_out + 1
+            end
+          end
+          if id_du >= 0
+            if id_da >= 0
+              ts_ptoks[n_out] = id_du
+              n_out = n_out + 1
+              n_out = ts_encode_append(n_out, 0, plen_in)
+              ts_ptoks[n_out] = id_da
+              n_out = n_out + 1
+              return n_out
+            end
+          end
+        else
+          if cf == 5
+            if is_first == 1
+              if ts_st[17] >= 0
+                ts_ptoks[n_out] = ts_st[17]
+                n_out = n_out + 1
+              end
+            end
+            str_put(ts_enc_in, 990, "[INST] ")
+            n_out = ts_encode_append(n_out, 990, 7)
+            n_out = ts_encode_append(n_out, 0, plen_in)
+            str_put(ts_enc_in, 990, " [/INST]")
+            n_out = ts_encode_append(n_out, 990, 8)
+            return n_out
+          end
+        end
       end
     end
   end
@@ -402,6 +454,11 @@ else
     batch_sz = 8
     max_ctx_req = 0
     no_fuse = 0
+    spec_k = 0
+    rep_pen = 1.0
+    chat_fmt_req = 0 - 1
+    kv_save_len = 0
+    kv_load_len = 0
     if has_flags == 0
       # Wave 8 positional CLI (100% preserved)
       if ac >= 3
@@ -581,6 +638,56 @@ else
             tok = cli_parse_int(vl)
           end
         end
+        if str_eq(cli_arg, 0, al, "--spec-k") == 1
+          if (ai + 1) < ac
+            ai = ai + 1
+            vl = argv(cli_arg, ai)
+            spec_k = cli_parse_int(vl)
+          end
+        end
+        if str_eq(cli_arg, 0, al, "--rep-pen") == 1
+          if (ai + 1) < ac
+            ai = ai + 1
+            vl = argv(cli_arg, ai)
+            rep_pen = cli_parse_float(vl)
+          end
+        end
+        if str_eq(cli_arg, 0, al, "--chat-fmt") == 1
+          if (ai + 1) < ac
+            ai = ai + 1
+            vl = argv(cli_arg, ai)
+            if str_eq(cli_arg, 0, vl, "plain") == 1
+              chat_fmt_req = 0
+            end
+            if str_eq(cli_arg, 0, vl, "chatml") == 1
+              chat_fmt_req = 1
+            end
+            if str_eq(cli_arg, 0, vl, "llama3") == 1
+              chat_fmt_req = 2
+            end
+            if str_eq(cli_arg, 0, vl, "olmoe") == 1
+              chat_fmt_req = 3
+            end
+            if str_eq(cli_arg, 0, vl, "deepseek") == 1
+              chat_fmt_req = 4
+            end
+            if str_eq(cli_arg, 0, vl, "mistral") == 1
+              chat_fmt_req = 5
+            end
+          end
+        end
+        if str_eq(cli_arg, 0, al, "--kv-save") == 1
+          if (ai + 1) < ac
+            ai = ai + 1
+            kv_save_len = argv(cli_kv_save, ai)
+          end
+        end
+        if str_eq(cli_arg, 0, al, "--kv-load") == 1
+          if (ai + 1) < ac
+            ai = ai + 1
+            kv_load_len = argv(cli_kv_load, ai)
+          end
+        end
         ai = ai + 1
       end
     end
@@ -596,6 +703,8 @@ else
           ts_st[24] = nt_req
         end
       end
+      # Phase 2 (P2.3): pin process to big cores on heterogeneous ARM big.LITTLE SoCs before first clone()
+      tmp_pin = pin_big_cores(ts_st[24])
       if ev_opt == 1
         ts_st[26] = 1
         if ts_st[25] == 1
@@ -609,6 +718,13 @@ else
       ts_st[31] = kv_win
       ts_st[48] = max_ctx_req
       ts_st[49] = no_fuse
+      ts_fcfg[6] = rep_pen
+      if spec_k < 0
+        spec_k = 0
+      end
+      if spec_k > 6
+        spec_k = 6
+      end
       tmp = ts_recompute_max_seq()
       if batch_sz < 1
         batch_sz = 1
@@ -679,6 +795,9 @@ else
             end
           end
           tmp = ts_load_vocab()
+          if chat_fmt_req >= 0
+            ts_st[46] = chat_fmt_req
+          end
           pos = 0
           close_tok = 0 - 1
           running = 1
@@ -780,6 +899,9 @@ else
         if chat_mode == 1
           if use_prompt == 1
             tmp = ts_load_vocab()
+            if chat_fmt_req >= 0
+              ts_st[46] = chat_fmt_req
+            end
             cf = ts_st[46]
             if cf == 1
               # ChatML (Qwen2.5 / SmolLM2 / DeepSeek): exact special token IDs so punctuation never merges
@@ -893,6 +1015,54 @@ else
                     n_pt = ts_encode_append(n_pt, 990, 15)
                     chat_done = 1
                   end
+                else
+                  if cf == 4
+                    # Phase 3 (P3.3): DeepSeek-R1 instruct (<｜User｜>{prompt}<｜Assistant｜>)
+                    u8_write(ts_pat, 0, 60)
+                    u8_write(ts_pat, 1, 239)
+                    u8_write(ts_pat, 2, 189)
+                    u8_write(ts_pat, 3, 156)
+                    str_put(ts_pat, 4, "User")
+                    u8_write(ts_pat, 8, 239)
+                    u8_write(ts_pat, 9, 189)
+                    u8_write(ts_pat, 10, 156)
+                    u8_write(ts_pat, 11, 62)
+                    id_du = ts_find_pat_tok(12)
+                    str_put(ts_pat, 4, "Assistant")
+                    u8_write(ts_pat, 13, 239)
+                    u8_write(ts_pat, 14, 189)
+                    u8_write(ts_pat, 15, 156)
+                    u8_write(ts_pat, 16, 62)
+                    id_da = ts_find_pat_tok(17)
+                    if ts_st[17] >= 0
+                      ts_ptoks[n_pt] = ts_st[17]
+                      n_pt = n_pt + 1
+                    end
+                    if id_du >= 0
+                      if id_da >= 0
+                        ts_ptoks[n_pt] = id_du
+                        n_pt = n_pt + 1
+                        n_pt = ts_encode_append(n_pt, 0, prompt_len)
+                        ts_ptoks[n_pt] = id_da
+                        n_pt = n_pt + 1
+                        chat_done = 1
+                      end
+                    end
+                  else
+                    if cf == 5
+                      # Phase 3 (P3.3): Mistral instruct (<s>[INST] {prompt} [/INST])
+                      if ts_st[17] >= 0
+                        ts_ptoks[n_pt] = ts_st[17]
+                        n_pt = n_pt + 1
+                      end
+                      str_put(ts_enc_in, 990, "[INST] ")
+                      n_pt = ts_encode_append(n_pt, 990, 7)
+                      n_pt = ts_encode_append(n_pt, 0, prompt_len)
+                      str_put(ts_enc_in, 990, " [/INST]")
+                      n_pt = ts_encode_append(n_pt, 990, 8)
+                      chat_done = 1
+                    end
+                  end
                 end
               end
             end
@@ -928,16 +1098,45 @@ else
               i = i + 1
             end
           end
-          rc_p = ts_prefill_batch(n_pt, 0)
+          if kv_load_len > 0
+            ki = 0
+            while ki < kv_load_len
+              u8_write(ts_pat, ki, u8_read(cli_kv_load, ki))
+              ki = ki + 1
+            end
+            tmp_kl = ts_kv_load(kv_load_len)
+          end
+          pfx = ts_kv_prefix_match(n_pt)
+          if pfx > 0
+            # Phase 3 (P3.2): shift unmatched suffix to ts_ptoks[0..] and skip prefix prefill!
+            rem_pt = n_pt - pfx
+            ki = 0
+            while ki < rem_pt
+              ts_ptoks[ki] = ts_ptoks[pfx + ki]
+              ki = ki + 1
+            end
+            rc_p = ts_prefill_batch(rem_pt, pfx)
+          else
+            rc_p = ts_prefill_batch(n_pt, 0)
+          end
           if rc_p < 0
             print(rc_p)
             n_steps = 0
           else
+            if kv_save_len > 0
+              ki = 0
+              while ki < kv_save_len
+                u8_write(ts_pat, ki, u8_read(cli_kv_save, ki))
+                ki = ki + 1
+              end
+              tmp_ks = ts_kv_save(kv_save_len, n_pt)
+            end
             if temp > 0.0
               nxt = ts_sample_top(temp, top_k, top_p)
             else
               nxt = rc_p
             end
+            tmp_rp = ts_rep_push(nxt)
             pos = n_pt
           end
         end
@@ -967,31 +1166,75 @@ else
           if cli_is_stop_tok(nxt) == 1
             gen = n_steps
           else
-            rc_g = ts_forward_token(nxt, pos, 0 - 1)
-            if rc_g < 0
-              gen = n_steps
-            else
-              if temp > 0.0
-                nxt = ts_sample_top(temp, top_k, top_p)
-              else
-                nxt = rc_g
+            used_spec = 0
+            if spec_k > 0
+              if temp <= 0.0
+                nd_sp = ts_spec_propose(pos, nxt, spec_k)
+                if nd_sp > 0
+                  n_em = ts_spec_verify(nxt, pos, nd_sp)
+                  if n_em < 0
+                    gen = n_steps
+                  else
+                    used_spec = 1
+                    si = 0
+                    while si < n_em
+                      if gen < n_steps
+                        tok_em = ts_spec_out[si]
+                        nxt = tok_em
+                        tmp_rp = ts_rep_push(nxt)
+                        if chat_mode == 1
+                          if cli_is_stop_tok(nxt) == 1
+                            gen = n_steps
+                            si = n_em
+                          else
+                            tmp = cli_emit_tok(nxt)
+                            pos = pos + 1
+                            gen = gen + 1
+                          end
+                        else
+                          if text_mode == 1
+                            tmp = cli_emit_tok(nxt)
+                          else
+                            print(nxt)
+                          end
+                          pos = pos + 1
+                          gen = gen + 1
+                        end
+                      end
+                      si = si + 1
+                    end
+                  end
+                end
               end
-              if chat_mode == 1
-                if cli_is_stop_tok(nxt) == 1
-                  gen = n_steps
+            end
+            if used_spec == 0
+              rc_g = ts_forward_token(nxt, pos, 0 - 1)
+              if rc_g < 0
+                gen = n_steps
+              else
+                if temp > 0.0
+                  nxt = ts_sample_top(temp, top_k, top_p)
                 else
-                  tmp = cli_emit_tok(nxt)
+                  nxt = rc_g
+                end
+                tmp_rp = ts_rep_push(nxt)
+                if chat_mode == 1
+                  if cli_is_stop_tok(nxt) == 1
+                    gen = n_steps
+                  else
+                    tmp = cli_emit_tok(nxt)
+                    pos = pos + 1
+                    gen = gen + 1
+                  end
+                else
+                  if text_mode == 1
+                    tmp = cli_emit_tok(nxt)
+                  else
+                    print(nxt)
+                  end
                   pos = pos + 1
                   gen = gen + 1
                 end
-              else
-                if text_mode == 1
-                  tmp = cli_emit_tok(nxt)
-                else
-                  print(nxt)
-                end
-                pos = pos + 1
-                gen = gen + 1
               end
             end
           end

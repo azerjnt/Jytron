@@ -854,6 +854,11 @@ static int run_models_run_cli(const char *argv0, int argc, char **argv, bool for
     const char *topk_opt = NULL;
     const char *topp_opt = NULL;
     const char *seed_opt = NULL;
+    const char *spec_opt = NULL;
+    const char *rep_opt = NULL;
+    const char *cfmt_opt = NULL;
+    const char *kvsave_opt = NULL;
+    const char *kvload_opt = NULL;
     bool allow_dl = true, verbose = false, raw_mode = false;
     char prompt_buf[1024];
     prompt_buf[0] = '\0';
@@ -870,6 +875,11 @@ static int run_models_run_cli(const char *argv0, int argc, char **argv, bool for
         else if (strcmp(a, "--top-k") == 0 && i + 1 < argc) topk_opt = argv[++i];
         else if (strcmp(a, "--top-p") == 0 && i + 1 < argc) topp_opt = argv[++i];
         else if (strcmp(a, "--seed") == 0 && i + 1 < argc) seed_opt = argv[++i];
+        else if (strcmp(a, "--spec-k") == 0 && i + 1 < argc) spec_opt = argv[++i];
+        else if (strcmp(a, "--rep-pen") == 0 && i + 1 < argc) rep_opt = argv[++i];
+        else if (strcmp(a, "--chat-fmt") == 0 && i + 1 < argc) cfmt_opt = argv[++i];
+        else if (strcmp(a, "--kv-save") == 0 && i + 1 < argc) kvsave_opt = argv[++i];
+        else if (strcmp(a, "--kv-load") == 0 && i + 1 < argc) kvload_opt = argv[++i];
         else if (strcmp(a, "--no-download") == 0) allow_dl = false;
         else if (strcmp(a, "--verbose") == 0) verbose = true;
         else if (strcmp(a, "--raw") == 0) raw_mode = true;
@@ -937,7 +947,7 @@ static int run_models_run_cli(const char *argv0, int argc, char **argv, bool for
     }
 
     /* Build engine argv */
-    char *eav[40];
+    char *eav[56];
     int n = 0;
     if (have_elf) eav[n++] = arm_elf;
     else eav[n++] = llm_src;
@@ -951,6 +961,11 @@ static int run_models_run_cli(const char *argv0, int argc, char **argv, bool for
     if (topk_opt) { eav[n++] = (char *)"--top-k"; eav[n++] = (char *)topk_opt; }
     if (topp_opt) { eav[n++] = (char *)"--top-p"; eav[n++] = (char *)topp_opt; }
     if (seed_opt) { eav[n++] = (char *)"--seed"; eav[n++] = (char *)seed_opt; }
+    if (spec_opt) { eav[n++] = (char *)"--spec-k"; eav[n++] = (char *)spec_opt; }
+    if (rep_opt) { eav[n++] = (char *)"--rep-pen"; eav[n++] = (char *)rep_opt; }
+    if (cfmt_opt) { eav[n++] = (char *)"--chat-fmt"; eav[n++] = (char *)cfmt_opt; }
+    if (kvsave_opt) { eav[n++] = (char *)"--kv-save"; eav[n++] = (char *)kvsave_opt; }
+    if (kvload_opt) { eav[n++] = (char *)"--kv-load"; eav[n++] = (char *)kvload_opt; }
     if (repl) {
         eav[n++] = (char *)"--repl";
     } else {

@@ -145,7 +145,7 @@ def make_synth_gguf(
     # token_embd
     if embed_iq3:
         raw_e, ref_e = pack_iq3_xxs_matrix(n_vocab, d, seed=7)
-        add("token_embd.weight", [d, n_vocab], 19, raw_e)
+        add("token_embd.weight", [d, n_vocab], 18, raw_e)
     else:
         ref_e = [[((i * 7 + j * 3) % 11 - 5) * 0.05 for j in range(d)] for i in range(n_vocab)]
         add("token_embd.weight", [d, n_vocab], 0, f32_tensor([v for r in ref_e for v in r]))
@@ -164,9 +164,9 @@ def make_synth_gguf(
             ("ffn_up", ffn, d),
             ("ffn_down", d, ffn),
         ]:
-            if w_typ == 19 and cols % 256 == 0:
+            if w_typ == 18 and cols % 256 == 0:
                 raw, _ = pack_iq3_xxs_matrix(rows, cols, seed=100 + l * 17 + len(nm))
-                add(p + nm + ".weight", [cols, rows], 19, raw)
+                add(p + nm + ".weight", [cols, rows], 18, raw)
             else:
                 vals = [
                     math.sin(0.13 * (l + 1) + 0.07 * r + 0.03 * c + 0.01 * len(nm)) * 0.1
@@ -273,7 +273,7 @@ print(mm_free(m))
 
     def test_w10_iq3_xxs_gguf_embed_dot_and_mmap(self):
         gguf_bytes, ref_e = make_synth_gguf(
-            d=256, ffn=256, n_heads=4, n_kv=4, n_layers=1, ctx_len=64, embed_iq3=True, w_typ=19
+            d=256, ffn=256, n_heads=4, n_kv=4, n_layers=1, ctx_len=64, embed_iq3=True, w_typ=18
         )
         with tempfile.TemporaryDirectory() as td:
             gp = os.path.join(td, "iq3.gguf")

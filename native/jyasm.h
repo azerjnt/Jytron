@@ -133,7 +133,8 @@ static inline int ja_link(JyAsm *a) {
             a->w[a->fixups[i].idx] |= (uint32_t)(off & 0x3FFFFFFLL);
         } else {
             if (off < -(1LL << 18) || off >= (1LL << 18)) {
-                ja_fail(a, "conditional branch target out of 19-bit range");
+                snprintf(a->err, sizeof(a->err), "conditional branch target out of 19-bit range: %s (%lld words)", a->fixups[i].target, (long long)off);
+                a->failed = 1;
                 return 0;
             }
             a->w[a->fixups[i].idx] |= (uint32_t)((off & 0x7FFFFLL) << 5);
@@ -375,9 +376,30 @@ static inline uint32_t ja_sha256su1(int d, int n, int m) { return 0x5E006000U | 
 
 static inline void ja_b(JyAsm *a, const char *lbl) { ja_br(a, 0x14000000U, lbl, 26); }
 static inline void ja_bl(JyAsm *a, const char *lbl) { ja_br(a, 0x94000000U, lbl, 26); }
-static inline void ja_bcond(JyAsm *a, int cond, const char *lbl) { ja_br(a, 0x54000000U | (uint32_t)cond, lbl, 19); }
-static inline void ja_cbz(JyAsm *a, int r, const char *lbl) { ja_br(a, 0xB4000000U | (uint32_t)r, lbl, 19); }
-static inline void ja_cbnz(JyAsm *a, int r, const char *lbl) { ja_br(a, 0xB5000000U | (uint32_t)r, lbl, 19); }
+static inline void ja_bcond(JyAsm *a, int cond, const char *lbl) {
+    if (strcmp(lbl, "jc_oob") == 0 && (cond & 0xF) < 14) {
+        ja_e(a, 0x54000040U | (uint32_t)(cond ^ 1)); /* b.<inv> +8 */
+        ja_b(a, lbl);
+        return;
+    }
+    ja_br(a, 0x54000000U | (uint32_t)cond, lbl, 19);
+}
+static inline void ja_cbz(JyAsm *a, int r, const char *lbl) {
+    if (strcmp(lbl, "jc_oob") == 0) {
+        ja_e(a, 0xB5000040U | (uint32_t)r); /* cbnz r, +8 */
+        ja_b(a, lbl);
+        return;
+    }
+    ja_br(a, 0xB4000000U | (uint32_t)r, lbl, 19);
+}
+static inline void ja_cbnz(JyAsm *a, int r, const char *lbl) {
+    if (strcmp(lbl, "jc_oob") == 0) {
+        ja_e(a, 0xB4000040U | (uint32_t)r); /* cbz r, +8 */
+        ja_b(a, lbl);
+        return;
+    }
+    ja_br(a, 0xB5000000U | (uint32_t)r, lbl, 19);
+}
 
 static inline void ja_mov_f32(JyAsm *a, int sreg, float val, int tmp) {
     uint32_t bits;
