@@ -2578,6 +2578,10 @@ fn ts_row_bytes(ttyp, cols)
     end
     return (cols / 256) * 84
   end
+  if ttyp == 100
+    # Approximate ~2 bpw for MADV_WILLNEED prefetch sizing; real offsets live in JTQ2 header
+    return (cols + 3) / 4
+  end
   if ttyp == 11
     if (cols % 256) != 0
       return 0 - 1
@@ -4324,6 +4328,14 @@ fn ts_matvec_try_mmap(abs_off, typ, rows, cols, src_sel)
         rc = q4_0_matvec_mmap(ts_mv_out, ts_mmap_meta, ts_mv_x, abs_off, rows, cols, nt)
         return 1
       end
+    end
+    return 0
+  end
+  if typ == 100
+    if cols <= 28672
+      tmp = ts_ensure_mv_x(src_sel, cols)
+      rc = jtq2_matvec_mmap(ts_mv_out, ts_mmap_meta, ts_mv_x, abs_off, rows, cols, nt)
+      return 1
     end
     return 0
   end

@@ -9,6 +9,12 @@ include native/jytron_models.h
 include native/jy_iq3_tables.h
 include native/jyasm.h
 include native/sha256.h
+include native/jquant/Makefile
+include native/jquant/README.md
+include native/jquant/jquant.h
+include native/jquant/jquant_cli.c
+include native/jquant/gguf2jtq2.c
+include native/jquant/jtq2_export_bench.c
 include examples/*.jy
 include lib/*.jy
 include lib/std/*.jy

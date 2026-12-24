@@ -69,11 +69,11 @@ class Jytron2Tests(unittest.TestCase):
     def test_cli_and_english_repl(self) -> None:
         v = subprocess.run([JY, "--version"], capture_output=True, text=True)
         self.assertEqual(v.returncode, 0)
-        self.assertIn("2.2.8", v.stdout)
+        self.assertIn("2.3.0", v.stdout)
 
         vc = subprocess.run([JYC, "--version"], capture_output=True, text=True)
         self.assertEqual(vc.returncode, 0)
-        self.assertIn("jytronc 2.2.8", vc.stdout)
+        self.assertIn("jytronc 2.3.0", vc.stdout)
 
         r = subprocess.run([JY], input="print(40 + 2)\nexit\n", capture_output=True, text=True)
         self.assertEqual(r.returncode, 0)
