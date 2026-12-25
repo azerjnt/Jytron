@@ -1728,6 +1728,18 @@ fn kc_ro_int(v)
   return 0
 end
 
+fn kc_ro_ipv4(ip_le)
+  i = 0
+  while i < 4
+    if i > 0
+      ke_ro_byte(46)
+    end
+    kc_ro_int((ip_le >> (i * 8)) & 255)
+    i = i + 1
+  end
+  return 0
+end
+
 fn kc_build_http_resp(status, ct_tok, body_len)
   ro = ke_meta[1]
   kc_ro_tmp(str_put(kc_tmp, 0, "HTTP/1.1 "))
@@ -5247,6 +5259,19 @@ fn kc_emit_stmt(si)
     ke_e(ja_svc(0))
     ke_e(ja_cmp_i(0, 0))
     ke_bcond(11, l_ne)
+    # Announce readiness on stdout, matching the native Kutup HTTP server.
+    ready_ro = ke_meta[1]
+    kc_ro_tmp(str_put(kc_tmp, 0, "KUTUP_HTTP_READY "))
+    kc_ro_ipv4(ip_le)
+    ke_ro_byte(58)
+    kc_ro_int(port_v)
+    ke_ro_byte(10)
+    ready_len = ke_meta[1] - ready_ro
+    ke_load_u64(0, 1)
+    ke_add_imm_any(1, 19, ready_ro, 15)
+    ke_load_u64(2, ready_len)
+    ke_load_u64(8, 64)
+    ke_e(ja_svc(0))
     # Serve loop: x22 = req count, x23 = max_reqs (zero means unlimited).
     ke_load_u64(22, 0)
     if max_reqs > 0
