@@ -10,7 +10,6 @@
 include "sha256.jy"
 include "models.jy"
 
-pack8 mdl_q[256]
 pack8 cli_arg[4096]
 pack8 cli_buf[65536]
 

@@ -29,8 +29,6 @@ fn jq4k_asym64_dot_q8(o, c)
 end
 include "../lib/stream_moe.jy"
 
-pack8 mdl_q[256]
-
 fn jt_sh_u32(w)
   sh_update_byte(w & 0xFF)
   sh_update_byte((w >> 8) & 0xFF)
@@ -165,9 +163,9 @@ fn jt_run_all()
   end
 
   # 7. Kutup LSP diagnostics
-  str_put(kl_src, 0, "z = evaluate(1)\n")
+  str_put(klsp_src, 0, "z = evaluate(1)\n")
   c_ok = kl_check_text(16)
-  str_put(kl_src, 0, "a = 1\nc = NULL\n")
+  str_put(klsp_src, 0, "a = 1\nc = NULL\n")
   c_bad = kl_check_text(15)
   if c_ok == 0
     if c_bad == 3

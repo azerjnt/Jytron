@@ -371,6 +371,54 @@ fn kc_read_chan()
   return kc_fail(kl_tok_line[p], 1)
 end
 
+fn kc_read_in_chan()
+  p = kc_peek()
+  if p < 0
+    return kc_fail(kc_cur_line(), 1)
+  end
+  if kl_tok_kind[p] == 1
+    str_put(kc_kw, 0, "giris")
+    if kc_tok_eq_kw(p, 5) == 1
+      kc_st[0] = p + 1
+      return 0
+    end
+    return kc_fail(kl_tok_line[p], 1)
+  elif kl_tok_kind[p] == 9
+    # @0, @in, @giris
+    off = kl_tok_off[p] + 1
+    ln = kl_tok_len[p] - 1
+    if ln == 1
+      if u8_read(kl_src, off) == 48
+        kc_st[0] = p + 1
+        return 0
+      end
+    elif ln == 2
+      if u8_read(kl_src, off) == 105
+        if u8_read(kl_src, off + 1) == 110
+          kc_st[0] = p + 1
+          return 0
+        end
+      end
+    elif ln == 5
+      str_put(kc_kw, 0, "giris")
+      eq = 1
+      i = 0
+      while i < 5
+        if u8_read(kl_src, off + i) != u8_read(kc_kw, i)
+          eq = 0
+        end
+        i = i + 1
+      end
+      if eq == 1
+        kc_st[0] = p + 1
+        return 0
+      end
+    end
+    return kc_fail(kl_tok_line[p], 1)
+  end
+  return kc_fail(kl_tok_line[p], 1)
+end
+
 fn kc_unescape_to_ro(str_tok)
   ro_start = ke_meta[1]
   off = kl_tok_off[str_tok] + 1
@@ -997,6 +1045,17 @@ fn kc_parse_one_stmt()
         if kind == 0
           return kc_fail(line, 1)
         end
+        qp = kc_peek()
+        if qp >= 0
+          if kl_tok_kind[qp] == 7
+            # name: i64/s4 <- @in/@0/@giris
+            kc_st[0] = qp + 1
+            if kc_read_in_chan() < 0
+              return 0 - 1
+            end
+            return kc_new_stmt(8, 0, p, kind, 0, 0)
+          end
+        end
         if kc_match_sym(61) == 0
           return kc_fail(kc_cur_line(), 1)
         end
@@ -1526,6 +1585,99 @@ fn kc_emit_stmt(si)
     ke_b(l_top)
     ke_lbl_def(l_done)
     kc_st[16] = saved_nvars
+    return 0
+  elif k == 8
+    # READ_STDIN: name: i64/s4 <- @in/@0 (exit 9 on empty/invalid/overflow; exit 8 if s4 out of -7..7)
+    kc_st[12] = 1
+    sc_off = (kc_st[9] + 7) & (0 - 8)
+    kc_st[9] = sc_off + 32
+    vi = kc_add_var(ks_a[si], ks_b[si])
+    if vi < 0
+      return 0 - 1
+    end
+    l_skip = ke_new_lbl()
+    l_ws = ke_new_lbl()
+    l_neg = ke_new_lbl()
+    l_plus = ke_new_lbl()
+    l_after = ke_new_lbl()
+    l_dig = ke_new_lbl()
+    l_done = ke_new_lbl()
+    l_ok = ke_new_lbl()
+    ke_load_u64(0, 0)
+    ke_add_imm_any(1, 20, sc_off, 15)
+    ke_load_u64(2, 32)
+    ke_load_u64(8, 63)
+    ke_e(ja_svc(0))
+    ke_e(ja_cmp_i(0, 0))
+    ke_bcond(13, kc_st[15])
+    ke_add_imm_any(10, 20, sc_off, 15)
+    ke_e(ja_add_r(11, 10, 0))
+    ke_load_u64(12, 0)
+    ke_load_u64(13, 0)
+    ke_load_u64(14, 0)
+    ke_lbl_def(l_skip)
+    ke_e(ja_cmp_r(10, 11))
+    ke_bcond(10, kc_st[15])
+    ke_e(ja_ldrb_r(9, 10, 31))
+    ke_e(ja_cmp_i(9, 32))
+    ke_bcond(0, l_ws)
+    ke_e(ja_cmp_i(9, 9))
+    ke_bcond(0, l_ws)
+    ke_e(ja_cmp_i(9, 10))
+    ke_bcond(0, l_ws)
+    ke_e(ja_cmp_i(9, 13))
+    ke_bcond(0, l_ws)
+    ke_b(l_neg)
+    ke_lbl_def(l_ws)
+    ke_e(ja_add_i(10, 10, 1))
+    ke_b(l_skip)
+    ke_lbl_def(l_neg)
+    ke_e(ja_cmp_i(9, 45))
+    ke_bcond(1, l_plus)
+    ke_load_u64(12, 1)
+    ke_e(ja_add_i(10, 10, 1))
+    ke_b(l_after)
+    ke_lbl_def(l_plus)
+    ke_e(ja_cmp_i(9, 43))
+    ke_bcond(1, l_after)
+    ke_e(ja_add_i(10, 10, 1))
+    ke_lbl_def(l_after)
+    ke_lbl_def(l_dig)
+    ke_e(ja_cmp_r(10, 11))
+    ke_bcond(10, l_done)
+    ke_e(ja_ldrb_r(9, 10, 31))
+    ke_e(ja_sub_i(9, 9, 48))
+    ke_e(ja_cmp_i(9, 9))
+    ke_bcond(8, l_done)
+    # Overflow guard: limit = INT64_MAX + neg; if acc > (limit - d)/10 -> exit(9)
+    ke_load_u64(15, 0x7FFFFFFFFFFFFFFF)
+    ke_e(ja_add_r(15, 15, 12))
+    ke_e(ja_sub_r(15, 15, 9))
+    ke_load_u64(16, 10)
+    ke_e(ja_udiv(15, 15, 16))
+    ke_e(ja_cmp_r(13, 15))
+    ke_bcond(8, kc_st[15])
+    ke_e(ja_mul(13, 13, 16))
+    ke_e(ja_add_r(13, 13, 9))
+    ke_load_u64(14, 1)
+    ke_e(ja_add_i(10, 10, 1))
+    ke_b(l_dig)
+    ke_lbl_def(l_done)
+    ke_cbz(14, kc_st[15])
+    ke_e(ja_mov(0, 13))
+    ke_cbz(12, l_ok)
+    ke_e(ja_sub_r(0, 31, 0))
+    ke_lbl_def(l_ok)
+    if ks_b[si] == 1
+      kc_st[11] = 1
+      ke_load_i64(9, 0 - 7)
+      ke_e(ja_cmp_r(0, 9))
+      ke_bcond(11, kc_st[14])
+      ke_load_i64(9, 7)
+      ke_e(ja_cmp_r(0, 9))
+      ke_bcond(12, kc_st[14])
+    end
+    kc_store_slot(0, kv_slot[vi])
     return 0
   elif k == 7
     # BIND_VEC: register s4[N] vector living in .rodata at offset ks_b[si], length ks_c[si]

@@ -83,6 +83,46 @@ if dsz <= 0
   ok = 0
 end
 
+# 9. Valid @in stdin + postfix 3-pole match
+str_put(kl_src, 0, "x: i64 <- @in\nx ?\n  + : \"p\\n\"\n  0 : \"z\\n\"\n  - : \"n\\n\"\n-> @out\n")
+str_put(ke_path, 0, "/tmp/tk_stdin.elf")
+ssz = kc_compile(62, 17)
+if ssz <= 0
+  print("FAIL tk stdin compile")
+  print(kc_st[25])
+  ok = 0
+end
+
+# 10. Reject output to @in (err_code 1)
+str_put(kl_src, 0, "\"hi\" -> @in\n")
+if kc_compile(12, 17) >= 0
+  print("FAIL tk str->@in accepted")
+  ok = 0
+elif kc_st[25] != 1
+  print("FAIL tk str->@in code")
+  ok = 0
+end
+
+# 11. Reject read from @out (err_code 1)
+str_put(kl_src, 0, "x: i64 <- @out\n")
+if kc_compile(15, 17) >= 0
+  print("FAIL tk read @out accepted")
+  ok = 0
+elif kc_st[25] != 1
+  print("FAIL tk read @out code")
+  ok = 0
+end
+
+# 12. Valid s4 <- @in compile
+str_put(kl_src, 0, "x: s4 <- @in\nx -> @out\n")
+str_put(ke_path, 0, "/tmp/tk_s4_in.elf")
+s4sz = kc_compile(23, 17)
+if s4sz <= 0
+  print("FAIL tk s4<-@in compile")
+  print(kc_st[25])
+  ok = 0
+end
+
 if ok == 1
   print("TEST KUTUPC ALL PASSED")
 else

@@ -1,13 +1,13 @@
 # selfhost/kutup/kutup_lsp.jy — Pure-Jytron static security/syntax diagnostic scanner (kutup-lsp core)
 # Replaces kutup/kutup_lsp.c diagnostic engine (zero shell, zero eval, zero C).
-# Scans kl_src[0..slen-1]:
+# Scans klsp_src[0..slen-1]:
 #   code 1 = "print(" used instead of -> ekran / -> @1
 #   code 2 = "eval" forbidden in Kutup capability model
 #   code 3 = "NULL" forbidden in Kutup; use explicit exhaustive match
 #   code 0 = clean (no diagnostics)
 # Writes diagnostic line (0-based) into kl_res[0], code into kl_res[1].
 
-pack8 kl_src[65536]
+pack8 klsp_src[65536]
 array kl_res[4]
 
 fn kl_is_alnum(c)
@@ -41,14 +41,14 @@ fn kl_check_text(slen)
     while scan == 1
       if le >= slen
         scan = 0
-      elif u8_read(kl_src, le) == 10
+      elif u8_read(klsp_src, le) == 10
         scan = 0
       else
         le = le + 1
       end
     end
     if p + 6 <= le
-      if str_eq(kl_src, p, 6, "print(") == 1
+      if str_eq(klsp_src, p, 6, "print(") == 1
         kl_res[0] = ln - 1
         kl_res[1] = 1
         return 1
@@ -59,15 +59,15 @@ fn kl_check_text(slen)
       if q + 4 <= le
         next_c = 0
         if q + 4 < le
-          next_c = u8_read(kl_src, q + 4)
+          next_c = u8_read(klsp_src, q + 4)
         end
         if kl_is_alnum(next_c) == 0
-          if str_eq(kl_src, q, 4, "eval") == 1
+          if str_eq(klsp_src, q, 4, "eval") == 1
             kl_res[0] = ln - 1
             kl_res[1] = 2
             return 2
           end
-          if str_eq(kl_src, q, 4, "NULL") == 1
+          if str_eq(klsp_src, q, 4, "NULL") == 1
             kl_res[0] = ln - 1
             kl_res[1] = 3
             return 3

@@ -32,7 +32,10 @@ Hedef: Repodaki **tüm** dış dil kodunu (`83.748` satır `.c` / `.h` / `.py` /
   - `stage3.elf`: `773,808 B`, `sha256=cb16f6f074c259b19cbccba2d73675fa6785fb6227b944c0e6d35c4d4a8c101d` (`541,238,312` steps, S1→S2'den `%18.4` daha az komut!)
   - **`cmp -s stage2.elf stage3.elf` → EXIT 0 (`FIXED-POINT PASS`)**
 - [x] **`bootstrap_selfhost` `[VERIFY stage2.elf]` 6/6 ALL PASSED** (`hello`, `functions`, `arrays`, `comments_bits`, `all_arrays`, `sys_io`) + **7 ek saf-Jytron testi OK** (`test_sha256`, `test_models`, `test_kutup_math`, `kutup_fmt` byte-exact!).
-- [ ] Gerçek ARM64 `bq-uni-termux` üzerinde `stage2.elf` ve `VQ2D-K16` donanım hız testi (`NEON/SDOT`).
+- [x] **`stage2.elf` geniş kapsamlı sıfır-C derleme doğrulaması (25+ ELF64):** `gguf2jtq2.jy` (`283,129 B`, `usage` emu PASS `23.76M` steps), `export_bench.jy` (`131,135 B`, emu PASS `4214784`/`3512392`/`166`), `jy_test.jy` (`493,117 B`), `cli.jy` (`58,507 B`, `check-name` `SAFE`), `jy_install.jy` (`37,127 B`), `kutupc.jy` (`233,639 B` → `dot_s4.elf` & `fact.elf` triple zero-C PASS), `vq2d.jy` (`126,977 B`), `selftest_vq2d.jy` (`151,704 B`), `jytron_vm.jy` (`45,057 B`, `rc=0`), `test_kutup_lsp.jy` (`12,537 B`, `PASS`), `jytron_dispatch` (`20,632 B`), `kutup_types` (`8,193 B`), `kutup_arm64_sdot` (`12,289 B`), `packb_audit` (`12,289 B`).
+- [x] **Duplike sembol temizliği (`stage2.elf` `fail(923)` yakaladı, C sessizce yutuyordu!):** `selfhost/cli.jy` + `selfhost/jy_test.jy` duplike `pack8 mdl_q[256]` kaldırıldı; `selfhost/kutup/kutup_lsp.jy` `kl_src` → `klsp_src` ayrıldı (`selfhost/`+`lib/` `56` dosyada `0` duplike `array`/`pack8`/`fn`).
+- [ ] `native/jytronc.h`'deki `16` eski `.jyt` graph opcode'u (`quality`, `lossless`/`fast`, `read_bin_sha`, `embed8`, `rmsnorm`, `rmsnorm_e`, `quant8`, `lin8`, `rope`, `kv_write`, `gqa`, `silu_mul`, `softmax`, `add_f`, `topk_f`) → `selfhost/jytronc.jy` v2.5 + yeniden `S0->S1->S2==S3` doğrulaması.
+- [ ] Gerçek ARM64 `bq-uni-termux` üzerinde `stage2.elf` ve `VQ2D-K16` donanım hız testi (`NEON/SDOT`; repo private olduğundan cihaz doğrudan `git pull` yapamıyor).
 
 ### Faz 2 — Saf Jytron `jquant` (`selfhost/jquant/*.jy`) **[ÇEKİRDEK TAMAMLANDI — 22/22 SHA-256 EXACT]**
 - [x] `selfhost/jquant/vq2d.jy` (1,127 satır): VQ2D-K16 codebook, Lloyd/k-means, auto-clip + Huber `4.0f`, sparse ESC FP16 outlier encoder.
@@ -71,8 +74,8 @@ Hedef: Repodaki **tüm** dış dil kodunu (`83.748` satır `.c` / `.h` / `.py` /
 - [x] `selfhost/kutup/kutup_arm64_sdot.jy`: **16/16** AArch64 NEON/FP32/SHA-256 Crypto encoder (**SHA-256 exact** vs `native/jyasm.h`, `63af6a62f26893ad...`, `S2`: `12,289 B`).
 - [x] `selfhost/kutup/kutup_lex.jy`: Kutup `.ktp` tokenizer (`kutupc.c` kurallarıyla birebir; `30/30` repo `.ktp` dosyasında **`37,581/37,581` token-by-token exact**, `S2`: `28,673 B`, emu PASS).
 - [x] `selfhost/kutup/kutup_elf.jy`: Saf Jytron W^X AArch64 ELF64 assembler & writer (`PT_LOAD PF_R|PF_X` + page-aligned `PF_R`, 0 libc, 0 RWX, `INT64_MIN` güvenli `ke_load_i64`, `chmod_exec`, `S2`: `57,345 B`).
-- [x] `selfhost/kutup/kutupc.jy` (v2): Saf Jytron Kutup -> AArch64 W^X ELF64 derleyicisi (`286,887 B` ELF, `test_kutupc.elf` PASS). **6/6** gerçek `.ktp` örneği (`hello`, `hello_sealed`, `loop_sum` `428 B`, `pole` branchless `CSEL` `4,112 B`, `fact` recursive `BL/RET` `520 B`, **`dot_s4` `s4[16]` + `(w * x) -> sum` + postfix 3-pole `-> @out` `4,144 B` `-131\nzit\n`**) C `kutup/kutupc` ile **exact parity** + `s4=-8`/uzunluk uyuşmazlığı reddi.
-- [ ] `kutupc.jy` v3: `@in`/`@0`, `canvas`/PNG/WAV, `http`/Wayland, `seccomp` sandbox, `kutupc_self.ktp`, x86_64/WASM32 backend'leri.
+- [x] `selfhost/kutup/kutupc.jy` (v3): Saf Jytron Kutup -> AArch64 W^X ELF64 derleyicisi (`299,185 B` ELF, `test_kutupc.elf` `12/12` PASS). **7/29** gerçek `.ktp` örneği (`hello`, `hello_sealed`, `loop_sum` `428 B`, `pole` branchless `CSEL` `4,112 B`, `fact` recursive `BL/RET` `520 B`, `dot_s4` `s4[16]` + `(w * x) -> sum` + postfix 3-pole `-> @out` `4,144 B` `-131\nzit\n`, **`stdin_pole` `@in`/`@0`/`@giris` `4,117 B` `13/13` EXACT vs C** incl. `INT64_MAX`/`INT64_MIN`/overflow/invalid) + `s4 <- @in` runtime `exit 8` + `5/5` negatif kanal reddi.
+- [ ] `kutupc.jy` v4: kalan `22/29` `.ktp` örneği (`canvas`/PNG/WAV, `http`/Wayland, `seccomp` sandbox, `kutupc_self.ktp`, x86_64/WASM32 backend'leri).
 
 ### Faz 6 — Saf Jytron Test Koşucusu & Paketleyici (`selfhost/jy_test.jy`, `selfhost/jy_install.jy`) **[ÇEKİRDEK TAMAMLANDI]**
 - [x] `selfhost/jy_test.jy`: Birleşik sıfır-Python/sıfır-C test suite (`595,517 B` ELF, **`22/22 PASSED, 0 FAILED`**).
