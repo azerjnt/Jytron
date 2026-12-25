@@ -266,6 +266,135 @@ elif vm_out[0] != 0x8000000000000000
   ok = 0
 end
 
+# 13. MEM_STORE_I64 / MEM_LOAD_I64 little-endian roundtrip incl. negative value
+vm_reset()
+vm_emit(1, 16)
+vm_emit(1, 0 - 123456789012345)
+vm_emit(43, 8)
+vm_emit(1, 16)
+vm_emit(42, 8)
+vm_emit(16, 0)
+vm_emit(0, 0)
+if vm_run(100) != 0
+  print("FAIL mem_i64 rc")
+  ok = 0
+elif vm_out[0] != (0 - 123456789012345)
+  print("FAIL mem_i64 val")
+  ok = 0
+end
+
+# 14. Overlapping MEM_COPY (dst > src), MEM_FILL, MEM_CMP
+str_put(vm_mem, 100, "ABCDEF")
+vm_reset()
+vm_emit(1, 102)
+vm_emit(1, 100)
+vm_emit(1, 4)
+vm_emit(44, 0)
+# Expect vm_mem[100..105] == "ABABCD"
+vm_emit(1, 100)
+vm_emit(1, 102)
+vm_emit(1, 2)
+vm_emit(46, 0)
+vm_emit(16, 0)
+vm_emit(1, 200)
+vm_emit(1, 0x5A)
+vm_emit(1, 5)
+vm_emit(45, 0)
+vm_emit(1, 204)
+vm_emit(26, 0)
+vm_emit(16, 0)
+vm_emit(0, 0)
+if vm_run(200) != 0
+  print("FAIL mem copy/fill/cmp rc")
+  ok = 0
+elif vm_out[0] != 1
+  print("FAIL mem_cmp eq")
+  ok = 0
+elif vm_out[1] != 0x5A
+  print("FAIL mem_fill")
+  ok = 0
+elif u8_read(vm_mem, 105) != 68
+  print("FAIL memmove overlap tail")
+  ok = 0
+end
+
+# 15. MEM_CRC32("123456789") == 0xCBF43926 (IEEE 802.3 standard vector)
+str_put(vm_mem, 300, "123456789")
+vm_reset()
+vm_emit(1, 300)
+vm_emit(1, 9)
+vm_emit(47, 0)
+vm_emit(16, 0)
+vm_emit(0, 0)
+if vm_run(200) != 0
+  print("FAIL crc32 rc")
+  ok = 0
+elif vm_out[0] != 0xCBF43926
+  print("FAIL crc32 val")
+  print(vm_out[0])
+  ok = 0
+end
+
+# 16. BIT_CLZ, BIT_POPCNT, MEM_FIND_BYTE (hit + miss)
+vm_reset()
+vm_emit(1, 0)
+vm_emit(48, 0)
+vm_emit(16, 0)
+vm_emit(1, 1)
+vm_emit(48, 0)
+vm_emit(16, 0)
+vm_emit(1, 0 - 1)
+vm_emit(48, 0)
+vm_emit(16, 0)
+vm_emit(1, 0x0F0F0F0F)
+vm_emit(49, 0)
+vm_emit(16, 0)
+vm_emit(1, 300)
+vm_emit(1, 9)
+vm_emit(1, 53)
+vm_emit(50, 0)
+vm_emit(16, 0)
+vm_emit(1, 300)
+vm_emit(1, 9)
+vm_emit(1, 90)
+vm_emit(50, 0)
+vm_emit(16, 0)
+vm_emit(0, 0)
+if vm_run(200) != 0
+  print("FAIL bit/find rc")
+  ok = 0
+elif vm_out[0] != 64
+  print("FAIL clz(0)")
+  ok = 0
+elif vm_out[1] != 63
+  print("FAIL clz(1)")
+  ok = 0
+elif vm_out[2] != 0
+  print("FAIL clz(-1)")
+  ok = 0
+elif vm_out[3] != 16
+  print("FAIL popcnt")
+  ok = 0
+elif vm_out[4] != 4
+  print("FAIL find hit")
+  ok = 0
+elif vm_out[5] != (0 - 1)
+  print("FAIL find miss")
+  ok = 0
+end
+
+# 17. MEM_COPY overflow guard (n = INT64_MAX) must trap status 2
+vm_reset()
+vm_emit(1, 0)
+vm_emit(1, 1)
+vm_emit(1, 0x7FFFFFFFFFFFFFFF)
+vm_emit(44, 0)
+vm_emit(0, 0)
+if vm_run(100) != 2
+  print("FAIL mem_copy overflow trap")
+  ok = 0
+end
+
 if ok == 1
   print("TEST JYTRON VM ALL PASSED")
 else

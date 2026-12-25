@@ -148,3 +148,51 @@ end
 fn ja_ret()
   return 0xD65F03C0
 end
+
+fn ja_fadd_d(d, n, m)
+  return (0x1E602800 | ((m & 31) << 16) | ((n & 31) << 5) | (d & 31)) & 0xFFFFFFFF
+end
+
+fn ja_fsub_d(d, n, m)
+  return (0x1E603800 | ((m & 31) << 16) | ((n & 31) << 5) | (d & 31)) & 0xFFFFFFFF
+end
+
+fn ja_fmul_d(d, n, m)
+  return (0x1E600800 | ((m & 31) << 16) | ((n & 31) << 5) | (d & 31)) & 0xFFFFFFFF
+end
+
+fn ja_fdiv_d(d, n, m)
+  return (0x1E601800 | ((m & 31) << 16) | ((n & 31) << 5) | (d & 31)) & 0xFFFFFFFF
+end
+
+fn ja_fneg_d(d, n)
+  return (0x1E614000 | ((n & 31) << 5) | (d & 31)) & 0xFFFFFFFF
+end
+
+fn ja_fabs_d(d, n)
+  return (0x1E60C000 | ((n & 31) << 5) | (d & 31)) & 0xFFFFFFFF
+end
+
+fn ja_fmov_dx(d, n)
+  return (0x9E670000 | ((n & 31) << 5) | (d & 31)) & 0xFFFFFFFF
+end
+
+fn ja_fmov_xd(d, n)
+  return (0x9E660000 | ((n & 31) << 5) | (d & 31)) & 0xFFFFFFFF
+end
+
+fn ja_scvtf_dx(d, n)
+  return (0x9E620000 | ((n & 31) << 5) | (d & 31)) & 0xFFFFFFFF
+end
+
+fn ja_fcvtzs_xd(d, n)
+  return (0x9E780000 | ((n & 31) << 5) | (d & 31)) & 0xFFFFFFFF
+end
+
+fn ja_fsqrt_d(d, n)
+  return (0x1E61C000 | ((n & 31) << 5) | (d & 31)) & 0xFFFFFFFF
+end
+
+fn ja_fcmp_d(n, m)
+  return (0x1E602000 | ((m & 31) << 16) | ((n & 31) << 5)) & 0xFFFFFFFF
+end
