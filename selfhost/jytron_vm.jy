@@ -12,6 +12,17 @@
 #   45=MEM_FILL (dst,val,n), 46=MEM_CMP (a,b,n -> 1 eq / 0 ne),
 #   47=MEM_CRC32 (off,n -> u32), 48=BIT_CLZ, 49=BIT_POPCNT,
 #   50=MEM_FIND_BYTE (off,n,byte -> idx or -1)
+#   51=STR_LEN (off,max -> bytes before NUL), 52=STR_EQ (a,b,n),
+#   53=STR_COPY (dst,src,n), 54=STR_FIND (off,n,needle_off,needle_n),
+#   55=FILE_OPEN (path_off,path_len), 56=FILE_OPEN_WR (path_off,path_len),
+#   57=FILE_READ_AT (fd,dst_off,file_off,n), 58=FILE_WRITE_AT (fd,src_off,file_off,n),
+#   59=FILE_SIZE (fd), 60=FILE_CLOSE (fd),
+#   61=READ_FILE (path_off,path_len,dst_off,max_n),
+#   62=WRITE_FILE (path_off,path_len,src_off,n),
+#   63=SUM_I64 (heap_base,n), 64=DOT_I64 (a_base,b_base,n)
+#   String/file offsets address vm_mem.  File errors return -1; invalid
+#   bytecode offsets/lengths trap with status 2.  SUM_I64/DOT_I64 are the
+#   integer counterparts of the native sum/dot builtins (no implicit f64 tag).
 #   (F64 values are stored directly as IEEE-754 bit patterns on vm_stack via PUSH f64_bits(x)!)
 
 array vm_code[16384]
@@ -21,6 +32,10 @@ array vm_rstack[1024]
 array vm_globals[1024]
 array vm_heap[16384]
 pack8 vm_mem[16384]
+# Scratch storage for file syscalls.  vm_mem remains the bytecode-visible
+# address space; vm_path/vm_io are not accessible to bytecode programs.
+pack8 vm_path[4096]
+pack8 vm_io[16384]
 array vm_out[4096]
 array vm_meta[8]
 # vm_meta: [0]=code_len, [1]=sp, [2]=rsp, [3]=out_len, [4]=steps, [5]=status (0=ok, 1=div0, 2=overflow, 3=bad_op)
@@ -151,6 +166,433 @@ fn vm_f64_sqrt_bits(xbits)
     e_out = e_out + 1
   end
   return (e_out << 52) | (q & 0x000FFFFFFFFFFFFF)
+end
+
+# --- Phase 3 standard operations -----------------------------------------
+# All ranges use subtraction-based bounds checks so negative and INT64_MAX
+# lengths cannot wrap into an apparently valid range.
+fn vm_std_range(off, n, cap)
+  if off < 0
+    return 0
+  end
+  if n < 0
+    return 0
+  end
+  if n > cap
+    return 0
+  end
+  if off > cap - n
+    return 0
+  end
+  return 1
+end
+
+fn vm_std_str_len(off, n)
+  i = 0
+  while i < n
+    if (u8_read(vm_mem, off + i) & 255) == 0
+      return i
+    end
+    i = i + 1
+  end
+  return n
+end
+
+fn vm_std_str_eq(a, b, n)
+  i = 0
+  while i < n
+    if (u8_read(vm_mem, a + i) & 255) != (u8_read(vm_mem, b + i) & 255)
+      return 0
+    end
+    i = i + 1
+  end
+  return 1
+end
+
+fn vm_std_copy(dst, src, n)
+  # memmove semantics, including overlapping string copies.
+  if dst <= src
+    i = 0
+    while i < n
+      u8_write(vm_mem, dst + i, u8_read(vm_mem, src + i))
+      i = i + 1
+    end
+  else
+    i = n - 1
+    while i >= 0
+      u8_write(vm_mem, dst + i, u8_read(vm_mem, src + i))
+      i = i - 1
+    end
+  end
+  return n
+end
+
+fn vm_std_str_find(off, n, needle_off, needle_n)
+  if needle_n == 0
+    return 0
+  end
+  if needle_n > n
+    return 0 - 1
+  end
+  i = 0
+  while i <= n - needle_n
+    j = 0
+    match = 1
+    while j < needle_n
+      if (u8_read(vm_mem, off + i + j) & 255) != (u8_read(vm_mem, needle_off + j) & 255)
+        match = 0
+        j = needle_n
+      else
+        j = j + 1
+      end
+    end
+    if match == 1
+      return i
+    end
+    i = i + 1
+  end
+  return 0 - 1
+end
+
+# Copy a length-delimited path into the private, NUL-terminated path buffer.
+# The caller has already checked off/n and n <= 4095.
+fn vm_std_path(off, n)
+  i = 0
+  while i < n
+    u8_write(vm_path, i, u8_read(vm_mem, off + i))
+    i = i + 1
+  end
+  u8_write(vm_path, n, 0)
+  return n
+end
+
+fn vm_std_read_at(fd, dst, off, n)
+  if fd < 0
+    return 0 - 1
+  end
+  got = file_read_at(vm_io, fd, off, n)
+  if got < 0
+    return 0 - 1
+  end
+  if got > n
+    return 0 - 1
+  end
+  i = 0
+  while i < got
+    u8_write(vm_mem, dst + i, u8_read(vm_io, i))
+    i = i + 1
+  end
+  return got
+end
+
+fn vm_std_write_at(fd, src, off, n)
+  if fd < 0
+    return 0 - 1
+  end
+  i = 0
+  while i < n
+    u8_write(vm_io, i, u8_read(vm_mem, src + i))
+    i = i + 1
+  end
+  return file_write_at(vm_io, fd, off, n)
+end
+
+fn vm_std_read_file(path_off, path_n, dst, max_n)
+  vm_std_path(path_off, path_n)
+  got = read_file(vm_path, vm_io, path_n, max_n)
+  if got < 0
+    return 0 - 1
+  end
+  if got > max_n
+    return 0 - 1
+  end
+  i = 0
+  while i < got
+    u8_write(vm_mem, dst + i, u8_read(vm_io, i))
+    i = i + 1
+  end
+  return got
+end
+
+fn vm_std_write_file(path_off, path_n, src, n)
+  vm_std_path(path_off, path_n)
+  i = 0
+  while i < n
+    u8_write(vm_io, i, u8_read(vm_mem, src + i))
+    i = i + 1
+  end
+  return write_file(vm_path, vm_io, path_n, n)
+end
+
+fn vm_std_sum_i64(base, n)
+  acc = 0
+  i = 0
+  while i < n
+    acc = acc + vm_heap[base + i]
+    i = i + 1
+  end
+  return acc
+end
+
+fn vm_std_dot_i64(a, b, n)
+  acc = 0
+  i = 0
+  while i < n
+    acc = acc + vm_heap[a + i] * vm_heap[b + i]
+    i = i + 1
+  end
+  return acc
+end
+
+# Execute opcodes 51..64 outside the main dispatch loop.  Keeping the ABI in
+# one function makes the stack order explicit and avoids changing the existing
+# numeric/memory opcode behavior.
+fn vm_std_exec(op)
+  if op == 51
+    n = vm_pop()
+    off = vm_pop()
+    if vm_meta[5] != 0
+      return 2
+    end
+    if vm_std_range(off, n, 16384) == 0
+      vm_meta[5] = 2
+      return 2
+    end
+    vm_push(vm_std_str_len(off, n))
+    return 0
+  end
+  if op == 52
+    n = vm_pop()
+    b = vm_pop()
+    a = vm_pop()
+    if vm_meta[5] != 0
+      return 2
+    end
+    if vm_std_range(a, n, 16384) == 0
+      vm_meta[5] = 2
+      return 2
+    end
+    if vm_std_range(b, n, 16384) == 0
+      vm_meta[5] = 2
+      return 2
+    end
+    vm_push(vm_std_str_eq(a, b, n))
+    return 0
+  end
+  if op == 53
+    n = vm_pop()
+    src = vm_pop()
+    dst = vm_pop()
+    if vm_meta[5] != 0
+      return 2
+    end
+    if vm_std_range(dst, n, 16384) == 0
+      vm_meta[5] = 2
+      return 2
+    end
+    if vm_std_range(src, n, 16384) == 0
+      vm_meta[5] = 2
+      return 2
+    end
+    vm_push(vm_std_copy(dst, src, n))
+    return 0
+  end
+  if op == 54
+    needle_n = vm_pop()
+    needle_off = vm_pop()
+    n = vm_pop()
+    off = vm_pop()
+    if vm_meta[5] != 0
+      return 2
+    end
+    if vm_std_range(off, n, 16384) == 0
+      vm_meta[5] = 2
+      return 2
+    end
+    if vm_std_range(needle_off, needle_n, 16384) == 0
+      vm_meta[5] = 2
+      return 2
+    end
+    vm_push(vm_std_str_find(off, n, needle_off, needle_n))
+    return 0
+  end
+  if op == 55
+    path_n = vm_pop()
+    path_off = vm_pop()
+    if vm_meta[5] != 0
+      return 2
+    end
+    if path_n > 4095
+      vm_meta[5] = 2
+      return 2
+    end
+    if vm_std_range(path_off, path_n, 16384) == 0
+      vm_meta[5] = 2
+      return 2
+    end
+    vm_std_path(path_off, path_n)
+    vm_push(file_open(vm_path, path_n))
+    return 0
+  end
+  if op == 56
+    path_n = vm_pop()
+    path_off = vm_pop()
+    if vm_meta[5] != 0
+      return 2
+    end
+    if path_n > 4095
+      vm_meta[5] = 2
+      return 2
+    end
+    if vm_std_range(path_off, path_n, 16384) == 0
+      vm_meta[5] = 2
+      return 2
+    end
+    vm_std_path(path_off, path_n)
+    vm_push(file_open_wr(vm_path, path_n))
+    return 0
+  end
+  if op == 57
+    n = vm_pop()
+    off = vm_pop()
+    dst = vm_pop()
+    fd = vm_pop()
+    if vm_meta[5] != 0
+      return 2
+    end
+    if off < 0
+      vm_meta[5] = 2
+      return 2
+    end
+    if vm_std_range(dst, n, 16384) == 0
+      vm_meta[5] = 2
+      return 2
+    end
+    vm_push(vm_std_read_at(fd, dst, off, n))
+    return 0
+  end
+  if op == 58
+    n = vm_pop()
+    off = vm_pop()
+    src = vm_pop()
+    fd = vm_pop()
+    if vm_meta[5] != 0
+      return 2
+    end
+    if off < 0
+      vm_meta[5] = 2
+      return 2
+    end
+    if vm_std_range(src, n, 16384) == 0
+      vm_meta[5] = 2
+      return 2
+    end
+    vm_push(vm_std_write_at(fd, src, off, n))
+    return 0
+  end
+  if op == 59
+    fd = vm_pop()
+    if vm_meta[5] != 0
+      return 2
+    end
+    if fd < 0
+      vm_push(0 - 1)
+    else
+      vm_push(file_size(fd))
+    end
+    return 0
+  end
+  if op == 60
+    fd = vm_pop()
+    if vm_meta[5] != 0
+      return 2
+    end
+    if fd < 0
+      vm_push(0 - 1)
+    else
+      vm_push(file_close(fd))
+    end
+    return 0
+  end
+  if op == 61
+    max_n = vm_pop()
+    dst = vm_pop()
+    path_n = vm_pop()
+    path_off = vm_pop()
+    if vm_meta[5] != 0
+      return 2
+    end
+    if path_n > 4095
+      vm_meta[5] = 2
+      return 2
+    end
+    if vm_std_range(path_off, path_n, 16384) == 0
+      vm_meta[5] = 2
+      return 2
+    end
+    if vm_std_range(dst, max_n, 16384) == 0
+      vm_meta[5] = 2
+      return 2
+    end
+    vm_push(vm_std_read_file(path_off, path_n, dst, max_n))
+    return 0
+  end
+  if op == 62
+    n = vm_pop()
+    src = vm_pop()
+    path_n = vm_pop()
+    path_off = vm_pop()
+    if vm_meta[5] != 0
+      return 2
+    end
+    if path_n > 4095
+      vm_meta[5] = 2
+      return 2
+    end
+    if vm_std_range(path_off, path_n, 16384) == 0
+      vm_meta[5] = 2
+      return 2
+    end
+    if vm_std_range(src, n, 16384) == 0
+      vm_meta[5] = 2
+      return 2
+    end
+    vm_push(vm_std_write_file(path_off, path_n, src, n))
+    return 0
+  end
+  if op == 63
+    n = vm_pop()
+    base = vm_pop()
+    if vm_meta[5] != 0
+      return 2
+    end
+    if vm_std_range(base, n, 16384) == 0
+      vm_meta[5] = 2
+      return 2
+    end
+    vm_push(vm_std_sum_i64(base, n))
+    return 0
+  end
+  if op == 64
+    n = vm_pop()
+    b = vm_pop()
+    a = vm_pop()
+    if vm_meta[5] != 0
+      return 2
+    end
+    if vm_std_range(a, n, 16384) == 0
+      vm_meta[5] = 2
+      return 2
+    end
+    if vm_std_range(b, n, 16384) == 0
+      vm_meta[5] = 2
+      return 2
+    end
+    vm_push(vm_std_dot_i64(a, b, n))
+    return 0
+  end
+  vm_meta[5] = 3
+  return 3
 end
 
 fn vm_run(max_steps)
@@ -492,10 +934,13 @@ fn vm_run(max_steps)
       if fx != fx
         vm_meta[5] = 1
         return 1
-      elif fx >= 9223372036854775808.0
+      # Use exact IEEE-754 bit patterns for the i64 limits.  The self-host
+      # lexer accumulates large decimal integer parts in i64 before converting
+      # to f64, so 9223372036854775808.0 would overflow there.
+      elif fx >= bits_f64(0x43E0000000000000)
         vm_meta[5] = 1
         return 1
-      elif fx < (0.0 - 9223372036854775808.0)
+      elif fx < (0.0 - bits_f64(0x43E0000000000000))
         vm_meta[5] = 1
         return 1
       end
@@ -743,6 +1188,8 @@ fn vm_run(max_steps)
         end
       end
       vm_push(found)
+    elif op >= 51
+      vm_std_exec(op)
     else
       vm_meta[5] = 3
       return 3

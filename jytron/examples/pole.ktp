@@ -1,0 +1,16 @@
+// Simetrik s4 (-7..+7, -8 yasak) + kapsayici 3 jytronlu karar (- / 0 / +).
+sinyal: s4 = +3
+
+// 1. Deyim formu: 0 durumunda sifir islem (zero-skip)
+sinyal ?
+  + : "pozitif\n" -> @1
+  0 : _
+  - : "negatif\n" -> @1
+
+// 2. Dallanmasiz deger formu (ARM64 CSEL)
+kod = sinyal ?
+  + : 1
+  0 : 0
+  - : -1
+
+kod -> @1

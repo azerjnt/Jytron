@@ -29,8 +29,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tests"))
 import run_arm64_emu  # type: ignore
 
-JYTRONC = str(ROOT / "native" / "jytronc_bin")
-JYTRON_JYT = str(ROOT / "kutup" / "jytron-jyt")
+JYTRONC = str(ROOT / "native" / "jytronc")
+JYTRON_JYT = str(ROOT / "jytron" / "jytron-jyt")
 
 
 def compile_jyt(src: str, td: str, name: str = "p.jyt", extra: list[str] | None = None,

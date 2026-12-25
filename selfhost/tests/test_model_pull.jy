@@ -1,0 +1,14 @@
+include "../sha256.jy"
+include "../models.jy"
+include "../model_manager.jy"
+mm_n = str_put(mm_spec, 0, "http://127.0.0.1:18765/test.gguf")
+mm_meta[13] = mm_n
+mm_meta[14] = 0
+mm_meta[19] = 1
+mm_rc = mm_pull()
+print(mm_rc)
+fd = file_open(mm_path, mm_meta[8])
+print(fd >= 0)
+if fd >= 0
+  file_close(fd)
+end

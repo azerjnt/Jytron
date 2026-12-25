@@ -1,9 +1,0 @@
-// Kutup v2.1.0: persistent clone/futex 4-worker NEON SDOT.4s pool benchmark
-[cap: cpu 4, file("w.s4"), arena 32768B, @1 64B]
-w: s4[4096] <- file[0..2048]
-state acc: i64 = 0
-0..1000 | r ->
-  s = (w * w) -> sum
-  na = acc + s
-  na -> acc
-acc -> @1

@@ -1,6 +1,0 @@
-// Kutup v2.1.0: WebGPU WGSL fragment shader target (--target wgsl)
-[cap: gpu]
-img: canvas[64, 64]
-0..64 | y ->
-  0..64 | x ->
-    (x, y, x * 4, y * 4, 160) -> img

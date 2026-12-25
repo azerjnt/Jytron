@@ -2,7 +2,7 @@
 
 > Version: `jytronc 20.0.0` (core toolchain `2.2.0`) · Status: Unified release (2026-12-23)
 
-Jytron v20 unifies Kütüp's capability-sealed streaming syntax (`.jyt`) and zero-libc W^X compiler into **Jytron**. Kütüp no longer continues as a separate language. Legacy `.jy` programs and `jytron-pack-b/jyc2.py` remain preserved unchanged for backwards compatibility until `.jyt` reaches parity across all legacy workloads.
+Jytron v20 unifies Jytron's capability-sealed streaming syntax (`.jyt`) and zero-libc W^X compiler into **Jytron**. Jytron no longer continues as a separate language. Legacy `.jy` programs and `jytron-pack-b/jyc2.py` remain preserved unchanged for backwards compatibility until `.jyt` reaches parity across all legacy workloads.
 
 ## 1. File Extensions & Unified Driver (`jytronc`)
 
@@ -11,7 +11,7 @@ Jytron v20 unifies Kütüp's capability-sealed streaming syntax (`.jyt`) and zer
 | `.jyt` (and `.ktp`) | `jytron-jyt` | Unified v20 streaming, capability-sealed, zero-libc native compiler (`arm64`, `x86_64`, `wasm32`, `wgsl`, `macho-arm64`, `spirv`, etc.) |
 | `.jy` or `-c` | `jytron` | Legacy Jytron C11 VM / AOT compiler (preserved unchanged) |
 
-`install.sh` builds and installs `jytron`, `jytron-jyt`, `jytronc`, `kutupc` (symlink → `jytron-jyt`), `kutup-fmt`, `kutup-lsp`, and `kutup-pkg` with **zero Python dependency** (verified in a clean environment with a failing decoy `python3`/`python` on `PATH`).
+`install.sh` builds and installs `jytron` (legacy runtime/AOT), `jytron-jyt` (streaming extra targets), the `jytronc` unified dispatcher, and `jytron-fmt`, `jytron-lsp`, `jytron-pkg` with **zero Python dependency** (verified in a clean environment with a failing decoy `python3`/`python` on `PATH`).
 
 ## 2. Core Syntax (`.jyt`)
 
@@ -23,7 +23,7 @@ Jytron v20 unifies Kütüp's capability-sealed streaming syntax (`.jyt`) and zer
 - **Buffers & SoA tables:** `bytes[N]`, `canvas[W, H]`, `audio[N]`, `table[N] { col: T }`, `shape` tagged unions.
 - **Byte-order & streaming I/O:** `(idx, val) -> buf`, `buf[idx]`, `b_get32(buf, off)`, `b_set32(buf, off, val)`, `buf.pread(path, off, len)`, `buf[0..len] -> @file(path)`.
 
-## 3. Ported v19 Integer-Dot & Batched Linear Kernels (`kutup/kutup_v19_sdot.h`)
+## 3. Ported v19 Integer-Dot & Batched Linear Kernels (`jytron/jytron_v19_sdot.h`)
 
 Zero-libc AArch64 NEON `SDOT.4s` kernels with runtime `AT_HWCAP_ASIMDDP` detection and overflow-safe ARMv8.0 `SMULL`/`SADDLP` fallback:
 
@@ -63,8 +63,8 @@ Zero-libc AArch64 NEON `SDOT.4s` kernels with runtime `AT_HWCAP_ASIMDDP` detecti
 ## 6. Release Gate & Test Suites
 
 - `tests_v20/run_v20_suite.py`: 10 positive `.jyt` tests + 18 negative `.jyt` tests (13 runtime + 5 compile-time) + 9 security/dispatch tests (`37/37`).
-- `tests/test_kutup.py`: full cross-backend test suite (`arm64`, `x86_64`, `wasm32`, `wgsl`, `spirv`, PNG/HTTP/SHA256/pool, `9/9`).
+- `tests/test_jytron_stream.py`: full streaming cross-backend test suite (`arm64`, `x86_64`, `wasm32`, `wgsl`, `spirv`, PNG/HTTP/SHA256/pool, `9/9`).
 - `manifests/claude_work_phone.sha256`: 410 phone `claude_work/` artifacts (`28,934,508 B`).
-- Self-hosting fixed point (`S2 == S3`): `selfhost/jytronc_self.jyt` (copy of `kutup/selfhost/kutupc_self.ktp`, `sha256=238c5293...`) and `selfhost/jytronc.jy` (`515,568 B`, `c2d4115d...`).
+- Self-hosting fixed point (`S2 == S3`): `selfhost/jytronc_self.jyt` (copy of `jytron/selfhost/jytron_jyt_self.ktp`, `sha256=238c5293...`) and `selfhost/jytronc.jy` (`515,568 B`, `c2d4115d...`).
 
 For legacy `.jy` internals see `LANG_ARCH.md`, `LANG_SPEC.md`, and `jytron-pack-b/SPEC.md` (read-only).

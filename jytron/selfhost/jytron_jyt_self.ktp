@@ -1,0 +1,5832 @@
+// Jytron Self-Hosting Compiler (jytronc_self.ktp) v8 — Dynamic RO_BASE 3-Stage Bootstrap
+// Written 100% in Jytron-Core (valid Jytron v2.1.0, zero Python, zero C, zero libc).
+// Uses native `when <expr> ->` guarded dispatch, `break` exit, and cp-sized dynamic RO_BASE.
+[cap: file("self_in.ktp"), out_file("self_out.elf"), arena 4194304B]
+
+src: bytes[131072] <- file[0..1]
+out: bytes[327680]
+ro: bytes[65536]
+tok: bytes[1048576]
+ir: bytes[786432]
+sym: bytes[32768]
+opstk: bytes[4096]
+lstk: bytes[4096]
+mstk: bytes[4096]
+plstk: bytes[4096]
+pmstk: bytes[8192]
+pwstk: bytes[4096]
+
+// Shared scratch
+state wtmp: i64 = 0
+state widx: i64 = 0
+state wb0: i64 = 0
+state wb1: i64 = 0
+state wb2: i64 = 0
+state wb3: i64 = 0
+state ridx: i64 = 0
+state sk: i64 = 0
+state f0: i64 = 0
+state f1: i64 = 0
+state f2: i64 = 0
+state f3: i64 = 0
+state f4: i64 = 0
+state f5: i64 = 0
+state f6: i64 = 0
+state g0: i64 = 0
+state g1: i64 = 0
+state g2: i64 = 0
+state g3: i64 = 0
+state g4: i64 = 0
+
+// Measure exact source length (early exit at NUL!)
+state src_len: i64 = 0
+0..131072 | si ->
+  when (1 - src[si]) ->
+    break
+  si + 1 -> src_len
+
+// Lexer state
+state pos: i64 = 0
+state tok_p: i64 = 0
+state ro_p: i64 = 1
+state lmode: i64 = 0
+state t_start: i64 = 0
+state t_lo: i64 = 0
+state t_hi: i64 = 0
+state ind_cnt: i64 = 0
+state str_ro: i64 = 0
+state str_ln: i64 = 0
+state ch: i64 = 0
+state nx: i64 = 0
+state adv: i64 = 0
+state e_en: i64 = 0
+state e_k: i64 = 0
+state e_a: i64 = 0
+state e_b: i64 = 0
+state e_c: i64 = 0
+state is_d: i64 = 0
+state is_a: i64 = 0
+state is_al: i64 = 0
+state esc_b: i64 = 0
+state ntok: i64 = 0
+state lmo: i64 = 0
+
+// ==============================================================================
+// PASS 0: Lexer (src[0..src_len] -> tok[0..tok_p], strings -> ro[0..ro_p])
+// ==============================================================================
+0..262144 | lxi ->
+  when (pos - src_len) ->
+    break
+  (pos - src_len) ?
+    - : 1 -> f0
+    0 : 0 -> f0
+    + : 0 -> f0
+  src[pos] * f0 -> ch
+  src[pos + 1] * f0 -> nx
+  0 -> adv
+  0 -> e_en
+  0 -> e_k
+  0 -> e_a
+  0 -> e_b
+  0 -> e_c
+  lmode -> lmo
+  (lmo - 0) ?
+    - : 0 -> g0
+    0 : 1 -> g0
+    + : 0 -> g0
+  when g0 ->
+    when f0 ->
+      (ch - 48) ?
+        - : 0 -> f1
+        0 : 1 -> f1
+        + : 1 -> f1
+      (ch - 57) ?
+        - : 1 -> f2
+        0 : 1 -> f2
+        + : 0 -> f2
+      f1 * f2 -> is_d
+      (ch - 65) ?
+        - : 0 -> f1
+        0 : 1 -> f1
+        + : 1 -> f1
+      (ch - 90) ?
+        - : 1 -> f2
+        0 : 1 -> f2
+        + : 0 -> f2
+      f1 * f2 -> f3
+      (ch - 97) ?
+        - : 0 -> f1
+        0 : 1 -> f1
+        + : 1 -> f1
+      (ch - 122) ?
+        - : 1 -> f2
+        0 : 1 -> f2
+        + : 0 -> f2
+      (ch - 95) ?
+        - : 0 -> f4
+        0 : 1 -> f4
+        + : 0 -> f4
+      f3 + f1 * f2 + f4 -> is_a
+      (ch - 32) ?
+        - : 0 -> f1
+        0 : 1 -> f1
+        + : 0 -> f1
+      (ch - 13) ?
+        - : 0 -> f2
+        0 : 1 -> f2
+        + : 0 -> f2
+      (ch - 9) ?
+        - : 0 -> f3
+        0 : 1 -> f3
+        + : 0 -> f3
+      f1 + f2 + f3 ?
+        - : _
+        0 : _
+        + : 1 -> adv
+      (ch - 10) ?
+        - : 0 -> f1
+        0 : 1 -> f1
+        + : 0 -> f1
+      f1 ?
+        - : _
+        0 : _
+        + : 6 -> lmode
+      f1 ?
+        - : _
+        0 : _
+        + : 0 -> ind_cnt
+      f1 ?
+        - : _
+        0 : _
+        + : 1 -> adv
+      (ch - 47) ?
+        - : 0 -> f1
+        0 : 1 -> f1
+        + : 0 -> f1
+      (nx - 47) ?
+        - : 0 -> f2
+        0 : 1 -> f2
+        + : 0 -> f2
+      f1 * f2 -> f6
+      f6 ?
+        - : _
+        0 : _
+        + : 1 -> lmode
+      f6 ?
+        - : _
+        0 : _
+        + : 2 -> adv
+      (ch - 34) ?
+        - : 0 -> f3
+        0 : 1 -> f3
+        + : 0 -> f3
+      f3 ?
+        - : _
+        0 : _
+        + : 2 -> lmode
+      f3 ?
+        - : _
+        0 : _
+        + : ro_p -> str_ro
+      f3 ?
+        - : _
+        0 : _
+        + : 0 -> str_ln
+      f3 ?
+        - : _
+        0 : _
+        + : 1 -> adv
+      is_d ?
+        - : _
+        0 : _
+        + : 4 -> lmode
+      is_d ?
+        - : _
+        0 : _
+        + : ch - 48 -> t_lo
+      is_d ?
+        - : _
+        0 : _
+        + : 0 -> t_hi
+      is_d ?
+        - : _
+        0 : _
+        + : 1 -> adv
+      is_a ?
+        - : _
+        0 : _
+        + : 5 -> lmode
+      is_a ?
+        - : _
+        0 : _
+        + : pos -> t_start
+      is_a ?
+        - : _
+        0 : _
+        + : 1 -> adv
+      (ch - 45) ?
+        - : 0 -> f1
+        0 : 1 -> f1
+        + : 0 -> f1
+      (nx - 62) ?
+        - : 0 -> f2
+        0 : 1 -> f2
+        + : 0 -> f2
+      f1 * f2 -> g1
+      g1 ?
+        - : _
+        0 : _
+        + : 1 -> e_en
+      g1 ?
+        - : _
+        0 : _
+        + : 19 -> e_k
+      g1 ?
+        - : _
+        0 : _
+        + : 2 -> adv
+      (ch - 60) ?
+        - : 0 -> f3
+        0 : 1 -> f3
+        + : 0 -> f3
+      (nx - 45) ?
+        - : 0 -> f4
+        0 : 1 -> f4
+        + : 0 -> f4
+      f3 * f4 -> g2
+      g2 ?
+        - : _
+        0 : _
+        + : 1 -> e_en
+      g2 ?
+        - : _
+        0 : _
+        + : 20 -> e_k
+      g2 ?
+        - : _
+        0 : _
+        + : 2 -> adv
+      (ch - 46) ?
+        - : 0 -> f5
+        0 : 1 -> f5
+        + : 0 -> f5
+      (nx - 46) ?
+        - : 0 -> f6
+        0 : 1 -> f6
+        + : 0 -> f6
+      f5 * f6 -> g3
+      g3 ?
+        - : _
+        0 : _
+        + : 1 -> e_en
+      g3 ?
+        - : _
+        0 : _
+        + : 21 -> e_k
+      g3 ?
+        - : _
+        0 : _
+        + : 2 -> adv
+      (1 - adv) * (1 - e_en) -> g4
+      when g4 ->
+        (ch - 43) ?
+          - : 0 -> f1
+          0 : 1 -> f1
+          + : 0 -> f1
+        f1 -> f3
+        f3 ?
+          - : _
+          0 : _
+          + : 1 -> e_en
+        f3 ?
+          - : _
+          0 : _
+          + : 5 -> e_k
+        f3 ?
+          - : _
+          0 : _
+          + : 1 -> adv
+        (ch - 45) ?
+          - : 0 -> f1
+          0 : 1 -> f1
+          + : 0 -> f1
+        f1 -> f3
+        f3 ?
+          - : _
+          0 : _
+          + : 1 -> e_en
+        f3 ?
+          - : _
+          0 : _
+          + : 6 -> e_k
+        f3 ?
+          - : _
+          0 : _
+          + : 1 -> adv
+        (ch - 42) ?
+          - : 0 -> f1
+          0 : 1 -> f1
+          + : 0 -> f1
+        f1 -> f3
+        f3 ?
+          - : _
+          0 : _
+          + : 1 -> e_en
+        f3 ?
+          - : _
+          0 : _
+          + : 7 -> e_k
+        f3 ?
+          - : _
+          0 : _
+          + : 1 -> adv
+        (ch - 47) ?
+          - : 0 -> f1
+          0 : 1 -> f1
+          + : 0 -> f1
+        (nx - 47) ?
+          - : 0 -> f2
+          0 : 1 -> f2
+          + : 0 -> f2
+        f1 * (1 - f2) -> f3
+        f3 ?
+          - : _
+          0 : _
+          + : 1 -> e_en
+        f3 ?
+          - : _
+          0 : _
+          + : 8 -> e_k
+        f3 ?
+          - : _
+          0 : _
+          + : 1 -> adv
+        (ch - 37) ?
+          - : 0 -> f1
+          0 : 1 -> f1
+          + : 0 -> f1
+        f1 -> f3
+        f3 ?
+          - : _
+          0 : _
+          + : 1 -> e_en
+        f3 ?
+          - : _
+          0 : _
+          + : 9 -> e_k
+        f3 ?
+          - : _
+          0 : _
+          + : 1 -> adv
+        (ch - 40) ?
+          - : 0 -> f1
+          0 : 1 -> f1
+          + : 0 -> f1
+        f1 -> f3
+        f3 ?
+          - : _
+          0 : _
+          + : 1 -> e_en
+        f3 ?
+          - : _
+          0 : _
+          + : 10 -> e_k
+        f3 ?
+          - : _
+          0 : _
+          + : 1 -> adv
+        (ch - 41) ?
+          - : 0 -> f1
+          0 : 1 -> f1
+          + : 0 -> f1
+        f1 -> f3
+        f3 ?
+          - : _
+          0 : _
+          + : 1 -> e_en
+        f3 ?
+          - : _
+          0 : _
+          + : 11 -> e_k
+        f3 ?
+          - : _
+          0 : _
+          + : 1 -> adv
+        (ch - 91) ?
+          - : 0 -> f1
+          0 : 1 -> f1
+          + : 0 -> f1
+        f1 -> f3
+        f3 ?
+          - : _
+          0 : _
+          + : 1 -> e_en
+        f3 ?
+          - : _
+          0 : _
+          + : 12 -> e_k
+        f3 ?
+          - : _
+          0 : _
+          + : 1 -> adv
+        (ch - 93) ?
+          - : 0 -> f1
+          0 : 1 -> f1
+          + : 0 -> f1
+        f1 -> f3
+        f3 ?
+          - : _
+          0 : _
+          + : 1 -> e_en
+        f3 ?
+          - : _
+          0 : _
+          + : 13 -> e_k
+        f3 ?
+          - : _
+          0 : _
+          + : 1 -> adv
+        (ch - 58) ?
+          - : 0 -> f1
+          0 : 1 -> f1
+          + : 0 -> f1
+        f1 -> f3
+        f3 ?
+          - : _
+          0 : _
+          + : 1 -> e_en
+        f3 ?
+          - : _
+          0 : _
+          + : 14 -> e_k
+        f3 ?
+          - : _
+          0 : _
+          + : 1 -> adv
+        (ch - 44) ?
+          - : 0 -> f1
+          0 : 1 -> f1
+          + : 0 -> f1
+        f1 -> f3
+        f3 ?
+          - : _
+          0 : _
+          + : 1 -> e_en
+        f3 ?
+          - : _
+          0 : _
+          + : 15 -> e_k
+        f3 ?
+          - : _
+          0 : _
+          + : 1 -> adv
+        (ch - 63) ?
+          - : 0 -> f1
+          0 : 1 -> f1
+          + : 0 -> f1
+        f1 -> f3
+        f3 ?
+          - : _
+          0 : _
+          + : 1 -> e_en
+        f3 ?
+          - : _
+          0 : _
+          + : 16 -> e_k
+        f3 ?
+          - : _
+          0 : _
+          + : 1 -> adv
+        (ch - 61) ?
+          - : 0 -> f1
+          0 : 1 -> f1
+          + : 0 -> f1
+        f1 -> f3
+        f3 ?
+          - : _
+          0 : _
+          + : 1 -> e_en
+        f3 ?
+          - : _
+          0 : _
+          + : 17 -> e_k
+        f3 ?
+          - : _
+          0 : _
+          + : 1 -> adv
+        (ch - 124) ?
+          - : 0 -> f1
+          0 : 1 -> f1
+          + : 0 -> f1
+        f1 -> f3
+        f3 ?
+          - : _
+          0 : _
+          + : 1 -> e_en
+        f3 ?
+          - : _
+          0 : _
+          + : 18 -> e_k
+        f3 ?
+          - : _
+          0 : _
+          + : 1 -> adv
+        (ch - 64) ?
+          - : 0 -> f1
+          0 : 1 -> f1
+          + : 0 -> f1
+        f1 -> f3
+        f3 ?
+          - : _
+          0 : _
+          + : 1 -> e_en
+        f3 ?
+          - : _
+          0 : _
+          + : 22 -> e_k
+        f3 ?
+          - : _
+          0 : _
+          + : 1 -> adv
+  (lmo - 1) ?
+    - : 0 -> g1
+    0 : 1 -> g1
+    + : 0 -> g1
+  when g1 ->
+    (ch - 10) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 6 -> lmode
+    f1 ?
+      - : _
+      0 : _
+      + : 0 -> ind_cnt
+    1 -> adv
+  (lmo - 2) ?
+    - : 0 -> g1
+    0 : 1 -> g1
+    + : 0 -> g1
+  when g1 ->
+    (ch - 92) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    (ch - 34) ?
+      - : 0 -> f2
+      0 : 1 -> f2
+      + : 0 -> f2
+    f1 ?
+      - : _
+      0 : _
+      + : 3 -> lmode
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> adv
+    when f2 ->
+      (ro_p, 0) -> ro
+      ro_p + 1 -> ro_p
+      1 -> e_en
+      3 -> e_k
+      str_ro -> e_a
+      str_ln -> e_b
+      0 -> lmode
+      1 -> adv
+    when (1 - f1 - f2) ->
+      (ro_p, ch) -> ro
+      ro_p + 1 -> ro_p
+      str_ln + 1 -> str_ln
+      1 -> adv
+  (lmo - 3) ?
+    - : 0 -> g1
+    0 : 1 -> g1
+    + : 0 -> g1
+  when g1 ->
+    ch -> esc_b
+    (ch - 110) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    (ch - 116) ?
+      - : 0 -> f2
+      0 : 1 -> f2
+      + : 0 -> f2
+    (ch - 114) ?
+      - : 0 -> f3
+      0 : 1 -> f3
+      + : 0 -> f3
+    f1 ?
+      - : _
+      0 : _
+      + : 10 -> esc_b
+    f2 ?
+      - : _
+      0 : _
+      + : 9 -> esc_b
+    f3 ?
+      - : _
+      0 : _
+      + : 13 -> esc_b
+    (ro_p, esc_b) -> ro
+    ro_p + 1 -> ro_p
+    str_ln + 1 -> str_ln
+    2 -> lmode
+    1 -> adv
+  (lmo - 4) ?
+    - : 0 -> g1
+    0 : 1 -> g1
+    + : 0 -> g1
+  when g1 ->
+    (ch - 48) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 1 -> f1
+    (ch - 57) ?
+      - : 1 -> f2
+      0 : 1 -> f2
+      + : 0 -> f2
+    f1 * f2 -> is_d
+    when is_d ->
+      t_lo * 10 + (ch - 48) -> f5
+      t_hi * 10 + f5 / 4294967296 -> t_hi
+      f5 % 4294967296 -> t_lo
+      1 -> adv
+    when (1 - is_d) ->
+      1 -> e_en
+      1 -> e_k
+      t_lo -> e_a
+      t_hi -> e_b
+      0 -> lmode
+  (lmo - 5) ?
+    - : 0 -> g1
+    0 : 1 -> g1
+    + : 0 -> g1
+  when g1 ->
+    (ch - 48) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 1 -> f1
+    (ch - 57) ?
+      - : 1 -> f2
+      0 : 1 -> f2
+      + : 0 -> f2
+    f1 * f2 -> is_d
+    (ch - 65) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 1 -> f1
+    (ch - 90) ?
+      - : 1 -> f2
+      0 : 1 -> f2
+      + : 0 -> f2
+    f1 * f2 -> f3
+    (ch - 97) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 1 -> f1
+    (ch - 122) ?
+      - : 1 -> f2
+      0 : 1 -> f2
+      + : 0 -> f2
+    (ch - 95) ?
+      - : 0 -> f4
+      0 : 1 -> f4
+      + : 0 -> f4
+    f3 + f1 * f2 + f4 + is_d -> is_al
+    when is_al ->
+      1 -> adv
+    when (1 - is_al) ->
+      1 -> e_en
+      2 -> e_k
+      t_start -> e_a
+      pos - t_start -> e_b
+      0 -> lmode
+  (lmo - 6) ?
+    - : 0 -> g1
+    0 : 1 -> g1
+    + : 0 -> g1
+  when g1 ->
+    (ch - 32) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    (ch - 13) ?
+      - : 0 -> f2
+      0 : 1 -> f2
+      + : 0 -> f2
+    f1 + f2 -> g2
+    g2 ?
+      - : _
+      0 : _
+      + : ind_cnt + f1 -> ind_cnt
+    g2 ?
+      - : _
+      0 : _
+      + : 1 -> adv
+    when (1 - g2) ->
+      (ch - 10) ?
+        - : 0 -> f3
+        0 : 1 -> f3
+        + : 0 -> f3
+      (ch - 47) ?
+        - : 0 -> f4
+        0 : 1 -> f4
+        + : 0 -> f4
+      (nx - 47) ?
+        - : 0 -> f5
+        0 : 1 -> f5
+        + : 0 -> f5
+      f4 * f5 -> f6
+      f3 ?
+        - : _
+        0 : _
+        + : 6 -> lmode
+      f3 ?
+        - : _
+        0 : _
+        + : 0 -> ind_cnt
+      f3 ?
+        - : _
+        0 : _
+        + : 1 -> adv
+      f6 ?
+        - : _
+        0 : _
+        + : 1 -> lmode
+      f6 ?
+        - : _
+        0 : _
+        + : 2 -> adv
+      when (1 - f3 - f6) ->
+        0 -> lmode
+        1 -> e_en
+        4 -> e_k
+        ind_cnt -> e_a
+  (pos - src_len) ?
+    - : 0 -> f1
+    0 : 1 -> f1
+    + : 0 -> f1
+  f1 * (1 - e_en) ?
+    - : _
+    0 : _
+    + : 1 -> adv
+  when e_en ->
+    (tok_p, e_k) -> tok
+    e_a -> wtmp
+    tok_p + 4 -> widx
+    wtmp % 256 -> wb0
+    wtmp / 256 -> wtmp
+    wtmp % 256 -> wb1
+    wtmp / 256 -> wtmp
+    wtmp % 256 -> wb2
+    wtmp / 256 -> wtmp
+    wtmp % 256 -> wb3
+    (widx, wb0) -> tok
+    (widx + 1, wb1) -> tok
+    (widx + 2, wb2) -> tok
+    (widx + 3, wb3) -> tok
+    e_b -> wtmp
+    tok_p + 8 -> widx
+    wtmp % 256 -> wb0
+    wtmp / 256 -> wtmp
+    wtmp % 256 -> wb1
+    wtmp / 256 -> wtmp
+    wtmp % 256 -> wb2
+    wtmp / 256 -> wtmp
+    wtmp % 256 -> wb3
+    (widx, wb0) -> tok
+    (widx + 1, wb1) -> tok
+    (widx + 2, wb2) -> tok
+    (widx + 3, wb3) -> tok
+    e_c -> wtmp
+    tok_p + 12 -> widx
+    wtmp % 256 -> wb0
+    wtmp / 256 -> wtmp
+    wtmp % 256 -> wb1
+    wtmp / 256 -> wtmp
+    wtmp % 256 -> wb2
+    wtmp / 256 -> wtmp
+    wtmp % 256 -> wb3
+    (widx, wb0) -> tok
+    (widx + 1, wb1) -> tok
+    (widx + 2, wb2) -> tok
+    (widx + 3, wb3) -> tok
+    tok_p + 16 -> tok_p
+  pos + adv -> pos
+(tok_p, 4) -> tok
+0 -> wtmp
+tok_p + 4 -> widx
+wtmp % 256 -> wb0
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb1
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb2
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb3
+(widx, wb0) -> tok
+(widx + 1, wb1) -> tok
+(widx + 2, wb2) -> tok
+(widx + 3, wb3) -> tok
+tok_p + 16 -> tok_p
+tok_p / 16 -> ntok
+state ti: i64 = 0
+state tb: i64 = 0
+state tk: i64 = 0
+state ta: i64 = 0
+state tl: i64 = 0
+state tc: i64 = 0
+state tk1: i64 = 0
+state ta1: i64 = 0
+state tl1: i64 = 0
+state tk2: i64 = 0
+state tk3: i64 = 0
+
+state ir_p: i64 = 0
+state ir_en: i64 = 0
+state ir_op: i64 = 0
+state ir_a: i64 = 0
+state ir_b: i64 = 0
+state ir_c: i64 = 0
+
+state nsym: i64 = 0
+state mem_off: i64 = 0
+state q_off: i64 = 0
+state q_len: i64 = 0
+state s_hit: i64 = 0
+state s_kind: i64 = 0
+state s_off: i64 = 0
+state s_sz: i64 = 0
+
+state pmode: i64 = 0
+state cur_ind: i64 = 0
+state in_path_ro: i64 = 0
+state cap_saw_file: i64 = 0
+state exp_val: i64 = 1
+state op_sp: i64 = 0
+state l_sp: i64 = 0
+state m_sp: i64 = 0
+state mid_seq: i64 = 0
+state stmt_kind: i64 = 0
+state tgt_off: i64 = 0
+state decl_off: i64 = 0
+state decl_len: i64 = 0
+state tadv: i64 = 0
+state flush_min: i64 = 0
+state top_op: i64 = 0
+state top_p: i64 = 0
+state top_a: i64 = 0
+state top_b: i64 = 0
+state cur_op: i64 = 0
+state cur_p: i64 = 0
+state do_push: i64 = 0
+state do_pop: i64 = 0
+state need_sym: i64 = 0
+state need_add: i64 = 0
+state add_kind: i64 = 0
+state add_sz: i64 = 0
+state arm_id: i64 = 0
+state m_top_id: i64 = 0
+state m_top_expr: i64 = 0
+state m_top_arm: i64 = 0
+state m_top_base: i64 = 0
+state st_is_state: i64 = 0
+state st_is_when: i64 = 0
+state st_is_brk: i64 = 0
+state l_nlo: i64 = 0
+state l_nhi: i64 = 0
+state l_ind: i64 = 0
+state wf_buf_off: i64 = 0
+state wf_buf_sz: i64 = 0
+state s_top_ind: i64 = 0
+state s_top_vo: i64 = 0
+state s_top_kind: i64 = 0
+state pend_match: i64 = 0
+state pend_is_expr: i64 = 0
+state pend_base: i64 = 0
+state lphase: i64 = 0
+state sci: i64 = 0
+state q_hash: i64 = 0
+state hslot: i64 = 0
+state post_kind: i64 = 0
+state post_tadv: i64 = 0
+state lp0: i64 = 0
+state lp_k: i64 = 0
+state pm_k: i64 = 0
+state cur_b: i64 = 0
+state sym_b: i64 = 0
+state sym_ml: i64 = 0
+state p_run: i64 = 0
+state pmo: i64 = 0
+state lpo: i64 = 0
+0..524288 | pi ->
+  when (ti - ntok + 1) ->
+    break
+  0 -> ir_en
+  0 -> ir_op
+  0 -> ir_a
+  0 -> ir_b
+  0 -> ir_c
+  0 -> tadv
+  0 -> need_sym
+  0 -> do_pop
+  0 -> do_push
+  0 -> pend_match
+  lphase -> lpo
+  pmode -> pmo
+  (lpo - 0) ?
+    - : 0 -> lp0
+    0 : 1 -> lp0
+    + : 0 -> lp0
+  when lp0 ->
+    ti * 16 -> tb
+    tok[tb] -> tk
+    tb + 4 -> ridx
+    tok[ridx] + tok[ridx + 1] * 256 + tok[ridx + 2] * 65536 + tok[ridx + 3] * 16777216 -> ta
+    tb + 8 -> ridx
+    tok[ridx] + tok[ridx + 1] * 256 + tok[ridx + 2] * 65536 + tok[ridx + 3] * 16777216 -> tl
+    tb + 12 -> ridx
+    tok[ridx] + tok[ridx + 1] * 256 + tok[ridx + 2] * 65536 + tok[ridx + 3] * 16777216 -> tc
+    tok[tb + 16] -> tk1
+    tb + 20 -> ridx
+    tok[ridx] + tok[ridx + 1] * 256 + tok[ridx + 2] * 65536 + tok[ridx + 3] * 16777216 -> ta1
+    tb + 24 -> ridx
+    tok[ridx] + tok[ridx + 1] * 256 + tok[ridx + 2] * 65536 + tok[ridx + 3] * 16777216 -> tl1
+    tok[tb + 32] -> tk2
+    tok[tb + 48] -> tk3
+    (pmo - 0) ?
+      - : 0 -> pm_k
+      0 : 1 -> pm_k
+      + : 0 -> pm_k
+    when pm_k ->
+      (tk - 4) ?
+        - : 0 -> f0
+        0 : 1 -> f0
+        + : 0 -> f0
+      f0 ?
+        - : _
+        0 : _
+        + : ta -> cur_ind
+      f0 ?
+        - : _
+        0 : _
+        + : 8 -> pmode
+      f0 ?
+        - : _
+        0 : _
+        + : 1 -> tadv
+      (tk - 12) ?
+        - : 0 -> f1
+        0 : 1 -> f1
+        + : 0 -> f1
+      f1 ?
+        - : _
+        0 : _
+        + : 2 -> pmode
+      f1 ?
+        - : _
+        0 : _
+        + : 1 -> tadv
+      (tk - 3) ?
+        - : 0 -> f2
+        0 : 1 -> f2
+        + : 0 -> f2
+      f2 ?
+        - : _
+        0 : _
+        + : 1 -> ir_en
+      f2 ?
+        - : _
+        0 : _
+        + : 17 -> ir_op
+      f2 ?
+        - : _
+        0 : _
+        + : ta -> ir_a
+      f2 ?
+        - : _
+        0 : _
+        + : tl -> ir_b
+      f2 ?
+        - : _
+        0 : _
+        + : 6 -> pmode
+      f2 ?
+        - : _
+        0 : _
+        + : 1 -> tadv
+      (tk - 10) ?
+        - : 0 -> f3
+        0 : 1 -> f3
+        + : 0 -> f3
+      f3 ?
+        - : _
+        0 : _
+        + : 0 -> stmt_kind
+      f3 ?
+        - : _
+        0 : _
+        + : 1 -> pmode
+      f3 ?
+        - : _
+        0 : _
+        + : 1 -> exp_val
+      f3 ?
+        - : _
+        0 : _
+        + : 0 -> op_sp
+      f3 ?
+        - : _
+        0 : _
+        + : 0 -> flush_min
+      (tk - 1) ?
+        - : 0 -> f4
+        0 : 1 -> f4
+        + : 0 -> f4
+      (tk1 - 21) ?
+        - : 0 -> f5
+        0 : 1 -> f5
+        + : 0 -> f5
+      f4 * f5 -> g1
+      when g1 ->
+        tok[tb + 36] + tok[tb + 37] * 256 + tok[tb + 38] * 65536 + tok[tb + 39] * 16777216 -> l_nlo
+        tok[tb + 40] + tok[tb + 41] * 256 + tok[tb + 42] * 65536 + tok[tb + 43] * 16777216 -> l_nhi
+        cur_ind -> l_ind
+        7 -> pmode
+        3 -> tadv
+      (tk - 2) ?
+        - : 0 -> f6
+        0 : 1 -> f6
+        + : 0 -> f6
+      0 -> st_is_state
+      0 -> st_is_when
+      0 -> st_is_brk
+      when f6 ->
+        (tl - 5) ?
+          - : 0 -> st_is_state
+          0 : 1 -> st_is_state
+          + : 0 -> st_is_state
+        (src[ta + 0] - 115) ?
+          - : 0 -> sk
+          0 : 1 -> sk
+          + : 0 -> sk
+        st_is_state * sk -> st_is_state
+        (src[ta + 1] - 116) ?
+          - : 0 -> sk
+          0 : 1 -> sk
+          + : 0 -> sk
+        st_is_state * sk -> st_is_state
+        (src[ta + 2] - 97) ?
+          - : 0 -> sk
+          0 : 1 -> sk
+          + : 0 -> sk
+        st_is_state * sk -> st_is_state
+        (src[ta + 3] - 116) ?
+          - : 0 -> sk
+          0 : 1 -> sk
+          + : 0 -> sk
+        st_is_state * sk -> st_is_state
+        (src[ta + 4] - 101) ?
+          - : 0 -> sk
+          0 : 1 -> sk
+          + : 0 -> sk
+        st_is_state * sk -> st_is_state
+        (tl - 4) ?
+          - : 0 -> st_is_when
+          0 : 1 -> st_is_when
+          + : 0 -> st_is_when
+        (src[ta + 0] - 119) ?
+          - : 0 -> sk
+          0 : 1 -> sk
+          + : 0 -> sk
+        st_is_when * sk -> st_is_when
+        (src[ta + 1] - 104) ?
+          - : 0 -> sk
+          0 : 1 -> sk
+          + : 0 -> sk
+        st_is_when * sk -> st_is_when
+        (src[ta + 2] - 101) ?
+          - : 0 -> sk
+          0 : 1 -> sk
+          + : 0 -> sk
+        st_is_when * sk -> st_is_when
+        (src[ta + 3] - 110) ?
+          - : 0 -> sk
+          0 : 1 -> sk
+          + : 0 -> sk
+        st_is_when * sk -> st_is_when
+        (tl - 5) ?
+          - : 0 -> st_is_brk
+          0 : 1 -> st_is_brk
+          + : 0 -> st_is_brk
+        (src[ta + 0] - 98) ?
+          - : 0 -> sk
+          0 : 1 -> sk
+          + : 0 -> sk
+        st_is_brk * sk -> st_is_brk
+        (src[ta + 1] - 114) ?
+          - : 0 -> sk
+          0 : 1 -> sk
+          + : 0 -> sk
+        st_is_brk * sk -> st_is_brk
+        (src[ta + 2] - 101) ?
+          - : 0 -> sk
+          0 : 1 -> sk
+          + : 0 -> sk
+        st_is_brk * sk -> st_is_brk
+        (src[ta + 3] - 97) ?
+          - : 0 -> sk
+          0 : 1 -> sk
+          + : 0 -> sk
+        st_is_brk * sk -> st_is_brk
+        (src[ta + 4] - 107) ?
+          - : 0 -> sk
+          0 : 1 -> sk
+          + : 0 -> sk
+        st_is_brk * sk -> st_is_brk
+        when st_is_state ->
+          1 -> need_sym
+          ta1 -> q_off
+          tl1 -> q_len
+          1 -> need_add
+          2 -> add_kind
+          8 -> add_sz
+          1 -> stmt_kind
+          1 -> pmode
+          1 -> exp_val
+          0 -> op_sp
+          0 -> flush_min
+          5 -> tadv
+        when st_is_when ->
+          7 -> stmt_kind
+          1 -> pmode
+          1 -> exp_val
+          0 -> op_sp
+          0 -> flush_min
+          1 -> tadv
+        when st_is_brk ->
+          1 -> ir_en
+          22 -> ir_op
+          1 -> tadv
+        when (1 - st_is_state - st_is_when - st_is_brk) ->
+          (tk1 - 14) ?
+            - : 0 -> g1
+            0 : 1 -> g1
+            + : 0 -> g1
+          when g1 ->
+            1 -> need_sym
+            ta -> q_off
+            tl -> q_len
+            1 -> need_add
+            3 -> add_kind
+            tok[tb + 68] + tok[tb + 69] * 256 + tok[tb + 70] * 65536 + tok[tb + 71] * 16777216 -> add_sz
+            0 -> stmt_kind
+            4 -> pmode
+            6 -> tadv
+          (tk1 - 17) ?
+            - : 0 -> g2
+            0 : 1 -> g2
+            + : 0 -> g2
+          when g2 ->
+            1 -> need_sym
+            ta -> q_off
+            tl -> q_len
+            1 -> need_add
+            1 -> add_kind
+            8 -> add_sz
+            1 -> stmt_kind
+            1 -> pmode
+            1 -> exp_val
+            0 -> op_sp
+            0 -> flush_min
+            2 -> tadv
+          (tk1 - 12) ?
+            - : 0 -> g3
+            0 : 1 -> g3
+            + : 0 -> g3
+          (tk3 - 21) ?
+            - : 0 -> g4
+            0 : 1 -> g4
+            + : 0 -> g4
+          g3 * g4 -> g3
+          when g3 ->
+            1 -> need_sym
+            ta -> q_off
+            tl -> q_len
+            0 -> need_add
+            3 -> stmt_kind
+            1 -> pmode
+            1 -> exp_val
+            0 -> op_sp
+            0 -> flush_min
+            4 -> tadv
+          when (1 - g1 - g2 - g3) ->
+            0 -> stmt_kind
+            1 -> pmode
+            1 -> exp_val
+            0 -> op_sp
+            0 -> flush_min
+      when (1 - f0 - f1 - f2 - f3 - f4 * f5 - f6) ->
+        0 -> stmt_kind
+        1 -> pmode
+        1 -> exp_val
+        0 -> op_sp
+        0 -> flush_min
+    (pmo - 1) ?
+      - : 0 -> pm_k
+      0 : 1 -> pm_k
+      + : 0 -> pm_k
+    when pm_k ->
+      (tk - 1) ?
+        - : 0 -> f0
+        0 : 1 -> f0
+        + : 0 -> f0
+      when f0 ->
+        1 -> ir_en
+        1 -> ir_op
+        ta -> ir_a
+        tl -> ir_b
+        0 -> exp_val
+        1 -> tadv
+      (tk - 2) ?
+        - : 0 -> f0
+        0 : 1 -> f0
+        + : 0 -> f0
+      when f0 ->
+        1 -> need_sym
+        ta -> q_off
+        tl -> q_len
+        0 -> need_add
+        (tk1 - 12) ?
+          - : 0 -> f1
+          0 : 1 -> f1
+          + : 0 -> f1
+        f1 ?
+          - : _
+          0 : _
+          + : 1 -> exp_val
+        f1 ?
+          - : _
+          0 : _
+          + : 2 -> tadv
+        1 - f1 ?
+          - : _
+          0 : _
+          + : 0 -> exp_val
+        1 - f1 ?
+          - : _
+          0 : _
+          + : 1 -> tadv
+      (tk - 10) ?
+        - : 0 -> f0
+        0 : 1 -> f0
+        + : 0 -> f0
+      when f0 ->
+        op_sp * 16 -> f2
+        (f2, 20) -> opstk
+        (f2 + 1, 0) -> opstk
+        op_sp + 1 -> op_sp
+        1 -> exp_val
+        1 -> tadv
+      (tk - 15) ?
+        - : 0 -> f0
+        0 : 1 -> f0
+        + : 0 -> f0
+      when f0 ->
+        (op_sp - flush_min) ?
+          - : 0 -> f1
+          0 : 0 -> f1
+          + : 1 -> f1
+        (op_sp - 1) * 16 -> f2
+        opstk[f2] -> top_op
+        (top_op - 20) ?
+          - : 0 -> f3
+          0 : 1 -> f3
+          + : 0 -> f3
+        when (f1 * (1 - f3)) ->
+          1 -> ir_en
+          top_op -> ir_op
+          op_sp - 1 -> op_sp
+        when (1 - f1 * (1 - f3)) ->
+          2 -> stmt_kind
+          1 -> exp_val
+          1 -> tadv
+      (tk - 11) ?
+        - : 0 -> f0
+        0 : 1 -> f0
+        + : 0 -> f0
+      when f0 ->
+        (op_sp - flush_min) ?
+          - : 0 -> f1
+          0 : 0 -> f1
+          + : 1 -> f1
+        (op_sp - 1) * 16 -> f2
+        opstk[f2] -> top_op
+        (top_op - 20) ?
+          - : 0 -> f3
+          0 : 1 -> f3
+          + : 0 -> f3
+        when (f1 * (1 - f3)) ->
+          1 -> ir_en
+          top_op -> ir_op
+          op_sp - 1 -> op_sp
+        when (f1 * f3) ->
+          (stmt_kind - 2) ?
+            - : 0 -> f4
+            0 : 1 -> f4
+            + : 0 -> f4
+          (op_sp - 1) ?
+            - : 0 -> f5
+            0 : 1 -> f5
+            + : 0 -> f5
+          op_sp - 1 -> op_sp
+          f4 * f5 ?
+            - : _
+            0 : _
+            + : 11 -> pmode
+          f4 * f5 ?
+            - : _
+            0 : _
+            + : 2 -> tadv
+          1 - f4 * f5 ?
+            - : _
+            0 : _
+            + : 0 -> exp_val
+          1 - f4 * f5 ?
+            - : _
+            0 : _
+            + : 1 -> tadv
+      (tk - 13) ?
+        - : 0 -> f0
+        0 : 1 -> f0
+        + : 0 -> f0
+      when f0 ->
+        (op_sp - flush_min) ?
+          - : 0 -> f1
+          0 : 0 -> f1
+          + : 1 -> f1
+        (op_sp - 1) * 16 -> f2
+        opstk[f2] -> top_op
+        f2 + 4 -> ridx
+        opstk[ridx] + opstk[ridx + 1] * 256 + opstk[ridx + 2] * 65536 + opstk[ridx + 3] * 16777216 -> top_a
+        f2 + 8 -> ridx
+        opstk[ridx] + opstk[ridx + 1] * 256 + opstk[ridx + 2] * 65536 + opstk[ridx + 3] * 16777216 -> top_b
+        (top_op - 21) ?
+          - : 0 -> f3
+          0 : 1 -> f3
+          + : 0 -> f3
+        when (f1 * (1 - f3)) ->
+          1 -> ir_en
+          top_op -> ir_op
+          op_sp - 1 -> op_sp
+        when (f1 * f3) ->
+          1 -> ir_en
+          4 -> ir_op
+          top_a -> ir_a
+          top_b -> ir_b
+          op_sp - 1 -> op_sp
+          0 -> exp_val
+          1 -> tadv
+        when (1 - f1) ->
+          (stmt_kind - 3) ?
+            - : 0 -> f4
+            0 : 1 -> f4
+            + : 0 -> f4
+          f4 ?
+            - : _
+            0 : _
+            + : 5 -> pmode
+          f4 ?
+            - : _
+            0 : _
+            + : 1 -> tadv
+      (tk - 5) ?
+        - : 0 -> f0
+        0 : 1 -> f0
+        + : 1 -> f0
+      (tk - 9) ?
+        - : 1 -> f1
+        0 : 1 -> f1
+        + : 0 -> f1
+      when (f0 * f1) ->
+        tk + 1 -> cur_op
+        (tk - 6) ?
+          - : 0 -> f2
+          0 : 1 -> f2
+          + : 0 -> f2
+        f2 * exp_val ?
+          - : _
+          0 : _
+          + : 11 -> cur_op
+        1 -> cur_p
+        (tk - 7) ?
+          - : 0 -> f3
+          0 : 1 -> f3
+          + : 1 -> f3
+        f3 ?
+          - : _
+          0 : _
+          + : 2 -> cur_p
+        f2 * exp_val ?
+          - : _
+          0 : _
+          + : 3 -> cur_p
+        (op_sp - flush_min) ?
+          - : 0 -> f4
+          0 : 0 -> f4
+          + : 1 -> f4
+        (op_sp - 1) * 16 -> f2
+        opstk[f2] -> top_op
+        opstk[f2 + 1] -> top_p
+        (top_p - cur_p) ?
+          - : 0 -> f5
+          0 : 1 -> f5
+          + : 1 -> f5
+        (cur_op - 11) ?
+          - : 1 -> f6
+          0 : 0 -> f6
+          + : 1 -> f6
+        (top_op - 20) ?
+          - : 1 -> f3
+          0 : 0 -> f3
+          + : 0 -> f3
+        f4 * f5 * f6 * f3 -> do_pop
+        1 - f4 * f5 * f6 -> do_push
+        when do_pop ->
+          1 -> ir_en
+          top_op -> ir_op
+          op_sp - 1 -> op_sp
+        when do_push ->
+          op_sp * 16 -> f2
+          (f2, cur_op) -> opstk
+          (f2 + 1, cur_p) -> opstk
+          op_sp + 1 -> op_sp
+          1 -> exp_val
+          1 -> tadv
+      (tk - 16) ?
+        - : 0 -> f0
+        0 : 1 -> f0
+        + : 0 -> f0
+      when f0 ->
+        (stmt_kind - 0) ?
+          - : 1 -> f1
+          0 : 0 -> f1
+          + : 1 -> f1
+        f1 -> pend_is_expr
+        flush_min -> pend_base
+        6 -> stmt_kind
+        9 -> pmode
+        1 -> tadv
+      (tk - 19) ?
+        - : 0 -> f0
+        0 : 1 -> f0
+        + : 0 -> f0
+      when f0 ->
+        (op_sp - flush_min) ?
+          - : 0 -> f1
+          0 : 0 -> f1
+          + : 1 -> f1
+        when f1 ->
+          (op_sp - 1) * 16 -> f2
+          opstk[f2] -> top_op
+          1 -> ir_en
+          top_op -> ir_op
+          op_sp - 1 -> op_sp
+        when (1 - f1) ->
+          (stmt_kind - 7) ?
+            - : 0 -> f6
+            0 : 1 -> f6
+            + : 0 -> f6
+          when f6 ->
+            l_sp * 32 -> f2
+            cur_ind -> wtmp
+            f2 -> widx
+            wtmp % 256 -> wb0
+            wtmp / 256 -> wtmp
+            wtmp % 256 -> wb1
+            wtmp / 256 -> wtmp
+            wtmp % 256 -> wb2
+            wtmp / 256 -> wtmp
+            wtmp % 256 -> wb3
+            (widx, wb0) -> lstk
+            (widx + 1, wb1) -> lstk
+            (widx + 2, wb2) -> lstk
+            (widx + 3, wb3) -> lstk
+            mid_seq -> wtmp
+            f2 + 4 -> widx
+            wtmp % 256 -> wb0
+            wtmp / 256 -> wtmp
+            wtmp % 256 -> wb1
+            wtmp / 256 -> wtmp
+            wtmp % 256 -> wb2
+            wtmp / 256 -> wtmp
+            wtmp % 256 -> wb3
+            (widx, wb0) -> lstk
+            (widx + 1, wb1) -> lstk
+            (widx + 2, wb2) -> lstk
+            (widx + 3, wb3) -> lstk
+            1 -> wtmp
+            f2 + 8 -> widx
+            wtmp % 256 -> wb0
+            wtmp / 256 -> wtmp
+            wtmp % 256 -> wb1
+            wtmp / 256 -> wtmp
+            wtmp % 256 -> wb2
+            wtmp / 256 -> wtmp
+            wtmp % 256 -> wb3
+            (widx, wb0) -> lstk
+            (widx + 1, wb1) -> lstk
+            (widx + 2, wb2) -> lstk
+            (widx + 3, wb3) -> lstk
+            l_sp + 1 -> l_sp
+            1 -> ir_en
+            20 -> ir_op
+            mid_seq -> ir_a
+            mid_seq + 1 -> mid_seq
+            0 -> pmode
+            1 -> tadv
+          when (1 - f6) ->
+            (stmt_kind - 5) ?
+              - : 1 -> f2
+              0 : 0 -> f2
+              + : 1 -> f2
+            f2 ?
+              - : _
+              0 : _
+              + : 1 -> stmt_kind
+            11 -> pmode
+            1 -> tadv
+      (tk - 4) ?
+        - : 0 -> f0
+        0 : 1 -> f0
+        + : 0 -> f0
+      f0 ?
+        - : _
+        0 : _
+        + : 9 -> pmode
+    (pmo - 2) ?
+      - : 0 -> pm_k
+      0 : 1 -> pm_k
+      + : 0 -> pm_k
+    when pm_k ->
+      (tk - 2) ?
+        - : 0 -> f1
+        0 : 1 -> f1
+        + : 0 -> f1
+      when f1 ->
+        (tl - 4) ?
+          - : 0 -> f3
+          0 : 1 -> f3
+          + : 0 -> f3
+        (src[ta + 0] - 102) ?
+          - : 0 -> sk
+          0 : 1 -> sk
+          + : 0 -> sk
+        f3 * sk -> f3
+        (src[ta + 1] - 105) ?
+          - : 0 -> sk
+          0 : 1 -> sk
+          + : 0 -> sk
+        f3 * sk -> f3
+        (src[ta + 2] - 108) ?
+          - : 0 -> sk
+          0 : 1 -> sk
+          + : 0 -> sk
+        f3 * sk -> f3
+        (src[ta + 3] - 101) ?
+          - : 0 -> sk
+          0 : 1 -> sk
+          + : 0 -> sk
+        f3 * sk -> f3
+        f3 ?
+          - : _
+          0 : _
+          + : 1 -> cap_saw_file
+      (tk - 3) ?
+        - : 0 -> f4
+        0 : 1 -> f4
+        + : 0 -> f4
+      f4 * cap_saw_file ?
+        - : _
+        0 : _
+        + : ta -> in_path_ro
+      f4 * cap_saw_file ?
+        - : _
+        0 : _
+        + : 0 -> cap_saw_file
+      (tk - 13) ?
+        - : 0 -> f5
+        0 : 1 -> f5
+        + : 0 -> f5
+      f5 ?
+        - : _
+        0 : _
+        + : 0 -> pmode
+      1 -> tadv
+    (pmo - 3) ?
+      - : 0 -> pm_k
+      0 : 1 -> pm_k
+      + : 0 -> pm_k
+    when pm_k ->
+      (tk - 4) ?
+        - : 0 -> f0
+        0 : 1 -> f0
+        + : 0 -> f0
+      f0 ?
+        - : _
+        0 : _
+        + : 1 -> tadv
+      (tk - 6) ?
+        - : 0 -> f1
+        0 : 1 -> f1
+        + : 0 -> f1
+      (tk - 1) ?
+        - : 0 -> f2
+        0 : 1 -> f2
+        + : 0 -> f2
+      (tk - 5) ?
+        - : 0 -> f3
+        0 : 1 -> f3
+        + : 0 -> f3
+      when (f1 + f2 + f3) ->
+        f1 ?
+          - : _
+          0 : _
+          + : 0 -> arm_id
+        f2 ?
+          - : _
+          0 : _
+          + : 1 -> arm_id
+        f3 ?
+          - : _
+          0 : _
+          + : 2 -> arm_id
+        (m_sp - 1) * 32 -> f4
+        f4 -> ridx
+        mstk[ridx] + mstk[ridx + 1] * 256 + mstk[ridx + 2] * 65536 + mstk[ridx + 3] * 16777216 -> m_top_id
+        1 -> ir_en
+        13 -> ir_op
+        m_top_id -> ir_a
+        arm_id -> ir_b
+        arm_id -> wtmp
+        f4 + 12 -> widx
+        wtmp % 256 -> wb0
+        wtmp / 256 -> wtmp
+        wtmp % 256 -> wb1
+        wtmp / 256 -> wtmp
+        wtmp % 256 -> wb2
+        wtmp / 256 -> wtmp
+        wtmp % 256 -> wb3
+        (widx, wb0) -> mstk
+        (widx + 1, wb1) -> mstk
+        (widx + 2, wb2) -> mstk
+        (widx + 3, wb3) -> mstk
+        10 -> pmode
+        2 -> tadv
+    (pmo - 4) ?
+      - : 0 -> pm_k
+      0 : 1 -> pm_k
+      + : 0 -> pm_k
+    when pm_k ->
+      (tk - 20) ?
+        - : 0 -> f1
+        0 : 1 -> f1
+        + : 0 -> f1
+      when f1 ->
+        1 -> ir_en
+        18 -> ir_op
+        in_path_ro -> ir_a
+        decl_off -> ir_b
+        decl_len -> ir_c
+      (tk - 4) ?
+        - : 0 -> f2
+        0 : 1 -> f2
+        + : 0 -> f2
+      f2 ?
+        - : _
+        0 : _
+        + : 0 -> pmode
+      1 - f2 ?
+        - : _
+        0 : _
+        + : 1 -> tadv
+    (pmo - 5) ?
+      - : 0 -> pm_k
+      0 : 1 -> pm_k
+      + : 0 -> pm_k
+    when pm_k ->
+      (tk - 3) ?
+        - : 0 -> f1
+        0 : 1 -> f1
+        + : 0 -> f1
+      when f1 ->
+        1 -> ir_en
+        19 -> ir_op
+        ta -> ir_a
+        wf_buf_off -> ir_b
+        wf_buf_sz -> ir_c
+      (tk - 4) ?
+        - : 0 -> f2
+        0 : 1 -> f2
+        + : 0 -> f2
+      f2 ?
+        - : _
+        0 : _
+        + : 0 -> pmode
+      1 - f2 ?
+        - : _
+        0 : _
+        + : 1 -> tadv
+    (pmo - 6) ?
+      - : 0 -> pm_k
+      0 : 1 -> pm_k
+      + : 0 -> pm_k
+    when pm_k ->
+      (tk - 4) ?
+        - : 0 -> f1
+        0 : 1 -> f1
+        + : 0 -> f1
+      f1 ?
+        - : _
+        0 : _
+        + : 0 -> pmode
+      1 - f1 ?
+        - : _
+        0 : _
+        + : 1 -> tadv
+    (pmo - 7) ?
+      - : 0 -> pm_k
+      0 : 1 -> pm_k
+      + : 0 -> pm_k
+    when pm_k ->
+      (tk - 2) ?
+        - : 0 -> f1
+        0 : 1 -> f1
+        + : 0 -> f1
+      when f1 ->
+        1 -> need_sym
+        ta -> q_off
+        tl -> q_len
+        1 -> need_add
+        2 -> add_kind
+        8 -> add_sz
+      (tk - 4) ?
+        - : 0 -> f2
+        0 : 1 -> f2
+        + : 0 -> f2
+      f2 ?
+        - : _
+        0 : _
+        + : 0 -> pmode
+      1 - f2 ?
+        - : _
+        0 : _
+        + : 1 -> tadv
+    (pmo - 8) ?
+      - : 0 -> pm_k
+      0 : 1 -> pm_k
+      + : 0 -> pm_k
+    when pm_k ->
+      (l_sp - 1) -> f0
+      (f0 - 0) ?
+        - : 0 -> f1
+        0 : 1 -> f1
+        + : 1 -> f1
+      0 -> g1
+      when f1 ->
+        f0 * 32 -> f2
+        f2 -> ridx
+        lstk[ridx] + lstk[ridx + 1] * 256 + lstk[ridx + 2] * 65536 + lstk[ridx + 3] * 16777216 -> s_top_ind
+        f2 + 4 -> ridx
+        lstk[ridx] + lstk[ridx + 1] * 256 + lstk[ridx + 2] * 65536 + lstk[ridx + 3] * 16777216 -> s_top_vo
+        f2 + 8 -> ridx
+        lstk[ridx] + lstk[ridx + 1] * 256 + lstk[ridx + 2] * 65536 + lstk[ridx + 3] * 16777216 -> s_top_kind
+        (cur_ind - s_top_ind) ?
+          - : 1 -> f3
+          0 : 1 -> f3
+          + : 0 -> f3
+        (m_sp - 0) ?
+          - : 0 -> f4
+          0 : 1 -> f4
+          + : 0 -> f4
+        f3 * f4 -> g1
+      when g1 ->
+        1 -> ir_en
+        s_top_kind ?
+          - : _
+          0 : _
+          + : 21 -> ir_op
+        1 - s_top_kind ?
+          - : _
+          0 : _
+          + : 16 -> ir_op
+        s_top_vo -> ir_a
+        l_sp - 1 -> l_sp
+      when (1 - g1) ->
+        0 -> pmode
+    (pmo - 9) ?
+      - : 0 -> pm_k
+      0 : 1 -> pm_k
+      + : 0 -> pm_k
+    when pm_k ->
+      (op_sp - 1) -> f0
+      (f0 - flush_min) ?
+        - : 0 -> f1
+        0 : 1 -> f1
+        + : 1 -> f1
+      when f1 ->
+        f0 * 16 -> f2
+        opstk[f2] -> top_op
+        1 -> ir_en
+        top_op -> ir_op
+        op_sp - 1 -> op_sp
+      when (1 - f1) ->
+        (stmt_kind - 1) ?
+          - : 0 -> f3
+          0 : 1 -> f3
+          + : 0 -> f3
+        when f3 ->
+          1 -> ir_en
+          3 -> ir_op
+          tgt_off -> ir_a
+          0 -> pmode
+        (stmt_kind - 2) ?
+          - : 0 -> f3
+          0 : 1 -> f3
+          + : 0 -> f3
+        when f3 ->
+          1 -> ir_en
+          5 -> ir_op
+          tgt_off -> ir_a
+          0 -> pmode
+        (stmt_kind - 3) ?
+          - : 0 -> f3
+          0 : 1 -> f3
+          + : 0 -> f3
+        when f3 ->
+          5 -> pmode
+          1 -> tadv
+        (stmt_kind - 4) ?
+          - : 0 -> f3
+          0 : 1 -> f3
+          + : 0 -> f3
+        when f3 ->
+          (m_sp - 1) * 32 -> f4
+          f4 -> ridx
+          mstk[ridx] + mstk[ridx + 1] * 256 + mstk[ridx + 2] * 65536 + mstk[ridx + 3] * 16777216 -> m_top_id
+          f4 + 12 -> ridx
+          mstk[ridx] + mstk[ridx + 1] * 256 + mstk[ridx + 2] * 65536 + mstk[ridx + 3] * 16777216 -> m_top_arm
+          (m_top_arm - 2) ?
+            - : 0 -> f5
+            0 : 1 -> f5
+            + : 0 -> f5
+          when f5 ->
+            1 -> ir_en
+            14 -> ir_op
+            m_top_id -> ir_a
+            m_sp - 1 -> m_sp
+            1 -> pmode
+            0 -> exp_val
+            0 -> flush_min
+          when (1 - f5) ->
+            3 -> pmode
+        (stmt_kind - 6) ?
+          - : 0 -> f3
+          0 : 1 -> f3
+          + : 0 -> f3
+        when f3 ->
+          1 -> pend_match
+          1 -> ir_en
+          12 -> ir_op
+          mid_seq -> ir_a
+          3 -> pmode
+          m_sp * 32 -> f4
+          mid_seq -> wtmp
+          f4 -> widx
+          wtmp % 256 -> wb0
+          wtmp / 256 -> wtmp
+          wtmp % 256 -> wb1
+          wtmp / 256 -> wtmp
+          wtmp % 256 -> wb2
+          wtmp / 256 -> wtmp
+          wtmp % 256 -> wb3
+          (widx, wb0) -> mstk
+          (widx + 1, wb1) -> mstk
+          (widx + 2, wb2) -> mstk
+          (widx + 3, wb3) -> mstk
+          pend_is_expr -> wtmp
+          f4 + 4 -> widx
+          wtmp % 256 -> wb0
+          wtmp / 256 -> wtmp
+          wtmp % 256 -> wb1
+          wtmp / 256 -> wtmp
+          wtmp % 256 -> wb2
+          wtmp / 256 -> wtmp
+          wtmp % 256 -> wb3
+          (widx, wb0) -> mstk
+          (widx + 1, wb1) -> mstk
+          (widx + 2, wb2) -> mstk
+          (widx + 3, wb3) -> mstk
+          pend_base -> wtmp
+          f4 + 8 -> widx
+          wtmp % 256 -> wb0
+          wtmp / 256 -> wtmp
+          wtmp % 256 -> wb1
+          wtmp / 256 -> wtmp
+          wtmp % 256 -> wb2
+          wtmp / 256 -> wtmp
+          wtmp % 256 -> wb3
+          (widx, wb0) -> mstk
+          (widx + 1, wb1) -> mstk
+          (widx + 2, wb2) -> mstk
+          (widx + 3, wb3) -> mstk
+          0 -> wtmp
+          f4 + 12 -> widx
+          wtmp % 256 -> wb0
+          wtmp / 256 -> wtmp
+          wtmp % 256 -> wb1
+          wtmp / 256 -> wtmp
+          wtmp % 256 -> wb2
+          wtmp / 256 -> wtmp
+          wtmp % 256 -> wb3
+          (widx, wb0) -> mstk
+          (widx + 1, wb1) -> mstk
+          (widx + 2, wb2) -> mstk
+          (widx + 3, wb3) -> mstk
+          m_sp + 1 -> m_sp
+          mid_seq + 1 -> mid_seq
+    (pmo - 10) ?
+      - : 0 -> pm_k
+      0 : 1 -> pm_k
+      + : 0 -> pm_k
+    when pm_k ->
+      (m_sp - 1) * 32 -> f4
+      f4 -> ridx
+      mstk[ridx] + mstk[ridx + 1] * 256 + mstk[ridx + 2] * 65536 + mstk[ridx + 3] * 16777216 -> m_top_id
+      f4 + 4 -> ridx
+      mstk[ridx] + mstk[ridx + 1] * 256 + mstk[ridx + 2] * 65536 + mstk[ridx + 3] * 16777216 -> m_top_expr
+      f4 + 8 -> ridx
+      mstk[ridx] + mstk[ridx + 1] * 256 + mstk[ridx + 2] * 65536 + mstk[ridx + 3] * 16777216 -> m_top_base
+      f4 + 12 -> ridx
+      mstk[ridx] + mstk[ridx + 1] * 256 + mstk[ridx + 2] * 65536 + mstk[ridx + 3] * 16777216 -> m_top_arm
+      (tk - 2) ?
+        - : 0 -> f1
+        0 : 1 -> f1
+        + : 0 -> f1
+      (tl - 1) ?
+        - : 0 -> f2
+        0 : 1 -> f2
+        + : 0 -> f2
+      (src[ta + 0] - 95) ?
+        - : 0 -> sk
+        0 : 1 -> sk
+        + : 0 -> sk
+      f2 * sk -> f2
+      when (f1 * f2) ->
+        (m_top_arm - 2) ?
+          - : 0 -> f3
+          0 : 1 -> f3
+          + : 0 -> f3
+        f3 ?
+          - : _
+          0 : _
+          + : 12 -> pmode
+        1 - f3 ?
+          - : _
+          0 : _
+          + : 3 -> pmode
+        1 -> tadv
+      when (1 - f1 * f2) ->
+        1 -> pmode
+        1 -> exp_val
+        m_top_expr ?
+          - : _
+          0 : _
+          + : 4 -> stmt_kind
+        1 - m_top_expr ?
+          - : _
+          0 : _
+          + : 5 -> stmt_kind
+        m_top_base -> flush_min
+    (pmo - 11) ?
+      - : 0 -> pm_k
+      0 : 1 -> pm_k
+      + : 0 -> pm_k
+    when pm_k ->
+      (tk - 2) ?
+        - : 0 -> f1
+        0 : 1 -> f1
+        + : 0 -> f1
+      when f1 ->
+        1 -> need_sym
+        ta -> q_off
+        tl -> q_len
+        0 -> need_add
+        1 -> tadv
+      (tk - 4) ?
+        - : 0 -> f2
+        0 : 1 -> f2
+        + : 0 -> f2
+      f2 ?
+        - : _
+        0 : _
+        + : 0 -> pmode
+    (pmo - 12) ?
+      - : 0 -> pm_k
+      0 : 1 -> pm_k
+      + : 0 -> pm_k
+    when pm_k ->
+      (m_sp - 1) * 32 -> f4
+      f4 -> ridx
+      mstk[ridx] + mstk[ridx + 1] * 256 + mstk[ridx + 2] * 65536 + mstk[ridx + 3] * 16777216 -> m_top_id
+      1 -> ir_en
+      14 -> ir_op
+      m_top_id -> ir_a
+      m_sp - 1 -> m_sp
+      0 -> pmode
+    when need_sym ->
+      (pmo - 0) ?
+        - : 0 -> f1
+        0 : 1 -> f1
+        + : 0 -> f1
+      (pmo - 7) ?
+        - : 0 -> f2
+        0 : 1 -> f2
+        + : 0 -> f2
+      (pmo - 1) ?
+        - : 0 -> f3
+        0 : 1 -> f3
+        + : 0 -> f3
+      (pmo - 11) ?
+        - : 0 -> f4
+        0 : 1 -> f4
+        + : 0 -> f4
+      (stmt_kind - 1) ?
+        - : 0 -> f0
+        0 : 1 -> f0
+        + : 0 -> f0
+      f1 * f0 ?
+        - : _
+        0 : _
+        + : 1 -> post_kind
+      f1 * (1 - f0) ?
+        - : _
+        0 : _
+        + : 2 -> post_kind
+      f2 ?
+        - : _
+        0 : _
+        + : 4 -> post_kind
+      f3 ?
+        - : _
+        0 : _
+        + : 5 -> post_kind
+      f4 ?
+        - : _
+        0 : _
+        + : 6 -> post_kind
+      tadv -> post_tadv
+      0 -> s_hit
+      0 -> s_off
+      0 -> s_sz
+      0 -> s_kind
+      0 -> sci
+      0 -> q_hash
+      1 -> lphase
+    when (1 - need_sym) ->
+      ti + tadv -> ti
+  (lpo - 1) ?
+    - : 0 -> lp_k
+    0 : 1 -> lp_k
+    + : 0 -> lp_k
+  when (lp_k * (1 - lp0)) ->
+    src[q_off + sci] -> cur_b
+    (q_hash * 131 + cur_b) % 512 -> q_hash
+    sci + 1 -> sci
+    (sci - q_len) ?
+      - : 0 -> f0
+      0 : 1 -> f0
+      + : 1 -> f0
+    when f0 ->
+      q_hash -> hslot
+      2 -> lphase
+  (lpo - 2) ?
+    - : 0 -> lp_k
+    0 : 1 -> lp_k
+    + : 0 -> lp_k
+  when (lp_k * (1 - lp0)) ->
+    hslot * 64 -> f1
+    sym[f1 + 49] -> sym_ml
+    (sym_ml - 0) ?
+      - : 0 -> f2
+      0 : 1 -> f2
+      + : 0 -> f2
+    (sym_ml - q_len) ?
+      - : 0 -> f3
+      0 : 1 -> f3
+      + : 0 -> f3
+    when f2 ->
+      need_add ?
+        - : _
+        0 : _
+        + : 0 -> sci
+      need_add ?
+        - : _
+        0 : _
+        + : 3 -> lphase
+      1 - need_add ?
+        - : _
+        0 : _
+        + : 4 -> lphase
+    when ((1 - f2) * f3) ->
+      0 -> sci
+      5 -> lphase
+    when ((1 - f2) * (1 - f3)) ->
+      (hslot + 1) % 512 -> hslot
+  (lpo - 3) ?
+    - : 0 -> lp_k
+    0 : 1 -> lp_k
+    + : 0 -> lp_k
+  when (lp_k * (1 - lp0)) ->
+    hslot * 64 -> f1
+    (f1 + sci, src[q_off + sci]) -> sym
+    sci + 1 -> sci
+    (sci - q_len) ?
+      - : 0 -> f3
+      0 : 1 -> f3
+      + : 1 -> f3
+    when f3 ->
+      (f1 + 48, add_kind) -> sym
+      (f1 + 49, q_len) -> sym
+      mem_off -> wtmp
+      f1 + 52 -> widx
+      wtmp % 256 -> wb0
+      wtmp / 256 -> wtmp
+      wtmp % 256 -> wb1
+      wtmp / 256 -> wtmp
+      wtmp % 256 -> wb2
+      wtmp / 256 -> wtmp
+      wtmp % 256 -> wb3
+      (widx, wb0) -> sym
+      (widx + 1, wb1) -> sym
+      (widx + 2, wb2) -> sym
+      (widx + 3, wb3) -> sym
+      add_sz -> wtmp
+      f1 + 56 -> widx
+      wtmp % 256 -> wb0
+      wtmp / 256 -> wtmp
+      wtmp % 256 -> wb1
+      wtmp / 256 -> wtmp
+      wtmp % 256 -> wb2
+      wtmp / 256 -> wtmp
+      wtmp % 256 -> wb3
+      (widx, wb0) -> sym
+      (widx + 1, wb1) -> sym
+      (widx + 2, wb2) -> sym
+      (widx + 3, wb3) -> sym
+      mem_off -> s_off
+      add_sz -> s_sz
+      add_kind -> s_kind
+      mem_off + ((add_sz + 7) / 8) * 8 -> mem_off
+      nsym + 1 -> nsym
+      4 -> lphase
+  (lpo - 4) ?
+    - : 0 -> lp_k
+    0 : 1 -> lp_k
+    + : 0 -> lp_k
+  when (lp_k * (1 - lp0)) ->
+    (post_kind - 1) ?
+      - : 0 -> f0
+      0 : 1 -> f0
+      + : 0 -> f0
+    f0 ?
+      - : _
+      0 : _
+      + : s_off -> tgt_off
+    (post_kind - 2) ?
+      - : 0 -> f0
+      0 : 1 -> f0
+      + : 0 -> f0
+    when f0 ->
+      s_off -> decl_off
+      s_sz -> decl_len
+      (stmt_kind - 3) ?
+        - : 0 -> f1
+        0 : 1 -> f1
+        + : 0 -> f1
+      f1 ?
+        - : _
+        0 : _
+        + : s_off -> wf_buf_off
+      f1 ?
+        - : _
+        0 : _
+        + : s_sz -> wf_buf_sz
+    (post_kind - 4) ?
+      - : 0 -> f0
+      0 : 1 -> f0
+      + : 0 -> f0
+    when f0 ->
+      l_sp * 32 -> f2
+      l_ind -> wtmp
+      f2 -> widx
+      wtmp % 256 -> wb0
+      wtmp / 256 -> wtmp
+      wtmp % 256 -> wb1
+      wtmp / 256 -> wtmp
+      wtmp % 256 -> wb2
+      wtmp / 256 -> wtmp
+      wtmp % 256 -> wb3
+      (widx, wb0) -> lstk
+      (widx + 1, wb1) -> lstk
+      (widx + 2, wb2) -> lstk
+      (widx + 3, wb3) -> lstk
+      s_off -> wtmp
+      f2 + 4 -> widx
+      wtmp % 256 -> wb0
+      wtmp / 256 -> wtmp
+      wtmp % 256 -> wb1
+      wtmp / 256 -> wtmp
+      wtmp % 256 -> wb2
+      wtmp / 256 -> wtmp
+      wtmp % 256 -> wb3
+      (widx, wb0) -> lstk
+      (widx + 1, wb1) -> lstk
+      (widx + 2, wb2) -> lstk
+      (widx + 3, wb3) -> lstk
+      0 -> wtmp
+      f2 + 8 -> widx
+      wtmp % 256 -> wb0
+      wtmp / 256 -> wtmp
+      wtmp % 256 -> wb1
+      wtmp / 256 -> wtmp
+      wtmp % 256 -> wb2
+      wtmp / 256 -> wtmp
+      wtmp % 256 -> wb3
+      (widx, wb0) -> lstk
+      (widx + 1, wb1) -> lstk
+      (widx + 2, wb2) -> lstk
+      (widx + 3, wb3) -> lstk
+      l_sp + 1 -> l_sp
+      1 -> ir_en
+      15 -> ir_op
+      s_off -> ir_a
+      l_nlo -> ir_b
+      l_nhi -> ir_c
+    (post_kind - 5) ?
+      - : 0 -> f0
+      0 : 1 -> f0
+      + : 0 -> f0
+    when f0 ->
+      (s_kind - 3) ?
+        - : 0 -> f3
+        0 : 1 -> f3
+        + : 0 -> f3
+      when f3 ->
+        op_sp * 16 -> f2
+        (f2, 21) -> opstk
+        (f2 + 1, 0) -> opstk
+        s_off -> wtmp
+        f2 + 4 -> widx
+        wtmp % 256 -> wb0
+        wtmp / 256 -> wtmp
+        wtmp % 256 -> wb1
+        wtmp / 256 -> wtmp
+        wtmp % 256 -> wb2
+        wtmp / 256 -> wtmp
+        wtmp % 256 -> wb3
+        (widx, wb0) -> opstk
+        (widx + 1, wb1) -> opstk
+        (widx + 2, wb2) -> opstk
+        (widx + 3, wb3) -> opstk
+        s_sz -> wtmp
+        f2 + 8 -> widx
+        wtmp % 256 -> wb0
+        wtmp / 256 -> wtmp
+        wtmp % 256 -> wb1
+        wtmp / 256 -> wtmp
+        wtmp % 256 -> wb2
+        wtmp / 256 -> wtmp
+        wtmp % 256 -> wb3
+        (widx, wb0) -> opstk
+        (widx + 1, wb1) -> opstk
+        (widx + 2, wb2) -> opstk
+        (widx + 3, wb3) -> opstk
+        op_sp + 1 -> op_sp
+      when (1 - f3) ->
+        1 -> ir_en
+        2 -> ir_op
+        s_off -> ir_a
+    (post_kind - 6) ?
+      - : 0 -> f0
+      0 : 1 -> f0
+      + : 0 -> f0
+    when f0 ->
+      (stmt_kind - 2) ?
+        - : 0 -> f3
+        0 : 1 -> f3
+        + : 0 -> f3
+      when f3 ->
+        1 -> ir_en
+        5 -> ir_op
+        s_off -> ir_a
+        s_sz -> ir_b
+      when (1 - f3) ->
+        1 -> ir_en
+        3 -> ir_op
+        s_off -> ir_a
+      (stmt_kind - 5) ?
+        - : 0 -> f4
+        0 : 1 -> f4
+        + : 0 -> f4
+      when f4 ->
+        (m_sp - 1) * 32 -> f5
+        f5 + 12 -> ridx
+        mstk[ridx] + mstk[ridx + 1] * 256 + mstk[ridx + 2] * 65536 + mstk[ridx + 3] * 16777216 -> m_top_arm
+        (m_top_arm - 2) ?
+          - : 0 -> f6
+          0 : 1 -> f6
+          + : 0 -> f6
+        1 - f6 ?
+          - : _
+          0 : _
+          + : 3 -> pmode
+        f6 ?
+          - : _
+          0 : _
+          + : 12 -> pmode
+    0 -> lphase
+    ti + post_tadv -> ti
+  (lpo - 5) ?
+    - : 0 -> lp_k
+    0 : 1 -> lp_k
+    + : 0 -> lp_k
+  when (lp_k * (1 - lp0)) ->
+    hslot * 64 -> f1
+    src[q_off + sci] -> cur_b
+    sym[f1 + sci] -> sym_b
+    (cur_b - sym_b) ?
+      - : 0 -> f2
+      0 : 1 -> f2
+      + : 0 -> f2
+    when (1 - f2) ->
+      (hslot + 1) % 512 -> hslot
+      2 -> lphase
+    when f2 ->
+      sci + 1 -> sci
+      (sci - q_len) ?
+        - : 0 -> f3
+        0 : 1 -> f3
+        + : 1 -> f3
+      when f3 ->
+        1 -> s_hit
+        sym[f1 + 48] -> s_kind
+        f1 + 52 -> ridx
+        sym[ridx] + sym[ridx + 1] * 256 + sym[ridx + 2] * 65536 + sym[ridx + 3] * 16777216 -> s_off
+        f1 + 56 -> ridx
+        sym[ridx] + sym[ridx + 1] * 256 + sym[ridx + 2] * 65536 + sym[ridx + 3] * 16777216 -> s_sz
+        4 -> lphase
+  when ir_en ->
+    ir_op -> wtmp
+    ir_p -> widx
+    wtmp % 256 -> wb0
+    wtmp / 256 -> wtmp
+    wtmp % 256 -> wb1
+    wtmp / 256 -> wtmp
+    wtmp % 256 -> wb2
+    wtmp / 256 -> wtmp
+    wtmp % 256 -> wb3
+    (widx, wb0) -> ir
+    (widx + 1, wb1) -> ir
+    (widx + 2, wb2) -> ir
+    (widx + 3, wb3) -> ir
+    ir_a -> wtmp
+    ir_p + 4 -> widx
+    wtmp % 256 -> wb0
+    wtmp / 256 -> wtmp
+    wtmp % 256 -> wb1
+    wtmp / 256 -> wtmp
+    wtmp % 256 -> wb2
+    wtmp / 256 -> wtmp
+    wtmp % 256 -> wb3
+    (widx, wb0) -> ir
+    (widx + 1, wb1) -> ir
+    (widx + 2, wb2) -> ir
+    (widx + 3, wb3) -> ir
+    ir_b -> wtmp
+    ir_p + 8 -> widx
+    wtmp % 256 -> wb0
+    wtmp / 256 -> wtmp
+    wtmp % 256 -> wb1
+    wtmp / 256 -> wtmp
+    wtmp % 256 -> wb2
+    wtmp / 256 -> wtmp
+    wtmp % 256 -> wb3
+    (widx, wb0) -> ir
+    (widx + 1, wb1) -> ir
+    (widx + 2, wb2) -> ir
+    (widx + 3, wb3) -> ir
+    ir_c -> wtmp
+    ir_p + 12 -> widx
+    wtmp % 256 -> wb0
+    wtmp / 256 -> wtmp
+    wtmp % 256 -> wb1
+    wtmp / 256 -> wtmp
+    wtmp % 256 -> wb2
+    wtmp / 256 -> wtmp
+    wtmp % 256 -> wb3
+    (widx, wb0) -> ir
+    (widx + 1, wb1) -> ir
+    (widx + 2, wb2) -> ir
+    (widx + 3, wb3) -> ir
+    ir_p + 16 -> ir_p
+0..16 | cli ->
+  when (1 - l_sp) ->
+    break
+  (l_sp - 1) * 32 -> f2
+  f2 + 4 -> ridx
+  lstk[ridx] + lstk[ridx + 1] * 256 + lstk[ridx + 2] * 65536 + lstk[ridx + 3] * 16777216 -> s_top_vo
+  f2 + 8 -> ridx
+  lstk[ridx] + lstk[ridx + 1] * 256 + lstk[ridx + 2] * 65536 + lstk[ridx + 3] * 16777216 -> s_top_kind
+  s_top_kind ?
+    - : _
+    0 : _
+    + : 21 -> ir_op
+  1 - s_top_kind ?
+    - : _
+    0 : _
+    + : 16 -> ir_op
+  ir_op -> wtmp
+  ir_p -> widx
+  wtmp % 256 -> wb0
+  wtmp / 256 -> wtmp
+  wtmp % 256 -> wb1
+  wtmp / 256 -> wtmp
+  wtmp % 256 -> wb2
+  wtmp / 256 -> wtmp
+  wtmp % 256 -> wb3
+  (widx, wb0) -> ir
+  (widx + 1, wb1) -> ir
+  (widx + 2, wb2) -> ir
+  (widx + 3, wb3) -> ir
+  s_top_vo -> wtmp
+  ir_p + 4 -> widx
+  wtmp % 256 -> wb0
+  wtmp / 256 -> wtmp
+  wtmp % 256 -> wb1
+  wtmp / 256 -> wtmp
+  wtmp % 256 -> wb2
+  wtmp / 256 -> wtmp
+  wtmp % 256 -> wb3
+  (widx, wb0) -> ir
+  (widx + 1, wb1) -> ir
+  (widx + 2, wb2) -> ir
+  (widx + 3, wb3) -> ir
+  ir_p + 16 -> ir_p
+  l_sp - 1 -> l_sp
+state nir: i64 = 0
+state ii: i64 = 0
+state ib: i64 = 0
+state iop: i64 = 0
+state ia: i64 = 0
+state ibv: i64 = 0
+state ic: i64 = 0
+state cp: i64 = 176
+state est: i64 = 0
+state ew: i64 = 0
+state een: i64 = 0
+state eadv: i64 = 0
+state lqv: i64 = 0
+state lq0: i64 = 0
+state lq1: i64 = 0
+state lq2: i64 = 0
+state lq3: i64 = 0
+state pl_sp: i64 = 0
+state pm_sp: i64 = 0
+state pw_sp: i64 = 0
+state brk_cnt: i64 = 0
+state p_off: i64 = 0
+state p_tgt: i64 = 0
+state p_rel: i64 = 0
+state p_w: i64 = 0
+state pend_push: i64 = 0
+state p_en: i64 = 0
+state r_tmp: i64 = 0
+state dyn_rb: i64 = 0
+state dyn_rva: i64 = 0
+state r_lo: i64 = 0
+state r_hi: i64 = 0
+ir_p / 16 -> nir
+(0, 127) -> out
+(1, 69) -> out
+(2, 76) -> out
+(3, 70) -> out
+(4, 2) -> out
+(5, 1) -> out
+(6, 1) -> out
+(16, 2) -> out
+(18, 183) -> out
+(20, 1) -> out
+(32, 64) -> out
+(52, 64) -> out
+(54, 56) -> out
+(56, 2) -> out
+4194480 -> wtmp
+24 -> widx
+wtmp % 256 -> wb0
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb1
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb2
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb3
+(widx, wb0) -> out
+(widx + 1, wb1) -> out
+(widx + 2, wb2) -> out
+(widx + 3, wb3) -> out
+1 -> wtmp
+64 -> widx
+wtmp % 256 -> wb0
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb1
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb2
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb3
+(widx, wb0) -> out
+(widx + 1, wb1) -> out
+(widx + 2, wb2) -> out
+(widx + 3, wb3) -> out
+5 -> wtmp
+68 -> widx
+wtmp % 256 -> wb0
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb1
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb2
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb3
+(widx, wb0) -> out
+(widx + 1, wb1) -> out
+(widx + 2, wb2) -> out
+(widx + 3, wb3) -> out
+4194304 -> wtmp
+80 -> widx
+wtmp % 256 -> wb0
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb1
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb2
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb3
+(widx, wb0) -> out
+(widx + 1, wb1) -> out
+(widx + 2, wb2) -> out
+(widx + 3, wb3) -> out
+4194304 -> wtmp
+88 -> widx
+wtmp % 256 -> wb0
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb1
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb2
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb3
+(widx, wb0) -> out
+(widx + 1, wb1) -> out
+(widx + 2, wb2) -> out
+(widx + 3, wb3) -> out
+262144 -> wtmp
+96 -> widx
+wtmp % 256 -> wb0
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb1
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb2
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb3
+(widx, wb0) -> out
+(widx + 1, wb1) -> out
+(widx + 2, wb2) -> out
+(widx + 3, wb3) -> out
+262144 -> wtmp
+104 -> widx
+wtmp % 256 -> wb0
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb1
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb2
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb3
+(widx, wb0) -> out
+(widx + 1, wb1) -> out
+(widx + 2, wb2) -> out
+(widx + 3, wb3) -> out
+65536 -> wtmp
+112 -> widx
+wtmp % 256 -> wb0
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb1
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb2
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb3
+(widx, wb0) -> out
+(widx + 1, wb1) -> out
+(widx + 2, wb2) -> out
+(widx + 3, wb3) -> out
+1 -> wtmp
+120 -> widx
+wtmp % 256 -> wb0
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb1
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb2
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb3
+(widx, wb0) -> out
+(widx + 1, wb1) -> out
+(widx + 2, wb2) -> out
+(widx + 3, wb3) -> out
+4 -> wtmp
+124 -> widx
+wtmp % 256 -> wb0
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb1
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb2
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb3
+(widx, wb0) -> out
+(widx + 1, wb1) -> out
+(widx + 2, wb2) -> out
+(widx + 3, wb3) -> out
+262144 -> wtmp
+128 -> widx
+wtmp % 256 -> wb0
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb1
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb2
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb3
+(widx, wb0) -> out
+(widx + 1, wb1) -> out
+(widx + 2, wb2) -> out
+(widx + 3, wb3) -> out
+4456448 -> wtmp
+136 -> widx
+wtmp % 256 -> wb0
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb1
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb2
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb3
+(widx, wb0) -> out
+(widx + 1, wb1) -> out
+(widx + 2, wb2) -> out
+(widx + 3, wb3) -> out
+4456448 -> wtmp
+144 -> widx
+wtmp % 256 -> wb0
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb1
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb2
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb3
+(widx, wb0) -> out
+(widx + 1, wb1) -> out
+(widx + 2, wb2) -> out
+(widx + 3, wb3) -> out
+ro_p -> wtmp
+152 -> widx
+wtmp % 256 -> wb0
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb1
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb2
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb3
+(widx, wb0) -> out
+(widx + 1, wb1) -> out
+(widx + 2, wb2) -> out
+(widx + 3, wb3) -> out
+ro_p -> wtmp
+160 -> widx
+wtmp % 256 -> wb0
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb1
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb2
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb3
+(widx, wb0) -> out
+(widx + 1, wb1) -> out
+(widx + 2, wb2) -> out
+(widx + 3, wb3) -> out
+65536 -> wtmp
+168 -> widx
+wtmp % 256 -> wb0
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb1
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb2
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb3
+(widx, wb0) -> out
+(widx + 1, wb1) -> out
+(widx + 2, wb2) -> out
+(widx + 3, wb3) -> out
+3531603987 -> wtmp
+cp -> widx
+wtmp % 256 -> wb0
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb1
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb2
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb3
+(widx, wb0) -> out
+(widx + 1, wb1) -> out
+(widx + 2, wb2) -> out
+(widx + 3, wb3) -> out
+cp + 4 -> cp
+4070574227 -> wtmp
+cp -> widx
+wtmp % 256 -> wb0
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb1
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb2
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb3
+(widx, wb0) -> out
+(widx + 1, wb1) -> out
+(widx + 2, wb2) -> out
+(widx + 3, wb3) -> out
+cp + 4 -> cp
+3531603968 -> wtmp
+cp -> widx
+wtmp % 256 -> wb0
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb1
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb2
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb3
+(widx, wb0) -> out
+(widx + 1, wb1) -> out
+(widx + 2, wb2) -> out
+(widx + 3, wb3) -> out
+cp + 4 -> cp
+3531603969 -> wtmp
+cp -> widx
+wtmp % 256 -> wb0
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb1
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb2
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb3
+(widx, wb0) -> out
+(widx + 1, wb1) -> out
+(widx + 2, wb2) -> out
+(widx + 3, wb3) -> out
+cp + 4 -> cp
+4070574081 -> wtmp
+cp -> widx
+wtmp % 256 -> wb0
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb1
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb2
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb3
+(widx, wb0) -> out
+(widx + 1, wb1) -> out
+(widx + 2, wb2) -> out
+(widx + 3, wb3) -> out
+cp + 4 -> cp
+3531604066 -> wtmp
+cp -> widx
+wtmp % 256 -> wb0
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb1
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb2
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb3
+(widx, wb0) -> out
+(widx + 1, wb1) -> out
+(widx + 2, wb2) -> out
+(widx + 3, wb3) -> out
+cp + 4 -> cp
+3531605059 -> wtmp
+cp -> widx
+wtmp % 256 -> wb0
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb1
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb2
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb3
+(widx, wb0) -> out
+(widx + 1, wb1) -> out
+(widx + 2, wb2) -> out
+(widx + 3, wb3) -> out
+cp + 4 -> cp
+2457862148 -> wtmp
+cp -> widx
+wtmp % 256 -> wb0
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb1
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb2
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb3
+(widx, wb0) -> out
+(widx + 1, wb1) -> out
+(widx + 2, wb2) -> out
+(widx + 3, wb3) -> out
+cp + 4 -> cp
+3531603973 -> wtmp
+cp -> widx
+wtmp % 256 -> wb0
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb1
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb2
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb3
+(widx, wb0) -> out
+(widx + 1, wb1) -> out
+(widx + 2, wb2) -> out
+(widx + 3, wb3) -> out
+cp + 4 -> cp
+3531611080 -> wtmp
+cp -> widx
+wtmp % 256 -> wb0
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb1
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb2
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb3
+(widx, wb0) -> out
+(widx + 1, wb1) -> out
+(widx + 2, wb2) -> out
+(widx + 3, wb3) -> out
+cp + 4 -> cp
+3556769793 -> wtmp
+cp -> widx
+wtmp % 256 -> wb0
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb1
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb2
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb3
+(widx, wb0) -> out
+(widx + 1, wb1) -> out
+(widx + 2, wb2) -> out
+(widx + 3, wb3) -> out
+cp + 4 -> cp
+2334064660 -> wtmp
+cp -> widx
+wtmp % 256 -> wb0
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb1
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb2
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb3
+(widx, wb0) -> out
+(widx + 1, wb1) -> out
+(widx + 2, wb2) -> out
+(widx + 3, wb3) -> out
+cp + 4 -> cp
+0..524288 | cgi ->
+  when (ii - nir + 1) ->
+    break
+  0 -> een
+  0 -> ew
+  0 -> eadv
+  0 -> p_en
+  0 -> p_off
+  ii * 16 -> ib
+  ib -> ridx
+  ir[ridx] + ir[ridx + 1] * 256 + ir[ridx + 2] * 65536 + ir[ridx + 3] * 16777216 -> iop
+  ib + 4 -> ridx
+  ir[ridx] + ir[ridx + 1] * 256 + ir[ridx + 2] * 65536 + ir[ridx + 3] * 16777216 -> ia
+  ib + 8 -> ridx
+  ir[ridx] + ir[ridx + 1] * 256 + ir[ridx + 2] * 65536 + ir[ridx + 3] * 16777216 -> ibv
+  ib + 12 -> ridx
+  ir[ridx] + ir[ridx + 1] * 256 + ir[ridx + 2] * 65536 + ir[ridx + 3] * 16777216 -> ic
+  (iop - 1) ?
+    - : 0 -> f0
+    0 : 1 -> f0
+    + : 0 -> f0
+  when f0 ->
+    ia + ibv * 4294967296 -> lqv
+    lqv % 65536 -> lq0
+    (lqv / 65536) % 65536 -> lq1
+    (lqv / 4294967296) % 65536 -> lq2
+    lqv / 281474976710656 -> lq3
+    (est - 0) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 ->
+      1 -> een
+      3531603968 + lq0 * 32 + 0 -> ew
+    (est - 1) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq1 ->
+      1 -> een
+      4070572032 + lq1 * 32 + 0 -> ew
+    (est - 2) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq2 ->
+      1 -> een
+      4072669184 + lq2 * 32 + 0 -> ew
+    (est - 3) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq3 ->
+      1 -> een
+      4074766336 + lq3 * 32 + 0 -> ew
+    (est - 4) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 4162785248 -> ew
+    (est - 5) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> eadv
+  (iop - 2) ?
+    - : 0 -> f0
+    0 : 1 -> f0
+    + : 0 -> f0
+  when f0 ->
+    ia -> lqv
+    lqv % 65536 -> lq0
+    (lqv / 65536) % 65536 -> lq1
+    (lqv / 4294967296) % 65536 -> lq2
+    lqv / 281474976710656 -> lq3
+    (est - 0) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 ->
+      1 -> een
+      3531603968 + lq0 * 32 + 9 -> ew
+    (est - 1) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq1 ->
+      1 -> een
+      4070572032 + lq1 * 32 + 9 -> ew
+    (est - 2) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq2 ->
+      1 -> een
+      4072669184 + lq2 * 32 + 9 -> ew
+    (est - 3) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq3 ->
+      1 -> een
+      4074766336 + lq3 * 32 + 9 -> ew
+    (est - 4) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 2332623497 -> ew
+    (est - 5) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 4181721376 -> ew
+    (est - 6) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 4162785248 -> ew
+    (est - 7) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> eadv
+  (iop - 3) ?
+    - : 0 -> f0
+    0 : 1 -> f0
+    + : 0 -> f0
+  when f0 ->
+    (est - 0) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 4165011424 -> ew
+    ia -> lqv
+    lqv % 65536 -> lq0
+    (lqv / 65536) % 65536 -> lq1
+    (lqv / 4294967296) % 65536 -> lq2
+    lqv / 281474976710656 -> lq3
+    (est - 1) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 ->
+      1 -> een
+      3531603968 + lq0 * 32 + 9 -> ew
+    (est - 2) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq1 ->
+      1 -> een
+      4070572032 + lq1 * 32 + 9 -> ew
+    (est - 3) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq2 ->
+      1 -> een
+      4072669184 + lq2 * 32 + 9 -> ew
+    (est - 4) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq3 ->
+      1 -> een
+      4074766336 + lq3 * 32 + 9 -> ew
+    (est - 5) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 2332623497 -> ew
+    (est - 6) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 4177527072 -> ew
+    (est - 7) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> eadv
+  (iop - 4) ?
+    - : 0 -> f0
+    0 : 1 -> f0
+    + : 0 -> f0
+  when f0 ->
+    (est - 0) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 4165011424 -> ew
+    (est - 1) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 3531603977 -> ew
+    (est - 2) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 4043309087 -> ew
+    (est - 3) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 2592125216 -> ew
+    ibv - 1 -> lqv
+    lqv % 65536 -> lq0
+    (lqv / 65536) % 65536 -> lq1
+    (lqv / 4294967296) % 65536 -> lq2
+    lqv / 281474976710656 -> lq3
+    (est - 4) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 ->
+      1 -> een
+      3531603968 + lq0 * 32 + 9 -> ew
+    (est - 5) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq1 ->
+      1 -> een
+      4070572032 + lq1 * 32 + 9 -> ew
+    (est - 6) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq2 ->
+      1 -> een
+      4072669184 + lq2 * 32 + 9 -> ew
+    (est - 7) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq3 ->
+      1 -> een
+      4074766336 + lq3 * 32 + 9 -> ew
+    (est - 8) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 3943235615 -> ew
+    (est - 9) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 2592129312 -> ew
+    ia -> lqv
+    lqv % 65536 -> lq0
+    (lqv / 65536) % 65536 -> lq1
+    (lqv / 4294967296) % 65536 -> lq2
+    lqv / 281474976710656 -> lq3
+    (est - 10) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 ->
+      1 -> een
+      3531603968 + lq0 * 32 + 10 -> ew
+    (est - 11) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq1 ->
+      1 -> een
+      4070572032 + lq1 * 32 + 10 -> ew
+    (est - 12) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq2 ->
+      1 -> een
+      4072669184 + lq2 * 32 + 10 -> ew
+    (est - 13) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq3 ->
+      1 -> een
+      4074766336 + lq3 * 32 + 10 -> ew
+    (est - 14) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 2332689034 -> ew
+    (est - 15) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 945842496 -> ew
+    (est - 16) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 4162785248 -> ew
+    (est - 17) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> eadv
+  (iop - 5) ?
+    - : 0 -> f0
+    0 : 1 -> f0
+    + : 0 -> f0
+  when f0 ->
+    (est - 0) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 4165011424 -> ew
+    (est - 1) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 4165011433 -> ew
+    (est - 2) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 3531603978 -> ew
+    (est - 3) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 4043309375 -> ew
+    (est - 4) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 2592715081 -> ew
+    ibv - 1 -> lqv
+    lqv % 65536 -> lq0
+    (lqv / 65536) % 65536 -> lq1
+    (lqv / 4294967296) % 65536 -> lq2
+    lqv / 281474976710656 -> lq3
+    (est - 5) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 ->
+      1 -> een
+      3531603968 + lq0 * 32 + 10 -> ew
+    (est - 6) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq1 ->
+      1 -> een
+      4070572032 + lq1 * 32 + 10 -> ew
+    (est - 7) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq2 ->
+      1 -> een
+      4072669184 + lq2 * 32 + 10 -> ew
+    (est - 8) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq3 ->
+      1 -> een
+      4074766336 + lq3 * 32 + 10 -> ew
+    (est - 9) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 3943301439 -> ew
+    (est - 10) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 2592719177 -> ew
+    ia -> lqv
+    lqv % 65536 -> lq0
+    (lqv / 65536) % 65536 -> lq1
+    (lqv / 4294967296) % 65536 -> lq2
+    lqv / 281474976710656 -> lq3
+    (est - 11) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 ->
+      1 -> een
+      3531603968 + lq0 * 32 + 10 -> ew
+    (est - 12) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq1 ->
+      1 -> een
+      4070572032 + lq1 * 32 + 10 -> ew
+    (est - 13) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq2 ->
+      1 -> een
+      4072669184 + lq2 * 32 + 10 -> ew
+    (est - 14) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq3 ->
+      1 -> een
+      4074766336 + lq3 * 32 + 10 -> ew
+    (est - 15) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 2332689034 -> ew
+    (est - 16) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 942238016 -> ew
+    (est - 17) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> eadv
+  (iop - 6) ?
+    - : 0 -> f0
+    0 : 1 -> f0
+    + : 0 -> f0
+  when f0 ->
+    (est - 0) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 4165011425 -> ew
+    (est - 1) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 4165011424 -> ew
+    (est - 2) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 2332098560 -> ew
+    (est - 3) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 4162785248 -> ew
+    (est - 4) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> eadv
+  (iop - 7) ?
+    - : 0 -> f0
+    0 : 1 -> f0
+    + : 0 -> f0
+  when f0 ->
+    (est - 0) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 4165011425 -> ew
+    (est - 1) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 4165011424 -> ew
+    (est - 2) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 3405840384 -> ew
+    (est - 3) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 4162785248 -> ew
+    (est - 4) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> eadv
+  (iop - 8) ?
+    - : 0 -> f0
+    0 : 1 -> f0
+    + : 0 -> f0
+  when f0 ->
+    (est - 0) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 4165011425 -> ew
+    (est - 1) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 4165011424 -> ew
+    (est - 2) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 2600565760 -> ew
+    (est - 3) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 4162785248 -> ew
+    (est - 4) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> eadv
+  (iop - 9) ?
+    - : 0 -> f0
+    0 : 1 -> f0
+    + : 0 -> f0
+  when f0 ->
+    (est - 0) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 4165011425 -> ew
+    (est - 1) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 4165011424 -> ew
+    (est - 2) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 2596342784 -> ew
+    (est - 3) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 4162785248 -> ew
+    (est - 4) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> eadv
+  (iop - 10) ?
+    - : 0 -> f0
+    0 : 1 -> f0
+    + : 0 -> f0
+  when f0 ->
+    (est - 0) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 4165011425 -> ew
+    (est - 1) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 4165011424 -> ew
+    (est - 2) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 2596342786 -> ew
+    (est - 3) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 2600566848 -> ew
+    (est - 4) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 4162785248 -> ew
+    (est - 5) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> eadv
+  (iop - 11) ?
+    - : 0 -> f0
+    0 : 1 -> f0
+    + : 0 -> f0
+  when f0 ->
+    (est - 0) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 4165011424 -> ew
+    (est - 1) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 3405775840 -> ew
+    (est - 2) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 4162785248 -> ew
+    (est - 3) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> eadv
+  (iop - 17) ?
+    - : 0 -> f0
+    0 : 1 -> f0
+    + : 0 -> f0
+  when f0 ->
+    (est - 0) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 3531604000 -> ew
+    ia -> lqv
+    lqv % 65536 -> lq0
+    (lqv / 65536) % 65536 -> lq1
+    (lqv / 4294967296) % 65536 -> lq2
+    lqv / 281474976710656 -> lq3
+    (est - 1) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 ->
+      1 -> een
+      3531603968 + lq0 * 32 + 1 -> ew
+    (est - 2) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq1 ->
+      1 -> een
+      4070572032 + lq1 * 32 + 1 -> ew
+    (est - 3) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq2 ->
+      1 -> een
+      4072669184 + lq2 * 32 + 1 -> ew
+    (est - 4) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq3 ->
+      1 -> een
+      4074766336 + lq3 * 32 + 1 -> ew
+    (est - 5) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 2332099169 -> ew
+    ibv -> lqv
+    lqv % 65536 -> lq0
+    (lqv / 65536) % 65536 -> lq1
+    (lqv / 4294967296) % 65536 -> lq2
+    lqv / 281474976710656 -> lq3
+    (est - 6) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 ->
+      1 -> een
+      3531603968 + lq0 * 32 + 2 -> ew
+    (est - 7) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq1 ->
+      1 -> een
+      4070572032 + lq1 * 32 + 2 -> ew
+    (est - 8) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq2 ->
+      1 -> een
+      4072669184 + lq2 * 32 + 2 -> ew
+    (est - 9) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq3 ->
+      1 -> een
+      4074766336 + lq3 * 32 + 2 -> ew
+    (est - 10) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 3531606024 -> ew
+    (est - 11) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 3556769793 -> ew
+    (est - 12) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> eadv
+  (iop - 18) ?
+    - : 0 -> f0
+    0 : 1 -> f0
+    + : 0 -> f0
+  when f0 ->
+    (est - 0) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 2457865312 -> ew
+    ia -> lqv
+    lqv % 65536 -> lq0
+    (lqv / 65536) % 65536 -> lq1
+    (lqv / 4294967296) % 65536 -> lq2
+    lqv / 281474976710656 -> lq3
+    (est - 1) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 ->
+      1 -> een
+      3531603968 + lq0 * 32 + 1 -> ew
+    (est - 2) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq1 ->
+      1 -> een
+      4070572032 + lq1 * 32 + 1 -> ew
+    (est - 3) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq2 ->
+      1 -> een
+      4072669184 + lq2 * 32 + 1 -> ew
+    (est - 4) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq3 ->
+      1 -> een
+      4074766336 + lq3 * 32 + 1 -> ew
+    (est - 5) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 2332099169 -> ew
+    (est - 6) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 3531603970 -> ew
+    (est - 7) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 3531603971 -> ew
+    (est - 8) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 3531605768 -> ew
+    (est - 9) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 3556769793 -> ew
+    (est - 10) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 4043309087 -> ew
+    (est - 11) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 1409286282 -> ew
+    (est - 12) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 3531604000 -> ew
+    (est - 13) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 3531606984 -> ew
+    (est - 14) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 3556769793 -> ew
+    (est - 15) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 2334064661 -> ew
+    ibv -> lqv
+    lqv % 65536 -> lq0
+    (lqv / 65536) % 65536 -> lq1
+    (lqv / 4294967296) % 65536 -> lq2
+    lqv / 281474976710656 -> lq3
+    (est - 16) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 ->
+      1 -> een
+      3531603968 + lq0 * 32 + 1 -> ew
+    (est - 17) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq1 ->
+      1 -> een
+      4070572032 + lq1 * 32 + 1 -> ew
+    (est - 18) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq2 ->
+      1 -> een
+      4072669184 + lq2 * 32 + 1 -> ew
+    (est - 19) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq3 ->
+      1 -> een
+      4074766336 + lq3 * 32 + 1 -> ew
+    (est - 20) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 2332099201 -> ew
+    ic -> lqv
+    lqv % 65536 -> lq0
+    (lqv / 65536) % 65536 -> lq1
+    (lqv / 4294967296) % 65536 -> lq2
+    lqv / 281474976710656 -> lq3
+    (est - 21) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 ->
+      1 -> een
+      3531603968 + lq0 * 32 + 2 -> ew
+    (est - 22) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq1 ->
+      1 -> een
+      4070572032 + lq1 * 32 + 2 -> ew
+    (est - 23) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq2 ->
+      1 -> een
+      4072669184 + lq2 * 32 + 2 -> ew
+    (est - 24) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq3 ->
+      1 -> een
+      4074766336 + lq3 * 32 + 2 -> ew
+    (est - 25) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 3531605992 -> ew
+    (est - 26) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 3556769793 -> ew
+    (est - 27) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 2334065312 -> ew
+    (est - 28) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 3531605800 -> ew
+    (est - 29) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 3556769793 -> ew
+    (est - 30) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> eadv
+  (iop - 19) ?
+    - : 0 -> f0
+    0 : 1 -> f0
+    + : 0 -> f0
+  when f0 ->
+    (est - 0) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 4165011446 -> ew
+    (est - 1) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 3531603977 -> ew
+    (est - 2) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 4043309791 -> ew
+    (est - 3) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 2593567030 -> ew
+    ic -> lqv
+    lqv % 65536 -> lq0
+    (lqv / 65536) % 65536 -> lq1
+    (lqv / 4294967296) % 65536 -> lq2
+    lqv / 281474976710656 -> lq3
+    (est - 4) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 ->
+      1 -> een
+      3531603968 + lq0 * 32 + 9 -> ew
+    (est - 5) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq1 ->
+      1 -> een
+      4070572032 + lq1 * 32 + 9 -> ew
+    (est - 6) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq2 ->
+      1 -> een
+      4072669184 + lq2 * 32 + 9 -> ew
+    (est - 7) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq3 ->
+      1 -> een
+      4074766336 + lq3 * 32 + 9 -> ew
+    (est - 8) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 3943236319 -> ew
+    (est - 9) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 2593571126 -> ew
+    (est - 10) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 2457865312 -> ew
+    ia -> lqv
+    lqv % 65536 -> lq0
+    (lqv / 65536) % 65536 -> lq1
+    (lqv / 4294967296) % 65536 -> lq2
+    lqv / 281474976710656 -> lq3
+    (est - 11) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 ->
+      1 -> een
+      3531603968 + lq0 * 32 + 1 -> ew
+    (est - 12) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq1 ->
+      1 -> een
+      4070572032 + lq1 * 32 + 1 -> ew
+    (est - 13) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq2 ->
+      1 -> een
+      4072669184 + lq2 * 32 + 1 -> ew
+    (est - 14) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq3 ->
+      1 -> een
+      4074766336 + lq3 * 32 + 1 -> ew
+    (est - 15) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 2332099169 -> ew
+    (est - 16) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 3531622434 -> ew
+    (est - 17) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 3531619747 -> ew
+    (est - 18) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 3531605768 -> ew
+    (est - 19) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 3556769793 -> ew
+    (est - 20) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 4043309087 -> ew
+    (est - 21) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 1409286282 -> ew
+    (est - 22) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 3531604000 -> ew
+    (est - 23) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 3531606984 -> ew
+    (est - 24) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 3556769793 -> ew
+    (est - 25) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 2334064661 -> ew
+    ibv -> lqv
+    lqv % 65536 -> lq0
+    (lqv / 65536) % 65536 -> lq1
+    (lqv / 4294967296) % 65536 -> lq2
+    lqv / 281474976710656 -> lq3
+    (est - 26) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 ->
+      1 -> een
+      3531603968 + lq0 * 32 + 1 -> ew
+    (est - 27) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq1 ->
+      1 -> een
+      4070572032 + lq1 * 32 + 1 -> ew
+    (est - 28) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq2 ->
+      1 -> een
+      4072669184 + lq2 * 32 + 1 -> ew
+    (est - 29) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq3 ->
+      1 -> een
+      4074766336 + lq3 * 32 + 1 -> ew
+    (est - 30) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 2332099201 -> ew
+    (est - 31) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 2334065346 -> ew
+    (est - 32) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 3531606024 -> ew
+    (est - 33) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 3556769793 -> ew
+    (est - 34) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 2334065312 -> ew
+    (est - 35) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 3531605800 -> ew
+    (est - 36) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 3556769793 -> ew
+    (est - 37) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> eadv
+  (iop - 15) ?
+    - : 0 -> f0
+    0 : 1 -> f0
+    + : 0 -> f0
+  when f0 ->
+    ia -> lqv
+    lqv % 65536 -> lq0
+    (lqv / 65536) % 65536 -> lq1
+    (lqv / 4294967296) % 65536 -> lq2
+    lqv / 281474976710656 -> lq3
+    (est - 0) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 ->
+      1 -> een
+      3531603968 + lq0 * 32 + 9 -> ew
+    (est - 1) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq1 ->
+      1 -> een
+      4070572032 + lq1 * 32 + 9 -> ew
+    (est - 2) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq2 ->
+      1 -> een
+      4072669184 + lq2 * 32 + 9 -> ew
+    (est - 3) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq3 ->
+      1 -> een
+      4074766336 + lq3 * 32 + 9 -> ew
+    (est - 4) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 2332623497 -> ew
+    (est - 5) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 4177527103 -> ew
+    (est - 6) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 ->
+      pl_sp * 32 -> f2
+      cp -> wtmp
+      f2 -> widx
+      wtmp % 256 -> wb0
+      wtmp / 256 -> wtmp
+      wtmp % 256 -> wb1
+      wtmp / 256 -> wtmp
+      wtmp % 256 -> wb2
+      wtmp / 256 -> wtmp
+      wtmp % 256 -> wb3
+      (widx, wb0) -> plstk
+      (widx + 1, wb1) -> plstk
+      (widx + 2, wb2) -> plstk
+      (widx + 3, wb3) -> plstk
+    ia -> lqv
+    lqv % 65536 -> lq0
+    (lqv / 65536) % 65536 -> lq1
+    (lqv / 4294967296) % 65536 -> lq2
+    lqv / 281474976710656 -> lq3
+    (est - 6) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 ->
+      1 -> een
+      3531603968 + lq0 * 32 + 9 -> ew
+    (est - 7) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq1 ->
+      1 -> een
+      4070572032 + lq1 * 32 + 9 -> ew
+    (est - 8) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq2 ->
+      1 -> een
+      4072669184 + lq2 * 32 + 9 -> ew
+    (est - 9) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq3 ->
+      1 -> een
+      4074766336 + lq3 * 32 + 9 -> ew
+    (est - 10) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 2332623497 -> ew
+    (est - 11) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 4181721386 -> ew
+    ibv + ic * 4294967296 -> lqv
+    lqv % 65536 -> lq0
+    (lqv / 65536) % 65536 -> lq1
+    (lqv / 4294967296) % 65536 -> lq2
+    lqv / 281474976710656 -> lq3
+    (est - 12) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 ->
+      1 -> een
+      3531603968 + lq0 * 32 + 11 -> ew
+    (est - 13) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq1 ->
+      1 -> een
+      4070572032 + lq1 * 32 + 11 -> ew
+    (est - 14) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq2 ->
+      1 -> een
+      4072669184 + lq2 * 32 + 11 -> ew
+    (est - 15) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq3 ->
+      1 -> een
+      4074766336 + lq3 * 32 + 11 -> ew
+    (est - 16) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 3943367007 -> ew
+    (est - 17) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 ->
+      pl_sp * 32 -> f2
+      cp -> wtmp
+      f2 + 4 -> widx
+      wtmp % 256 -> wb0
+      wtmp / 256 -> wtmp
+      wtmp % 256 -> wb1
+      wtmp / 256 -> wtmp
+      wtmp % 256 -> wb2
+      wtmp / 256 -> wtmp
+      wtmp % 256 -> wb3
+      (widx, wb0) -> plstk
+      (widx + 1, wb1) -> plstk
+      (widx + 2, wb2) -> plstk
+      (widx + 3, wb3) -> plstk
+      0 -> wtmp
+      f2 + 8 -> widx
+      wtmp % 256 -> wb0
+      wtmp / 256 -> wtmp
+      wtmp % 256 -> wb1
+      wtmp / 256 -> wtmp
+      wtmp % 256 -> wb2
+      wtmp / 256 -> wtmp
+      wtmp % 256 -> wb3
+      (widx, wb0) -> plstk
+      (widx + 1, wb1) -> plstk
+      (widx + 2, wb2) -> plstk
+      (widx + 3, wb3) -> plstk
+      pl_sp + 1 -> pl_sp
+    (est - 17) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 1409286154 -> ew
+    (est - 18) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> eadv
+  (iop - 16) ?
+    - : 0 -> f0
+    0 : 1 -> f0
+    + : 0 -> f0
+  when f0 ->
+    ia -> lqv
+    lqv % 65536 -> lq0
+    (lqv / 65536) % 65536 -> lq1
+    (lqv / 4294967296) % 65536 -> lq2
+    lqv / 281474976710656 -> lq3
+    (est - 0) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 ->
+      1 -> een
+      3531603968 + lq0 * 32 + 9 -> ew
+    (est - 1) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq1 ->
+      1 -> een
+      4070572032 + lq1 * 32 + 9 -> ew
+    (est - 2) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq2 ->
+      1 -> een
+      4072669184 + lq2 * 32 + 9 -> ew
+    (est - 3) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 * lq3 ->
+      1 -> een
+      4074766336 + lq3 * 32 + 9 -> ew
+    (est - 4) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 2332623497 -> ew
+    (est - 5) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 4181721386 -> ew
+    (est - 6) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 2432697674 -> ew
+    (est - 7) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 4177527082 -> ew
+    (est - 8) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 ->
+      (pl_sp - 1) * 32 -> f2
+      f2 -> ridx
+      plstk[ridx] + plstk[ridx + 1] * 256 + plstk[ridx + 2] * 65536 + plstk[ridx + 3] * 16777216 -> p_tgt
+      (p_tgt - cp) / 4 -> p_rel
+      1 -> een
+      335544320 + ((p_rel + 67108864) % 67108864) -> ew
+    (est - 9) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 ->
+      (pl_sp - 1) * 32 -> f2
+      f2 + 4 -> ridx
+      plstk[ridx] + plstk[ridx + 1] * 256 + plstk[ridx + 2] * 65536 + plstk[ridx + 3] * 16777216 -> r_tmp
+      r_tmp -> p_off
+      cp -> p_tgt
+      (p_tgt - r_tmp) / 4 -> p_rel
+      1 -> p_en
+      1409286154 + ((p_rel + 524288) % 524288) * 32 -> p_w
+    (est - 10) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 ->
+      (pl_sp - 1) * 32 -> f2
+      f2 + 8 -> ridx
+      plstk[ridx] + plstk[ridx + 1] * 256 + plstk[ridx + 2] * 65536 + plstk[ridx + 3] * 16777216 -> brk_cnt
+      (brk_cnt - 0) ?
+        - : 0 -> f3
+        0 : 0 -> f3
+        + : 1 -> f3
+      when f3 ->
+        f2 + 12 -> ridx
+        plstk[ridx] + plstk[ridx + 1] * 256 + plstk[ridx + 2] * 65536 + plstk[ridx + 3] * 16777216 -> r_tmp
+        r_tmp -> p_off
+        (cp - r_tmp) / 4 -> p_rel
+        1 -> p_en
+        335544320 + ((p_rel + 67108864) % 67108864) -> p_w
+    (est - 11) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 ->
+      (pl_sp - 1) * 32 -> f2
+      f2 + 8 -> ridx
+      plstk[ridx] + plstk[ridx + 1] * 256 + plstk[ridx + 2] * 65536 + plstk[ridx + 3] * 16777216 -> brk_cnt
+      (brk_cnt - 1) ?
+        - : 0 -> f3
+        0 : 0 -> f3
+        + : 1 -> f3
+      when f3 ->
+        f2 + 16 -> ridx
+        plstk[ridx] + plstk[ridx + 1] * 256 + plstk[ridx + 2] * 65536 + plstk[ridx + 3] * 16777216 -> r_tmp
+        r_tmp -> p_off
+        (cp - r_tmp) / 4 -> p_rel
+        1 -> p_en
+        335544320 + ((p_rel + 67108864) % 67108864) -> p_w
+    (est - 12) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 ->
+      (pl_sp - 1) * 32 -> f2
+      f2 + 8 -> ridx
+      plstk[ridx] + plstk[ridx + 1] * 256 + plstk[ridx + 2] * 65536 + plstk[ridx + 3] * 16777216 -> brk_cnt
+      (brk_cnt - 2) ?
+        - : 0 -> f3
+        0 : 0 -> f3
+        + : 1 -> f3
+      when f3 ->
+        f2 + 20 -> ridx
+        plstk[ridx] + plstk[ridx + 1] * 256 + plstk[ridx + 2] * 65536 + plstk[ridx + 3] * 16777216 -> r_tmp
+        r_tmp -> p_off
+        (cp - r_tmp) / 4 -> p_rel
+        1 -> p_en
+        335544320 + ((p_rel + 67108864) % 67108864) -> p_w
+    (est - 13) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 ->
+      (pl_sp - 1) * 32 -> f2
+      f2 + 8 -> ridx
+      plstk[ridx] + plstk[ridx + 1] * 256 + plstk[ridx + 2] * 65536 + plstk[ridx + 3] * 16777216 -> brk_cnt
+      (brk_cnt - 3) ?
+        - : 0 -> f3
+        0 : 0 -> f3
+        + : 1 -> f3
+      when f3 ->
+        f2 + 24 -> ridx
+        plstk[ridx] + plstk[ridx + 1] * 256 + plstk[ridx + 2] * 65536 + plstk[ridx + 3] * 16777216 -> r_tmp
+        r_tmp -> p_off
+        (cp - r_tmp) / 4 -> p_rel
+        1 -> p_en
+        335544320 + ((p_rel + 67108864) % 67108864) -> p_w
+      pl_sp - 1 -> pl_sp
+    (est - 14) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> eadv
+  (iop - 12) ?
+    - : 0 -> f0
+    0 : 1 -> f0
+    + : 0 -> f0
+  when f0 ->
+    (est - 0) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 4165011424 -> ew
+    (est - 1) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 4043309087 -> ew
+    (est - 2) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 ->
+      pm_sp * 32 -> f2
+      cp -> wtmp
+      f2 -> widx
+      wtmp % 256 -> wb0
+      wtmp / 256 -> wtmp
+      wtmp % 256 -> wb1
+      wtmp / 256 -> wtmp
+      wtmp % 256 -> wb2
+      wtmp / 256 -> wtmp
+      wtmp % 256 -> wb3
+      (widx, wb0) -> pmstk
+      (widx + 1, wb1) -> pmstk
+      (widx + 2, wb2) -> pmstk
+      (widx + 3, wb3) -> pmstk
+    (est - 2) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 1409286155 -> ew
+    (est - 3) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 ->
+      pm_sp * 32 -> f2
+      cp -> wtmp
+      f2 + 4 -> widx
+      wtmp % 256 -> wb0
+      wtmp / 256 -> wtmp
+      wtmp % 256 -> wb1
+      wtmp / 256 -> wtmp
+      wtmp % 256 -> wb2
+      wtmp / 256 -> wtmp
+      wtmp % 256 -> wb3
+      (widx, wb0) -> pmstk
+      (widx + 1, wb1) -> pmstk
+      (widx + 2, wb2) -> pmstk
+      (widx + 3, wb3) -> pmstk
+    (est - 3) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 1409286144 -> ew
+    (est - 4) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 ->
+      pm_sp * 32 -> f2
+      cp -> wtmp
+      f2 + 8 -> widx
+      wtmp % 256 -> wb0
+      wtmp / 256 -> wtmp
+      wtmp % 256 -> wb1
+      wtmp / 256 -> wtmp
+      wtmp % 256 -> wb2
+      wtmp / 256 -> wtmp
+      wtmp % 256 -> wb3
+      (widx, wb0) -> pmstk
+      (widx + 1, wb1) -> pmstk
+      (widx + 2, wb2) -> pmstk
+      (widx + 3, wb3) -> pmstk
+      0 -> wtmp
+      f2 + 12 -> widx
+      wtmp % 256 -> wb0
+      wtmp / 256 -> wtmp
+      wtmp % 256 -> wb1
+      wtmp / 256 -> wtmp
+      wtmp % 256 -> wb2
+      wtmp / 256 -> wtmp
+      wtmp % 256 -> wb3
+      (widx, wb0) -> pmstk
+      (widx + 1, wb1) -> pmstk
+      (widx + 2, wb2) -> pmstk
+      (widx + 3, wb3) -> pmstk
+      0 -> wtmp
+      f2 + 16 -> widx
+      wtmp % 256 -> wb0
+      wtmp / 256 -> wtmp
+      wtmp % 256 -> wb1
+      wtmp / 256 -> wtmp
+      wtmp % 256 -> wb2
+      wtmp / 256 -> wtmp
+      wtmp % 256 -> wb3
+      (widx, wb0) -> pmstk
+      (widx + 1, wb1) -> pmstk
+      (widx + 2, wb2) -> pmstk
+      (widx + 3, wb3) -> pmstk
+      pm_sp + 1 -> pm_sp
+    (est - 4) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 335544320 -> ew
+    (est - 5) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> eadv
+  (iop - 13) ?
+    - : 0 -> f0
+    0 : 1 -> f0
+    + : 0 -> f0
+  when f0 ->
+    (pm_sp - 1) * 32 -> f2
+    (est - 0) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 ->
+      (ibv - 0) ?
+        - : 0 -> f3
+        0 : 0 -> f3
+        + : 1 -> f3
+      (ibv - 1) ?
+        - : 0 -> f4
+        0 : 1 -> f4
+        + : 0 -> f4
+      (ibv - 2) ?
+        - : 0 -> f5
+        0 : 1 -> f5
+        + : 0 -> f5
+      when f4 ->
+        cp -> wtmp
+        f2 + 12 -> widx
+        wtmp % 256 -> wb0
+        wtmp / 256 -> wtmp
+        wtmp % 256 -> wb1
+        wtmp / 256 -> wtmp
+        wtmp % 256 -> wb2
+        wtmp / 256 -> wtmp
+        wtmp % 256 -> wb3
+        (widx, wb0) -> pmstk
+        (widx + 1, wb1) -> pmstk
+        (widx + 2, wb2) -> pmstk
+        (widx + 3, wb3) -> pmstk
+      when f5 ->
+        cp -> wtmp
+        f2 + 16 -> widx
+        wtmp % 256 -> wb0
+        wtmp / 256 -> wtmp
+        wtmp % 256 -> wb1
+        wtmp / 256 -> wtmp
+        wtmp % 256 -> wb2
+        wtmp / 256 -> wtmp
+        wtmp % 256 -> wb3
+        (widx, wb0) -> pmstk
+        (widx + 1, wb1) -> pmstk
+        (widx + 2, wb2) -> pmstk
+        (widx + 3, wb3) -> pmstk
+      f3 ?
+        - : _
+        0 : _
+        + : 1 -> een
+      f3 ?
+        - : _
+        0 : _
+        + : 335544320 -> ew
+    (est - 1) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 ->
+      (ibv - 1) ?
+        - : 0 -> f4
+        0 : 1 -> f4
+        + : 0 -> f4
+      (ibv - 2) ?
+        - : 0 -> f5
+        0 : 1 -> f5
+        + : 0 -> f5
+      f2 + ibv * 4 -> ridx
+      pmstk[ridx] + pmstk[ridx + 1] * 256 + pmstk[ridx + 2] * 65536 + pmstk[ridx + 3] * 16777216 -> r_tmp
+      r_tmp -> p_off
+      cp -> p_tgt
+      (p_tgt - r_tmp) / 4 -> p_rel
+      1 -> p_en
+      1 - f5 ?
+        - : _
+        0 : _
+        + : 1409286144 + ((p_rel + 524288) % 524288) * 32 + (11 * (1 - f4)) -> p_w
+      f5 ?
+        - : _
+        0 : _
+        + : 335544320 + ((p_rel + 67108864) % 67108864) -> p_w
+      1 -> eadv
+  (iop - 14) ?
+    - : 0 -> f0
+    0 : 1 -> f0
+    + : 0 -> f0
+  when f0 ->
+    (pm_sp - 1) * 32 -> f2
+    (est - 0) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 ->
+      f2 + 12 -> ridx
+      pmstk[ridx] + pmstk[ridx + 1] * 256 + pmstk[ridx + 2] * 65536 + pmstk[ridx + 3] * 16777216 -> r_tmp
+      r_tmp -> p_off
+      (cp - r_tmp) / 4 -> p_rel
+      1 -> p_en
+      335544320 + ((p_rel + 67108864) % 67108864) -> p_w
+    (est - 1) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 ->
+      f2 + 16 -> ridx
+      pmstk[ridx] + pmstk[ridx + 1] * 256 + pmstk[ridx + 2] * 65536 + pmstk[ridx + 3] * 16777216 -> r_tmp
+      r_tmp -> p_off
+      (cp - r_tmp) / 4 -> p_rel
+      1 -> p_en
+      335544320 + ((p_rel + 67108864) % 67108864) -> p_w
+      pm_sp - 1 -> pm_sp
+      1 -> eadv
+  (iop - 20) ?
+    - : 0 -> f0
+    0 : 1 -> f0
+    + : 0 -> f0
+  when f0 ->
+    (est - 0) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 4165011424 -> ew
+    (est - 1) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 4043309087 -> ew
+    (est - 2) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 ->
+      pw_sp * 16 -> f2
+      cp -> wtmp
+      f2 -> widx
+      wtmp % 256 -> wb0
+      wtmp / 256 -> wtmp
+      wtmp % 256 -> wb1
+      wtmp / 256 -> wtmp
+      wtmp % 256 -> wb2
+      wtmp / 256 -> wtmp
+      wtmp % 256 -> wb3
+      (widx, wb0) -> pwstk
+      (widx + 1, wb1) -> pwstk
+      (widx + 2, wb2) -> pwstk
+      (widx + 3, wb3) -> pwstk
+      pw_sp + 1 -> pw_sp
+    (est - 2) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 1409286157 -> ew
+    (est - 3) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> eadv
+  (iop - 21) ?
+    - : 0 -> f0
+    0 : 1 -> f0
+    + : 0 -> f0
+  when f0 ->
+    (pw_sp - 1) * 16 -> f2
+    f2 -> ridx
+    pwstk[ridx] + pwstk[ridx + 1] * 256 + pwstk[ridx + 2] * 65536 + pwstk[ridx + 3] * 16777216 -> r_tmp
+    r_tmp -> p_off
+    (cp - r_tmp) / 4 -> p_rel
+    1 -> p_en
+    1409286157 + ((p_rel + 524288) % 524288) * 32 -> p_w
+    pw_sp - 1 -> pw_sp
+    1 -> eadv
+  (iop - 22) ?
+    - : 0 -> f0
+    0 : 1 -> f0
+    + : 0 -> f0
+  when f0 ->
+    (est - 0) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    when f1 ->
+      (pl_sp - 1) * 32 -> f2
+      f2 + 8 -> ridx
+      plstk[ridx] + plstk[ridx + 1] * 256 + plstk[ridx + 2] * 65536 + plstk[ridx + 3] * 16777216 -> brk_cnt
+      cp -> wtmp
+      f2 + 12 + brk_cnt * 4 -> widx
+      wtmp % 256 -> wb0
+      wtmp / 256 -> wtmp
+      wtmp % 256 -> wb1
+      wtmp / 256 -> wtmp
+      wtmp % 256 -> wb2
+      wtmp / 256 -> wtmp
+      wtmp % 256 -> wb3
+      (widx, wb0) -> plstk
+      (widx + 1, wb1) -> plstk
+      (widx + 2, wb2) -> plstk
+      (widx + 3, wb3) -> plstk
+      brk_cnt + 1 -> wtmp
+      f2 + 8 -> widx
+      wtmp % 256 -> wb0
+      wtmp / 256 -> wtmp
+      wtmp % 256 -> wb1
+      wtmp / 256 -> wtmp
+      wtmp % 256 -> wb2
+      wtmp / 256 -> wtmp
+      wtmp % 256 -> wb3
+      (widx, wb0) -> plstk
+      (widx + 1, wb1) -> plstk
+      (widx + 2, wb2) -> plstk
+      (widx + 3, wb3) -> plstk
+    (est - 0) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> een
+    f1 ?
+      - : _
+      0 : _
+      + : 335544320 -> ew
+    (est - 1) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    f1 ?
+      - : _
+      0 : _
+      + : 1 -> eadv
+  when (iop - 11) ->
+    0 -> pend_push
+  when een ->
+    (ew - 4162785248) ?
+      - : 0 -> f1
+      0 : 1 -> f1
+      + : 0 -> f1
+    (ew - 4165011424) ?
+      - : 0 -> f2
+      0 : 1 -> f2
+      + : 0 -> f2
+    (ew - 4165011425) ?
+      - : 0 -> f3
+      0 : 1 -> f3
+      + : 0 -> f3
+    f2 * pend_push -> f4
+    f3 * pend_push -> f5
+    1 - f4 - f5 -> f6
+    when f4 ->
+      cp - 4 -> cp
+      0 -> pend_push
+    when f5 ->
+      2852127713 -> wtmp
+      cp - 4 -> widx
+      wtmp % 256 -> wb0
+      wtmp / 256 -> wtmp
+      wtmp % 256 -> wb1
+      wtmp / 256 -> wtmp
+      wtmp % 256 -> wb2
+      wtmp / 256 -> wtmp
+      wtmp % 256 -> wb3
+      (widx, wb0) -> out
+      (widx + 1, wb1) -> out
+      (widx + 2, wb2) -> out
+      (widx + 3, wb3) -> out
+      0 -> pend_push
+    when f6 ->
+      ew -> wtmp
+      cp -> widx
+      wtmp % 256 -> wb0
+      wtmp / 256 -> wtmp
+      wtmp % 256 -> wb1
+      wtmp / 256 -> wtmp
+      wtmp % 256 -> wb2
+      wtmp / 256 -> wtmp
+      wtmp % 256 -> wb3
+      (widx, wb0) -> out
+      (widx + 1, wb1) -> out
+      (widx + 2, wb2) -> out
+      (widx + 3, wb3) -> out
+      cp + 4 -> cp
+      f1 -> pend_push
+  when p_en ->
+    p_w -> wtmp
+    p_off -> widx
+    wtmp % 256 -> wb0
+    wtmp / 256 -> wtmp
+    wtmp % 256 -> wb1
+    wtmp / 256 -> wtmp
+    wtmp % 256 -> wb2
+    wtmp / 256 -> wtmp
+    wtmp % 256 -> wb3
+    (widx, wb0) -> out
+    (widx + 1, wb1) -> out
+    (widx + 2, wb2) -> out
+    (widx + 3, wb3) -> out
+  est + (1 - eadv) -> est
+  eadv ?
+    - : _
+    0 : _
+    + : 0 -> est
+  ii + eadv -> ii
+3531603968 -> wtmp
+cp -> widx
+wtmp % 256 -> wb0
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb1
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb2
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb3
+(widx, wb0) -> out
+(widx + 1, wb1) -> out
+(widx + 2, wb2) -> out
+(widx + 3, wb3) -> out
+cp + 4 -> cp
+3531606984 -> wtmp
+cp -> widx
+wtmp % 256 -> wb0
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb1
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb2
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb3
+(widx, wb0) -> out
+(widx + 1, wb1) -> out
+(widx + 2, wb2) -> out
+(widx + 3, wb3) -> out
+cp + 4 -> cp
+3556769793 -> wtmp
+cp -> widx
+wtmp % 256 -> wb0
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb1
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb2
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb3
+(widx, wb0) -> out
+(widx + 1, wb1) -> out
+(widx + 2, wb2) -> out
+(widx + 3, wb3) -> out
+cp + 4 -> cp
+(cp + 4095) / 4096 * 4096 -> dyn_rb
+4194304 + dyn_rb -> dyn_rva
+dyn_rb % 65536 -> r_lo
+dyn_rva / 65536 -> r_hi
+dyn_rb -> wtmp
+96 -> widx
+wtmp % 256 -> wb0
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb1
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb2
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb3
+(widx, wb0) -> out
+(widx + 1, wb1) -> out
+(widx + 2, wb2) -> out
+(widx + 3, wb3) -> out
+dyn_rb -> wtmp
+104 -> widx
+wtmp % 256 -> wb0
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb1
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb2
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb3
+(widx, wb0) -> out
+(widx + 1, wb1) -> out
+(widx + 2, wb2) -> out
+(widx + 3, wb3) -> out
+dyn_rb -> wtmp
+128 -> widx
+wtmp % 256 -> wb0
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb1
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb2
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb3
+(widx, wb0) -> out
+(widx + 1, wb1) -> out
+(widx + 2, wb2) -> out
+(widx + 3, wb3) -> out
+dyn_rva -> wtmp
+136 -> widx
+wtmp % 256 -> wb0
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb1
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb2
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb3
+(widx, wb0) -> out
+(widx + 1, wb1) -> out
+(widx + 2, wb2) -> out
+(widx + 3, wb3) -> out
+dyn_rva -> wtmp
+144 -> widx
+wtmp % 256 -> wb0
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb1
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb2
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb3
+(widx, wb0) -> out
+(widx + 1, wb1) -> out
+(widx + 2, wb2) -> out
+(widx + 3, wb3) -> out
+4096 -> wtmp
+168 -> widx
+wtmp % 256 -> wb0
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb1
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb2
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb3
+(widx, wb0) -> out
+(widx + 1, wb1) -> out
+(widx + 2, wb2) -> out
+(widx + 3, wb3) -> out
+3531603987 + r_lo * 32 -> wtmp
+176 -> widx
+wtmp % 256 -> wb0
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb1
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb2
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb3
+(widx, wb0) -> out
+(widx + 1, wb1) -> out
+(widx + 2, wb2) -> out
+(widx + 3, wb3) -> out
+4070572051 + r_hi * 32 -> wtmp
+180 -> widx
+wtmp % 256 -> wb0
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb1
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb2
+wtmp / 256 -> wtmp
+wtmp % 256 -> wb3
+(widx, wb0) -> out
+(widx + 1, wb1) -> out
+(widx + 2, wb2) -> out
+(widx + 3, wb3) -> out
+0..65536 | rci ->
+  when (rci - ro_p + 1) ->
+    break
+  (dyn_rb + rci, ro[rci]) -> out
+out[0..dyn_rb + ro_p] -> @file("self_out.elf")

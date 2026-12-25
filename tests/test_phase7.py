@@ -72,15 +72,18 @@ def _ensure_stage1():
 
 
 class TestPhase7SelfhostParity(unittest.TestCase):
-    def test_p7_1_all_69_tr_exprs_present_in_selfhost(self):
+    def test_p7_1_all_tr_exprs_present_in_selfhost(self):
         with open(os.path.join(ROOT, "native", "jytron.c")) as f:
             c_src = f.read()
         m = re.search(r"static const TrSpec TR_EXPRS\[\] = \{(.*?)\};", c_src, re.S)
         self.assertIsNotNone(m)
         tr_ops = re.findall(r'\{"([^"]+)"', m.group(1))
-        # Stage 0 / VM and selfhost/jytronc.jy now share full 70/70 builtin parity (incl. jtq2_matvec_mmap).
-        self.assertEqual(len(tr_ops), 70)
+        # Stage 0 / VM and selfhost/jytronc.jy share full builtin parity,
+        # including the process-dispatch builtin added in Phase 3.
+        self.assertEqual(len(tr_ops), 72)
         self.assertIn("jtq2_matvec_mmap", tr_ops)
+        self.assertIn("execve", tr_ops)
+        self.assertIn("spawn", tr_ops)
         with open(SELFHOST_SRC) as f:
             sh_src = f.read()
         missing = [op for op in tr_ops if f'"{op}"' not in sh_src]

@@ -416,7 +416,7 @@ static inline uint32_t ja_sha256su1(int d, int n, int m) { return 0x5E006000U | 
 static inline void ja_b(JyAsm *a, const char *lbl) { ja_br(a, 0x14000000U, lbl, 26); }
 static inline void ja_bl(JyAsm *a, const char *lbl) { ja_br(a, 0x94000000U, lbl, 26); }
 static inline void ja_bcond(JyAsm *a, int cond, const char *lbl) {
-    if (strcmp(lbl, "jc_oob") == 0 && (cond & 0xF) < 14) {
+    if ((strcmp(lbl, "jc_oob") == 0 || strncmp(lbl, "jc_err_", 7) == 0) && (cond & 0xF) < 14) {
         ja_e(a, 0x54000040U | (uint32_t)(cond ^ 1)); /* b.<inv> +8 */
         ja_b(a, lbl);
         return;
@@ -424,7 +424,7 @@ static inline void ja_bcond(JyAsm *a, int cond, const char *lbl) {
     ja_br(a, 0x54000000U | (uint32_t)cond, lbl, 19);
 }
 static inline void ja_cbz(JyAsm *a, int r, const char *lbl) {
-    if (strcmp(lbl, "jc_oob") == 0) {
+    if (strcmp(lbl, "jc_oob") == 0 || strncmp(lbl, "jc_err_", 7) == 0) {
         ja_e(a, 0xB5000040U | (uint32_t)r); /* cbnz r, +8 */
         ja_b(a, lbl);
         return;
@@ -432,7 +432,7 @@ static inline void ja_cbz(JyAsm *a, int r, const char *lbl) {
     ja_br(a, 0xB4000000U | (uint32_t)r, lbl, 19);
 }
 static inline void ja_cbnz(JyAsm *a, int r, const char *lbl) {
-    if (strcmp(lbl, "jc_oob") == 0) {
+    if (strcmp(lbl, "jc_oob") == 0 || strncmp(lbl, "jc_err_", 7) == 0) {
         ja_e(a, 0xB4000040U | (uint32_t)r); /* cbz r, +8 */
         ja_b(a, lbl);
         return;

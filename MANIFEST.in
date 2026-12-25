@@ -5,6 +5,7 @@ include setup.py
 include native/Makefile
 include native/jytron.c
 include native/jytronc.h
+include native/jytronc_dispatch.c
 include native/jytron_models.h
 include native/jy_iq3_tables.h
 include native/jyasm.h
@@ -20,4 +21,5 @@ include examples/*.jy
 include lib/*.jy
 include lib/std/*.jy
 include selfhost/*.jy
+recursive-include jytron *.c *.h
 include tests/*.py

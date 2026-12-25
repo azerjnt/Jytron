@@ -1,0 +1,10 @@
+include "../sha256.jy"
+include "../models.jy"
+include "../model_manager.jy"
+mm_meta[8] = str_put(mm_path, 0, "/tmp/mm_direct.gguf")
+mm_meta[16] = 0
+mm_rc = mm_validate_gguf()
+print(mm_rc)
+mm_rc = mm_hash_current()
+print(mm_rc)
+print(mm_meta[8])

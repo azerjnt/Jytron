@@ -1,0 +1,7 @@
+// Jytron v2.1.0: zero-libc RFC 2083 PNG encoder (CRC-32 + Adler-32 + zlib stored IDAT)
+[cap: out_file("v1_scene.png"), arena 32768B]
+img: canvas[64, 64]
+0..64 | y ->
+  0..64 | x ->
+    (x, y, x * 4, y * 4, 255 - x * 4) -> img
+img -> @file("v1_scene.png")

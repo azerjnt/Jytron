@@ -1,0 +1,9 @@
+[cap: out_file("v2_big.png"), arena 2MB]
+// Jytron v2.0.0 large canvas[512,512] = 786,432B (>256KB threshold => SYS_mmap arena + fast buffered PNG!)
+img: canvas[512, 512]
+0..512 | y ->
+  0..512 | x ->
+    (x, y, x / 2, y / 2, (x + y) / 4) -> img
+img.line(0, 0, 511, 511, 255, 255, 255)
+img.text(16, 16, "512X512 MMAP PNG", 255, 240, 80)
+img -> @file("v2_big.png")

@@ -4,7 +4,7 @@
 - Quality-gated fast Q8-activation NEON kernels for Q8_0, F16, Q4_K, Q5_0, Q6_K
 - Lifted transformer_stream.jy: FP16 KV pack8 cache, >4096-row chunked matvec,
   /proc/meminfo RAM probe, universal CLI runner examples/jytron_llm.jy
-- Kutup runtime AT_HWCAP guard for dot_s4 (zero SIGILL on ARMv8.0)
+- Jytron runtime AT_HWCAP guard for dot_s4 (zero SIGILL on ARMv8.0)
 """
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 NATIVE_JY = str(ROOT / "native" / "jytron")
-KUTUPC = str(ROOT / "kutup" / "kutupc")
+JYTRONC = str(ROOT / "jytron" / "jytron-jyt")
 sys.path.insert(0, str(ROOT / "jytron-pack-b" / "arac"))
 sys.path.insert(0, str(ROOT / "tests"))
 
@@ -367,7 +367,7 @@ print(int(ts_q[7] * 100000.0))
             subprocess.run([NATIVE_JY, "build", str(ROOT / "examples" / "jytron_llm.jy"), "-o", cli_elf], capture_output=True, text=True, check=True)
             self.assertGreater(os.path.getsize(cli_elf), 100000)
 
-    def test_kutup_dot_s4_no_sdot_on_armv80(self) -> None:
+    def test_jytron_dot_s4_no_sdot_on_armv80(self) -> None:
         w = [(i * 3 % 15) - 7 for i in range(128)]
         x = [((i * 5 + 1) % 15) - 7 for i in range(128)]
         exp = sum(a * b for a, b in zip(w, x))
@@ -376,7 +376,7 @@ print(int(ts_q[7] * 100000.0))
             kp = os.path.join(td, "v8.ktp")
             ep = os.path.join(td, "v8.elf")
             Path(kp).write_text(src, encoding="utf-8")
-            subprocess.run([KUTUPC, kp, "-o", ep, "--no-fold"], capture_output=True, text=True, check=True)
+            subprocess.run([JYTRONC, kp, "-o", ep, "--no-fold"], capture_output=True, text=True, check=True)
             rc, out = _run_emu_hwcap(ep, hwcap=0, forbid_sdot=True)
             self.assertEqual(rc, 0)
             self.assertEqual(out, f"{exp}\n")

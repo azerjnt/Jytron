@@ -1,0 +1,28 @@
+// Jytron v0.2: 60 karelik sabit zaman adimli oyun fizigi (0 GC, 3 jytronlu sekme).
+state px: i64 = 3
+state py: i64 = 5
+state vx: i64 = 2
+state vy: i64 = 1
+
+0..60 | t ->
+  px + vx -> px
+  py + vy -> py
+  px - 10 ?
+    + : -vx -> vx
+    0 : -vx -> vx
+    - : _
+  px ?
+    - : -vx -> vx
+    0 : -vx -> vx
+    + : _
+  py - 8 ?
+    + : -vy -> vy
+    0 : -vy -> vy
+    - : _
+  py ?
+    - : -vy -> vy
+    0 : -vy -> vy
+    + : _
+
+px -> @1
+py -> @1

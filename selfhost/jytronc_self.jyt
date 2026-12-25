@@ -1,5 +1,5 @@
-// Kutup Self-Hosting Compiler (kutupc_self.ktp) v8 — Dynamic RO_BASE 3-Stage Bootstrap
-// Written 100% in Kutup-Core (valid Kutup v2.1.0, zero Python, zero C, zero libc).
+// Jytron Self-Hosting Compiler (jytronc_self.ktp) v8 — Dynamic RO_BASE 3-Stage Bootstrap
+// Written 100% in Jytron-Core (valid Jytron v2.1.0, zero Python, zero C, zero libc).
 // Uses native `when <expr> ->` guarded dispatch, `break` exit, and cp-sized dynamic RO_BASE.
 [cap: file("self_in.ktp"), out_file("self_out.elf"), arena 4194304B]
 

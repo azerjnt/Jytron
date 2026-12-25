@@ -1,0 +1,1258 @@
+# selfhost/model_manager.jy — Pure-Jytron model cache, downloader and runner
+# Requires sha256.jy and models.jy to be included by the frontend.
+# No shell interpolation is used: every child receives a NUL-separated argv buffer.
+
+pack8 mm_env[65536]
+pack8 mm_io[65536]
+pack8 mm_home[4096]
+pack8 mm_xdg[4096]
+pack8 mm_cache[4096]
+pack8 mm_filename[256]
+pack8 mm_repo[256]
+pack8 mm_url[4096]
+pack8 mm_path[4096]
+pack8 mm_part[4096]
+pack8 mm_prog[4096]
+pack8 mm_argv[16384]
+pack8 mm_hdr[16]
+pack8 mm_sha[64]
+pack8 mm_spec[4096]
+pack8 mm_question[4096]
+pack8 mm_engine[4096]
+pack8 mm_jyhome[4096]
+pack8 mm_candidate[4096]
+pack8 mm_token[1024]
+pack8 mm_auth[1024]
+pack8 mm_threads[64]
+pack8 mm_kv[64]
+pack8 mm_cpu[64]
+pack8 mm_max_tokens[64]
+pack8 mm_temp[64]
+pack8 mm_topk[64]
+pack8 mm_topp[64]
+pack8 mm_seed[64]
+pack8 mm_spec_k[64]
+pack8 mm_rep_pen[64]
+pack8 mm_chat_fmt[64]
+pack8 mm_kv_save[4096]
+pack8 mm_kv_load[4096]
+array mm_meta[64]
+# meta: 0=env len, 1=HOME len, 2=XDG len, 3=explicit cache flag,
+# 4=cache len, 5=filename len, 6=repo len, 7=URL len, 8=path len,
+# 9=part len, 10=program len, 11=argv len, 12=partial flag,
+# 13=spec len, 14=explicit SHA len, 15=engine path len, 16=active-part flag,
+# 17=question len, 18=ask flag, 19=allow-download flag, 20=file size,
+# 21=direct-path flag, 22=reserved, 23=JYTRON_HOME len, 24=candidate len,
+# 25=threads len, 26=kv len, 27=cpu len, 28=max-tokens len, 29=temp len,
+# 30=top-k len, 31=top-p len, 32=seed len, 33=raw flag, 34=verbose flag,
+# 35=engine-found flag, 36=HF token len, 37=auth header len,
+# 38=spec-k len, 39=rep-pen len, 40=chat-fmt len, 41=kv-save len, 42=kv-load len.
+
+fn mm_nul(pos)
+  u8_write(mm_argv, pos, 0)
+  return pos + 1
+end
+
+fn mm_spawn()
+  if mm_meta[10] <= 0
+    return 0 - 1
+  end
+  if mm_meta[11] <= 0
+    return 0 - 1
+  end
+  # The AOT execve/spawn ABI currently accepts at most 4095 argv bytes.
+  if mm_meta[11] > 4095
+    return 0 - 1
+  end
+  if mm_meta[11] > 16384
+    return 0 - 1
+  end
+  return spawn(mm_prog, mm_argv, mm_meta[10], mm_meta[11])
+end
+
+fn mm_load_env()
+  mm_meta[0] = 0
+  mm_meta[1] = 0
+  mm_meta[2] = 0
+  mm_meta[3] = 0
+  mm_meta[4] = 0
+  mm_meta[15] = 0
+  mm_meta[23] = 0
+  mm_meta[36] = 0
+  pl = str_put(mm_prog, 0, "/proc/self/environ")
+  n = read_file(mm_prog, mm_env, pl, 65536)
+  if n < 0
+    return -1
+  end
+  mm_meta[0] = n
+  pos = 0
+  while pos < n
+    start = pos
+    while pos < n
+      if u8_read(mm_env, pos) == 0
+        break
+      end
+      pos = pos + 1
+    end
+    elen = pos - start
+    if elen >= 17
+      if str_eq(mm_env, start, 17, "JYTRON_MODEL_DIR=") == 1
+        vl = elen - 17
+        if vl > 0
+          if vl < 4096
+            buf_copy(mm_cache, mm_env, 0, start + 17, vl)
+            mm_meta[4] = vl
+            mm_meta[3] = 1
+          end
+        end
+      end
+    end
+    if elen >= 15
+      if str_eq(mm_env, start, 15, "XDG_CACHE_HOME=") == 1
+        vl = elen - 15
+        if vl > 0
+          if vl < 4096
+            buf_copy(mm_xdg, mm_env, 0, start + 15, vl)
+            mm_meta[2] = vl
+          end
+        end
+      end
+    end
+    if elen >= 5
+      if str_eq(mm_env, start, 5, "HOME=") == 1
+        vl = elen - 5
+        if vl > 0
+          if vl < 4096
+            buf_copy(mm_home, mm_env, 0, start + 5, vl)
+            mm_meta[1] = vl
+          end
+        end
+      end
+    end
+    if elen >= 15
+      if str_eq(mm_env, start, 15, "JYTRON_LLM_ELF=") == 1
+        vl = elen - 15
+        if vl > 0
+          if vl < 4096
+            buf_copy(mm_engine, mm_env, 0, start + 15, vl)
+            mm_meta[15] = vl
+          end
+        end
+      end
+    end
+    if elen >= 12
+      if str_eq(mm_env, start, 12, "JYTRON_HOME=") == 1
+        vl = elen - 12
+        if vl > 0
+          if vl < 4096
+            buf_copy(mm_jyhome, mm_env, 0, start + 12, vl)
+            mm_meta[23] = vl
+          end
+        end
+      end
+    end
+    if elen >= 9
+      if str_eq(mm_env, start, 9, "HF_TOKEN=") == 1
+        vl = elen - 9
+        if vl > 0
+          if vl < 1024
+            buf_copy(mm_token, mm_env, 0, start + 9, vl)
+            mm_meta[36] = vl
+          end
+        end
+      end
+    end
+    pos = pos + 1
+  end
+  return 0
+end
+
+fn mm_spawn_mkdir()
+  if mm_meta[4] <= 0
+    return -1
+  end
+  if mm_meta[4] >= 4096
+    return -1
+  end
+  mm_meta[10] = str_put(mm_prog, 0, "/usr/bin/mkdir")
+  pos = str_put(mm_argv, 0, "/usr/bin/mkdir")
+  pos = mm_nul(pos)
+  pos = pos + str_put(mm_argv, pos, "-p")
+  pos = mm_nul(pos)
+  pos = pos + str_put(mm_argv, pos, "--")
+  pos = mm_nul(pos)
+  buf_copy(mm_argv, mm_cache, pos, 0, mm_meta[4])
+  pos = pos + mm_meta[4]
+  pos = mm_nul(pos)
+  mm_meta[11] = pos
+  return mm_spawn()
+end
+
+fn mm_ensure_cache()
+  rc = mm_load_env()
+  if rc != 0
+    return -1
+  end
+  if mm_meta[3] == 0
+    if mm_meta[2] > 0
+      if mm_meta[2] + 14 >= 4096
+        return -1
+      end
+      buf_copy(mm_cache, mm_xdg, 0, 0, mm_meta[2])
+      pos = mm_meta[2]
+      pos = pos + str_put(mm_cache, pos, "/jytron/models")
+      mm_meta[4] = pos
+    elif mm_meta[1] > 0
+      if mm_meta[1] + 21 >= 4096
+        return -1
+      end
+      buf_copy(mm_cache, mm_home, 0, 0, mm_meta[1])
+      pos = mm_meta[1]
+      pos = pos + str_put(mm_cache, pos, "/.cache/jytron/models")
+      mm_meta[4] = pos
+    else
+      mm_meta[4] = str_put(mm_cache, 0, "/tmp/.cache/jytron/models")
+    end
+  end
+  if mm_meta[4] <= 0
+    return -1
+  end
+  if mm_meta[4] >= 4096
+    return -1
+  end
+  return mm_spawn_mkdir()
+end
+
+fn mm_set_catalog(idx)
+  rc = mdl_get_catalog(idx)
+  if rc != 0
+    return -1
+  end
+  if mdl_last[0] <= 0
+    return -1
+  end
+  if mdl_last[0] > 256
+    return -1
+  end
+  if mdl_last[1] <= 0
+    return -1
+  end
+  if mdl_last[1] > 256
+    return -1
+  end
+  buf_copy(mm_repo, mdl_repo, 0, 0, mdl_last[0])
+  mm_meta[6] = mdl_last[0]
+  buf_copy(mm_filename, mdl_file, 0, 0, mdl_last[1])
+  mm_meta[5] = mdl_last[1]
+  return 0
+end
+
+fn mm_build_alias_url(idx)
+  rc = mm_set_catalog(idx)
+  if rc != 0
+    return -1
+  end
+  if mm_meta[6] <= 0
+    return -1
+  end
+  if mm_meta[5] <= 0
+    return -1
+  end
+  if mm_meta[6] + mm_meta[5] + 40 >= 4096
+    return -1
+  end
+  pos = str_put(mm_url, 0, "https://huggingface.co/")
+  buf_copy(mm_url, mm_repo, pos, 0, mm_meta[6])
+  pos = pos + mm_meta[6]
+  pos = pos + str_put(mm_url, pos, "/resolve/main/")
+  buf_copy(mm_url, mm_filename, pos, 0, mm_meta[5])
+  pos = pos + mm_meta[5]
+  mm_meta[7] = pos
+  return 0
+end
+
+fn mm_make_path()
+  if mm_meta[4] <= 0
+    return -1
+  end
+  if mm_meta[5] <= 0
+    return -1
+  end
+  if mm_meta[4] + mm_meta[5] + 1 >= 4096
+    return -1
+  end
+  buf_copy(mm_path, mm_cache, 0, 0, mm_meta[4])
+  pos = mm_meta[4]
+  u8_write(mm_path, pos, 47)
+  pos = pos + 1
+  buf_copy(mm_path, mm_filename, pos, 0, mm_meta[5])
+  pos = pos + mm_meta[5]
+  mm_meta[8] = pos
+  return 0
+end
+
+fn mm_make_part()
+  rc = mm_make_path()
+  if rc != 0
+    return -1
+  end
+  if mm_meta[8] + 5 >= 4096
+    return -1
+  end
+  buf_copy(mm_part, mm_path, 0, 0, mm_meta[8])
+  pos = mm_meta[8]
+  pos = pos + str_put(mm_part, pos, ".part")
+  mm_meta[9] = pos
+  return 0
+end
+
+fn mm_part_exists()
+  fd = file_open(mm_part, mm_meta[9])
+  if fd < 0
+    return 0
+  end
+  sz = file_size(fd)
+  file_close(fd)
+  if sz > 0
+    return 1
+  end
+  return 0
+end
+
+fn mm_validate_gguf()
+  if mm_meta[16] == 1
+    fd = file_open(mm_part, mm_meta[9])
+  else
+    fd = file_open(mm_path, mm_meta[8])
+  end
+  if fd < 0
+    return -1
+  end
+  got = file_read_at(mm_hdr, fd, 0, 8)
+  file_close(fd)
+  if got != 8
+    return -1
+  end
+  if u8_read(mm_hdr, 0) != 71
+    return -1
+  end
+  if u8_read(mm_hdr, 1) != 71
+    return -1
+  end
+  if u8_read(mm_hdr, 2) != 85
+    return -1
+  end
+  if u8_read(mm_hdr, 3) != 70
+    return -1
+  end
+  ver = u8_read(mm_hdr, 4) | (u8_read(mm_hdr, 5) << 8) | (u8_read(mm_hdr, 6) << 16) | (u8_read(mm_hdr, 7) << 24)
+  if ver != 2
+    if ver != 3
+      return -1
+    end
+  end
+  return 0
+end
+
+fn mm_hash_current()
+  if mm_meta[16] == 1
+    fd = file_open(mm_part, mm_meta[9])
+  else
+    fd = file_open(mm_path, mm_meta[8])
+  end
+  if fd < 0
+    return -1
+  end
+  sz = file_size(fd)
+  if sz < 0
+    file_close(fd)
+    return -1
+  end
+  mm_meta[20] = sz
+  sh_init()
+  off = 0
+  while off < sz
+    want = sz - off
+    if want > 65536
+      want = 65536
+    end
+    got = file_read_at(mm_io, fd, off, want)
+    if got <= 0
+      file_close(fd)
+      return -1
+    end
+    i = 0
+    while i < got
+      sh_update_byte(u8_read(mm_io, i))
+      i = i + 1
+    end
+    off = off + got
+  end
+  file_close(fd)
+  sh_final()
+  return 0
+end
+
+fn mm_spawn_rm()
+  mm_meta[10] = str_put(mm_prog, 0, "/usr/bin/rm")
+  pos = str_put(mm_argv, 0, "/usr/bin/rm")
+  pos = mm_nul(pos)
+  pos = pos + str_put(mm_argv, pos, "-f")
+  pos = mm_nul(pos)
+  pos = pos + str_put(mm_argv, pos, "--")
+  pos = mm_nul(pos)
+  if mm_meta[16] == 1
+    if mm_meta[9] <= 0
+      return -1
+    end
+    buf_copy(mm_argv, mm_part, pos, 0, mm_meta[9])
+    pos = pos + mm_meta[9]
+  else
+    if mm_meta[8] <= 0
+      return -1
+    end
+    buf_copy(mm_argv, mm_path, pos, 0, mm_meta[8])
+    pos = pos + mm_meta[8]
+  end
+  pos = mm_nul(pos)
+  mm_meta[11] = pos
+  return mm_spawn()
+end
+
+fn mm_spawn_mv()
+  mm_meta[10] = str_put(mm_prog, 0, "/usr/bin/mv")
+  pos = str_put(mm_argv, 0, "/usr/bin/mv")
+  pos = mm_nul(pos)
+  pos = pos + str_put(mm_argv, pos, "-f")
+  pos = mm_nul(pos)
+  pos = pos + str_put(mm_argv, pos, "--")
+  pos = mm_nul(pos)
+  if mm_meta[9] <= 0
+    return -1
+  end
+  if mm_meta[8] <= 0
+    return -1
+  end
+  buf_copy(mm_argv, mm_part, pos, 0, mm_meta[9])
+  pos = pos + mm_meta[9]
+  pos = mm_nul(pos)
+  buf_copy(mm_argv, mm_path, pos, 0, mm_meta[8])
+  pos = pos + mm_meta[8]
+  pos = mm_nul(pos)
+  mm_meta[11] = pos
+  return mm_spawn()
+end
+
+fn mm_is_hf_url()
+  if mm_meta[7] >= 23
+    if str_eq(mm_url, 0, 23, "https://huggingface.co/") == 1
+      return 1
+    end
+  end
+  if mm_meta[7] >= 14
+    if str_eq(mm_url, 0, 14, "https://hf.co/") == 1
+      return 1
+    end
+  end
+  return 0
+end
+
+fn mm_make_auth()
+  mm_meta[37] = 0
+  if mm_meta[36] <= 0
+    return 0
+  end
+  if mm_is_hf_url() != 1
+    return 0
+  end
+  if mm_meta[36] + 22 >= 1024
+    return -1
+  end
+  pos = str_put(mm_auth, 0, "Authorization: Bearer ")
+  buf_copy(mm_auth, mm_token, pos, 0, mm_meta[36])
+  pos = pos + mm_meta[36]
+  mm_meta[37] = pos
+  return 0
+end
+
+fn mm_spawn_curl()
+  rc = mm_make_auth()
+  if rc != 0
+    return rc
+  end
+  mm_meta[10] = str_put(mm_prog, 0, "/usr/bin/curl")
+  pos = str_put(mm_argv, 0, "/usr/bin/curl")
+  pos = mm_nul(pos)
+  pos = pos + str_put(mm_argv, pos, "-fSL")
+  pos = mm_nul(pos)
+  pos = pos + str_put(mm_argv, pos, "--retry")
+  pos = mm_nul(pos)
+  pos = pos + str_put(mm_argv, pos, "3")
+  pos = mm_nul(pos)
+  pos = pos + str_put(mm_argv, pos, "--retry-delay")
+  pos = mm_nul(pos)
+  pos = pos + str_put(mm_argv, pos, "2")
+  pos = mm_nul(pos)
+  pos = pos + str_put(mm_argv, pos, "--progress-bar")
+  pos = mm_nul(pos)
+  if mm_meta[12] == 1
+    pos = pos + str_put(mm_argv, pos, "--continue-at")
+    pos = mm_nul(pos)
+    pos = pos + str_put(mm_argv, pos, "-")
+    pos = mm_nul(pos)
+  end
+  if mm_meta[37] > 0
+    pos = pos + str_put(mm_argv, pos, "--header")
+    pos = mm_nul(pos)
+    buf_copy(mm_argv, mm_auth, pos, 0, mm_meta[37])
+    pos = pos + mm_meta[37]
+    pos = mm_nul(pos)
+  end
+  pos = pos + str_put(mm_argv, pos, "-o")
+  pos = mm_nul(pos)
+  if mm_meta[9] <= 0
+    return -1
+  end
+  buf_copy(mm_argv, mm_part, pos, 0, mm_meta[9])
+  pos = pos + mm_meta[9]
+  pos = mm_nul(pos)
+  if mm_meta[7] <= 0
+    return -1
+  end
+  buf_copy(mm_argv, mm_url, pos, 0, mm_meta[7])
+  pos = pos + mm_meta[7]
+  pos = mm_nul(pos)
+  mm_meta[11] = pos
+  return mm_spawn()
+end
+
+fn mm_spawn_wget()
+  rc = mm_make_auth()
+  if rc != 0
+    return rc
+  end
+  mm_meta[10] = str_put(mm_prog, 0, "/usr/bin/wget")
+  pos = str_put(mm_argv, 0, "/usr/bin/wget")
+  pos = mm_nul(pos)
+  pos = pos + str_put(mm_argv, pos, "-c")
+  pos = mm_nul(pos)
+  if mm_meta[37] > 0
+    pos = pos + str_put(mm_argv, pos, "--header")
+    pos = mm_nul(pos)
+    buf_copy(mm_argv, mm_auth, pos, 0, mm_meta[37])
+    pos = pos + mm_meta[37]
+    pos = mm_nul(pos)
+  end
+  pos = pos + str_put(mm_argv, pos, "-O")
+  pos = mm_nul(pos)
+  if mm_meta[9] <= 0
+    return -1
+  end
+  buf_copy(mm_argv, mm_part, pos, 0, mm_meta[9])
+  pos = pos + mm_meta[9]
+  pos = mm_nul(pos)
+  if mm_meta[7] <= 0
+    return -1
+  end
+  buf_copy(mm_argv, mm_url, pos, 0, mm_meta[7])
+  pos = pos + mm_meta[7]
+  pos = mm_nul(pos)
+  mm_meta[11] = pos
+  return mm_spawn()
+end
+
+fn mm_alias_index()
+  if mm_meta[13] <= 0
+    return -1
+  end
+  if mm_meta[13] > 256
+    return -1
+  end
+  buf_copy(mdl_q, mm_spec, 0, 0, mm_meta[13])
+  return mdl_find_alias_ci(mm_meta[13])
+end
+
+fn mm_filename_from_spec(start, len)
+  if start < 0
+    return -1
+  end
+  if len <= 0
+    return -1
+  end
+  if len >= 256
+    return -1
+  end
+  if start + len > mm_meta[13]
+    return -1
+  end
+  buf_copy(mm_filename, mm_spec, 0, start, len)
+  mm_meta[5] = len
+  return 0
+end
+
+fn mm_url_from_parts(repo_start, repo_len, path_start, path_len)
+  if repo_start < 0
+    return -1
+  end
+  if repo_len <= 0
+    return -1
+  end
+  if path_start < 0
+    return -1
+  end
+  if path_len <= 0
+    return -1
+  end
+  if repo_start + repo_len > mm_meta[13]
+    return -1
+  end
+  if path_start + path_len > mm_meta[13]
+    return -1
+  end
+  if repo_len >= 256
+    return -1
+  end
+  if repo_len + path_len + 40 >= 4096
+    return -1
+  end
+  pos = str_put(mm_url, 0, "https://huggingface.co/")
+  buf_copy(mm_url, mm_spec, pos, repo_start, repo_len)
+  pos = pos + repo_len
+  pos = pos + str_put(mm_url, pos, "/resolve/main/")
+  buf_copy(mm_url, mm_spec, pos, path_start, path_len)
+  pos = pos + path_len
+  mm_meta[7] = pos
+  buf_copy(mm_repo, mm_spec, 0, repo_start, repo_len)
+  mm_meta[6] = repo_len
+  return 0
+end
+
+fn mm_resolve_spec()
+  mm_meta[7] = 0
+  mm_meta[5] = 0
+  idx = mm_alias_index()
+  if idx >= 0
+    return mm_build_alias_url(idx)
+  end
+  sl = mm_meta[13]
+  if sl >= 8
+    if str_eq(mm_spec, 0, 8, "https://") == 1
+      buf_copy(mm_url, mm_spec, 0, 0, sl)
+      mm_meta[7] = sl
+      finish = sl
+      i = 0
+      while i < sl
+        if u8_read(mm_spec, i) == 63
+          finish = i
+          break
+        end
+        i = i + 1
+      end
+      start = finish
+      while start > 0
+        if u8_read(mm_spec, start - 1) == 47
+          break
+        end
+        start = start - 1
+      end
+      return mm_filename_from_spec(start, finish - start)
+    end
+  end
+  if sl >= 7
+    if str_eq(mm_spec, 0, 7, "http://") == 1
+      buf_copy(mm_url, mm_spec, 0, 0, sl)
+      mm_meta[7] = sl
+      finish = sl
+      i = 0
+      while i < sl
+        if u8_read(mm_spec, i) == 63
+          finish = i
+          break
+        end
+        i = i + 1
+      end
+      start = finish
+      while start > 0
+        if u8_read(mm_spec, start - 1) == 47
+          break
+        end
+        start = start - 1
+      end
+      return mm_filename_from_spec(start, finish - start)
+    end
+  end
+  if sl >= 5
+    if str_eq(mm_spec, 0, 5, "hf://") == 1
+      s1 = -1
+      s2 = -1
+      i = 5
+      while i < sl
+        if u8_read(mm_spec, i) == 47
+          if s1 < 0
+            s1 = i
+          else
+            s2 = i
+            break
+          end
+        end
+        i = i + 1
+      end
+      if s1 <= 5
+        return -1
+      end
+      if s2 <= s1 + 1
+        return -1
+      end
+      path_start = s2 + 1
+      if path_start >= sl
+        return -1
+      end
+      rc = mm_url_from_parts(5, s2 - 5, path_start, sl - path_start)
+      if rc != 0
+        return rc
+      end
+      base = path_start
+      i = path_start
+      while i < sl
+        if u8_read(mm_spec, i) == 47
+          base = i + 1
+        end
+        i = i + 1
+      end
+      return mm_filename_from_spec(base, sl - base)
+    end
+  end
+  # owner/repo:file.gguf shorthand.
+  colon = -1
+  slash = -1
+  i = 0
+  while i < sl
+    c = u8_read(mm_spec, i)
+    if c == 58
+      colon = i
+      break
+    elif c == 47
+      if slash < 0
+        slash = i
+      end
+    end
+    i = i + 1
+  end
+  if colon <= 1
+    return -1
+  end
+  if slash <= 0
+    return -1
+  end
+  if slash >= colon
+    return -1
+  end
+  if colon + 1 >= sl
+    return -1
+  end
+  rc = mm_url_from_parts(0, colon, colon + 1, sl - colon - 1)
+  if rc != 0
+    return rc
+  end
+  return mm_filename_from_spec(colon + 1, sl - colon - 1)
+end
+
+fn mm_sha_equal()
+  if mm_meta[14] != 64
+    return 0
+  end
+  i = 0
+  while i < 64
+    c = u8_read(mm_sha, i)
+    ok = 0
+    if c >= 48
+      if c <= 57
+        ok = 1
+      end
+    end
+    if c >= 97
+      if c <= 102
+        ok = 1
+      end
+    end
+    if c >= 65
+      if c <= 70
+        ok = 1
+        c = c + 32
+        u8_write(mm_sha, i, c)
+      end
+    end
+    if ok == 0
+      return 0
+    end
+    i = i + 1
+  end
+  return buf_eq(sh_hex, mm_sha, 0, 0, 64)
+end
+
+fn mm_verify_current()
+  rc = mm_validate_gguf()
+  if rc != 0
+    return -1
+  end
+  rc = mm_hash_current()
+  if rc != 0
+    return -1
+  end
+  if mm_meta[14] == 64
+    if mm_sha_equal() != 1
+      return -1
+    end
+  end
+  return 0
+end
+
+fn mm_download()
+  mm_meta[12] = mm_part_exists()
+  rc = mm_spawn_curl()
+  if rc == 127
+    rc = mm_spawn_wget()
+  end
+  if rc == 33
+    mm_meta[16] = 1
+    mm_spawn_rm()
+    mm_meta[16] = 0
+    mm_meta[12] = 0
+    rc = mm_spawn_curl()
+    if rc == 127
+      rc = mm_spawn_wget()
+    end
+  end
+  if rc == 22
+    mm_meta[16] = 1
+    mm_spawn_rm()
+    mm_meta[16] = 0
+    mm_meta[12] = 0
+    rc = mm_spawn_curl()
+    if rc == 127
+      rc = mm_spawn_wget()
+    end
+  end
+  if rc != 0
+    print("download failed; partial file kept for resume")
+    return rc
+  end
+  mm_meta[16] = 1
+  rc = mm_verify_current()
+  if rc != 0
+    mm_spawn_rm()
+    mm_meta[16] = 0
+    print("downloaded file rejected")
+    return 1
+  end
+  mm_meta[16] = 0
+  rc = mm_spawn_mv()
+  if rc != 0
+    print("cannot move downloaded model into cache")
+    return rc
+  end
+  return 0
+end
+
+fn mm_resolve_model()
+  # A direct local GGUF path takes precedence over cache lookup.
+  if mm_meta[13] > 0
+    if mm_meta[13] < 4096
+      fd = file_open(mm_spec, mm_meta[13])
+      if fd >= 0
+        sz = file_size(fd)
+        file_close(fd)
+        if sz >= 0
+          buf_copy(mm_path, mm_spec, 0, 0, mm_meta[13])
+          mm_meta[8] = mm_meta[13]
+          mm_meta[16] = 0
+          mm_meta[21] = 1
+          rc = mm_verify_current()
+          if rc != 0
+            return -1
+          end
+          return 0
+        end
+      end
+    end
+  end
+  mm_meta[21] = 0
+  rc = mm_ensure_cache()
+  if rc != 0
+    print("model cache setup failed")
+    return rc
+  end
+  rc = mm_resolve_spec()
+  if rc != 0
+    print("unknown model or URL")
+    return -1
+  end
+  if mm_meta[5] <= 0
+    return -1
+  end
+  if mm_meta[5] > 256
+    return -1
+  end
+  buf_copy(mdl_q, mm_filename, 0, 0, mm_meta[5])
+  if mdl_safe_name(mm_meta[5]) != 1
+    print("unsafe model filename")
+    return -1
+  end
+  rc = mm_make_path()
+  if rc != 0
+    return -1
+  end
+  rc = mm_make_part()
+  if rc != 0
+    return -1
+  end
+  fd = file_open(mm_path, mm_meta[8])
+  if fd >= 0
+    sz = file_size(fd)
+    file_close(fd)
+    if sz >= 0
+      mm_meta[16] = 0
+      rc = mm_verify_current()
+      if rc == 0
+        return 0
+      end
+      print("cached model verification failed")
+      return 1
+    end
+  end
+  if mm_meta[19] == 0
+    print("model not cached locally (--no-download set)")
+    return -1
+  end
+  return mm_download()
+end
+
+fn mm_print_path()
+  if mm_meta[8] <= 0
+    return -1
+  end
+  i = 0
+  while i < mm_meta[8]
+    putb(u8_read(mm_path, i))
+    i = i + 1
+  end
+  putb(10)
+  return 0
+end
+
+fn mm_pull()
+  mm_meta[19] = 1
+  rc = mm_resolve_model()
+  if rc != 0
+    return 1
+  end
+  rc = mm_print_path()
+  if rc != 0
+    return 1
+  end
+  return 0
+end
+
+fn mm_rm_spec()
+  rc = mm_ensure_cache()
+  if rc != 0
+    return rc
+  end
+  idx = mm_alias_index()
+  if idx >= 0
+    rc = mm_set_catalog(idx)
+    if rc != 0
+      return rc
+    end
+  else
+    if mm_meta[13] <= 0
+      return -1
+    end
+    if mm_meta[13] >= 256
+      return -1
+    end
+    buf_copy(mm_filename, mm_spec, 0, 0, mm_meta[13])
+    mm_meta[5] = mm_meta[13]
+  end
+  buf_copy(mdl_q, mm_filename, 0, 0, mm_meta[5])
+  if mdl_safe_name(mm_meta[5]) != 1
+    return -1
+  end
+  rc = mm_make_path()
+  if rc != 0
+    return rc
+  end
+  fd = file_open(mm_path, mm_meta[8])
+  if fd < 0
+    print("model is not cached")
+    return 1
+  end
+  file_close(fd)
+  mm_meta[16] = 0
+  rc = mm_spawn_rm()
+  if rc != 0
+    return rc
+  end
+  rc = mm_print_path()
+  if rc != 0
+    return rc
+  end
+  return 0
+end
+
+fn mm_try_engine_candidate()
+  if mm_meta[24] <= 0
+    return 1
+  end
+  fd = file_open(mm_candidate, mm_meta[24])
+  if fd < 0
+    return 1
+  end
+  file_close(fd)
+  buf_copy(mm_engine, mm_candidate, 0, 0, mm_meta[24])
+  mm_meta[15] = mm_meta[24]
+  mm_meta[35] = 1
+  return 0
+end
+
+fn mm_find_engine()
+  mm_meta[35] = 0
+  if mm_meta[15] > 0
+    mm_meta[35] = 1
+    return 0
+  end
+  mm_meta[24] = str_put(mm_candidate, 0, "examples/jytron_llm.elf")
+  rc = mm_try_engine_candidate()
+  if rc == 0
+    return 0
+  end
+  mm_meta[24] = str_put(mm_candidate, 0, "../examples/jytron_llm.elf")
+  rc = mm_try_engine_candidate()
+  if rc == 0
+    return 0
+  end
+  if mm_meta[23] > 0
+    if mm_meta[23] + 24 < 4096
+      buf_copy(mm_candidate, mm_jyhome, 0, 0, mm_meta[23])
+      pos = mm_meta[23]
+      pos = pos + str_put(mm_candidate, pos, "/examples/jytron_llm.elf")
+      mm_meta[24] = pos
+      rc = mm_try_engine_candidate()
+      if rc == 0
+        return 0
+      end
+    end
+  end
+  if mm_meta[1] > 0
+    if mm_meta[1] + 44 < 4096
+      buf_copy(mm_candidate, mm_home, 0, 0, mm_meta[1])
+      pos = mm_meta[1]
+      pos = pos + str_put(mm_candidate, pos, "/.local/share/jytron/examples/jytron_llm.elf")
+      mm_meta[24] = pos
+      rc = mm_try_engine_candidate()
+      if rc == 0
+        return 0
+      end
+    end
+  end
+  mm_meta[24] = str_put(mm_candidate, 0, "/usr/local/share/jytron/examples/jytron_llm.elf")
+  rc = mm_try_engine_candidate()
+  if rc == 0
+    return 0
+  end
+  return -1
+end
+
+fn mm_build_engine_argv()
+  if mm_meta[15] <= 0
+    return -1
+  end
+  if mm_meta[15] >= 4096
+    return -1
+  end
+  if mm_meta[8] <= 0
+    return -1
+  end
+  buf_copy(mm_prog, mm_engine, 0, 0, mm_meta[15])
+  mm_meta[10] = mm_meta[15]
+  buf_copy(mm_argv, mm_engine, 0, 0, mm_meta[15])
+  pos = mm_meta[15]
+  pos = mm_nul(pos)
+  if pos + mm_meta[8] + 1 > 4095
+    return -1
+  end
+  buf_copy(mm_argv, mm_path, pos, 0, mm_meta[8])
+  pos = pos + mm_meta[8]
+  pos = mm_nul(pos)
+  pos = pos + str_put(mm_argv, pos, "--threads")
+  pos = mm_nul(pos)
+  if mm_meta[25] > 0
+    buf_copy(mm_argv, mm_threads, pos, 0, mm_meta[25])
+    pos = pos + mm_meta[25]
+  else
+    pos = pos + str_put(mm_argv, pos, "1")
+  end
+  pos = mm_nul(pos)
+  pos = pos + str_put(mm_argv, pos, "--kv-mode")
+  pos = mm_nul(pos)
+  if mm_meta[26] > 0
+    buf_copy(mm_argv, mm_kv, pos, 0, mm_meta[26])
+    pos = pos + mm_meta[26]
+  else
+    pos = pos + str_put(mm_argv, pos, "int8")
+  end
+  pos = mm_nul(pos)
+  pos = pos + str_put(mm_argv, pos, "--cpu-mode")
+  pos = mm_nul(pos)
+  if mm_meta[27] > 0
+    buf_copy(mm_argv, mm_cpu, pos, 0, mm_meta[27])
+    pos = pos + mm_meta[27]
+  else
+    pos = pos + str_put(mm_argv, pos, "0")
+  end
+  pos = mm_nul(pos)
+  if mm_meta[28] > 0
+    pos = pos + str_put(mm_argv, pos, "--max-tokens")
+    pos = mm_nul(pos)
+    buf_copy(mm_argv, mm_max_tokens, pos, 0, mm_meta[28])
+    pos = pos + mm_meta[28]
+    pos = mm_nul(pos)
+  end
+  if mm_meta[29] > 0
+    pos = pos + str_put(mm_argv, pos, "--temp")
+    pos = mm_nul(pos)
+    buf_copy(mm_argv, mm_temp, pos, 0, mm_meta[29])
+    pos = pos + mm_meta[29]
+    pos = mm_nul(pos)
+  end
+  if mm_meta[30] > 0
+    pos = pos + str_put(mm_argv, pos, "--top-k")
+    pos = mm_nul(pos)
+    buf_copy(mm_argv, mm_topk, pos, 0, mm_meta[30])
+    pos = pos + mm_meta[30]
+    pos = mm_nul(pos)
+  end
+  if mm_meta[31] > 0
+    pos = pos + str_put(mm_argv, pos, "--top-p")
+    pos = mm_nul(pos)
+    buf_copy(mm_argv, mm_topp, pos, 0, mm_meta[31])
+    pos = pos + mm_meta[31]
+    pos = mm_nul(pos)
+  end
+  if mm_meta[32] > 0
+    pos = pos + str_put(mm_argv, pos, "--seed")
+    pos = mm_nul(pos)
+    buf_copy(mm_argv, mm_seed, pos, 0, mm_meta[32])
+    pos = pos + mm_meta[32]
+    pos = mm_nul(pos)
+  end
+  # Keep the native option order.  The 16-byte margin is larger than every
+  # option spelling below, so the check also protects the fixed argv buffer
+  # when a long KV path is supplied.
+  if mm_meta[38] > 0
+    if pos + 16 + mm_meta[38] + 1 > 4095
+      return -1
+    end
+    pos = pos + str_put(mm_argv, pos, "--spec-k")
+    pos = mm_nul(pos)
+    buf_copy(mm_argv, mm_spec_k, pos, 0, mm_meta[38])
+    pos = pos + mm_meta[38]
+    pos = mm_nul(pos)
+  end
+  if mm_meta[39] > 0
+    if pos + 16 + mm_meta[39] + 1 > 4095
+      return -1
+    end
+    pos = pos + str_put(mm_argv, pos, "--rep-pen")
+    pos = mm_nul(pos)
+    buf_copy(mm_argv, mm_rep_pen, pos, 0, mm_meta[39])
+    pos = pos + mm_meta[39]
+    pos = mm_nul(pos)
+  end
+  if mm_meta[40] > 0
+    if pos + 16 + mm_meta[40] + 1 > 4095
+      return -1
+    end
+    pos = pos + str_put(mm_argv, pos, "--chat-fmt")
+    pos = mm_nul(pos)
+    buf_copy(mm_argv, mm_chat_fmt, pos, 0, mm_meta[40])
+    pos = pos + mm_meta[40]
+    pos = mm_nul(pos)
+  end
+  if mm_meta[41] > 0
+    if pos + 16 + mm_meta[41] + 1 > 4095
+      return -1
+    end
+    pos = pos + str_put(mm_argv, pos, "--kv-save")
+    pos = mm_nul(pos)
+    buf_copy(mm_argv, mm_kv_save, pos, 0, mm_meta[41])
+    pos = pos + mm_meta[41]
+    pos = mm_nul(pos)
+  end
+  if mm_meta[42] > 0
+    if pos + 16 + mm_meta[42] + 1 > 4095
+      return -1
+    end
+    pos = pos + str_put(mm_argv, pos, "--kv-load")
+    pos = mm_nul(pos)
+    buf_copy(mm_argv, mm_kv_load, pos, 0, mm_meta[42])
+    pos = pos + mm_meta[42]
+    pos = mm_nul(pos)
+  end
+  if mm_meta[17] > 0
+    if mm_meta[28] <= 0
+      pos = pos + str_put(mm_argv, pos, "--max-tokens")
+      pos = mm_nul(pos)
+      pos = pos + str_put(mm_argv, pos, "96")
+      pos = mm_nul(pos)
+    end
+    if mm_meta[33] == 1
+      pos = pos + str_put(mm_argv, pos, "--text")
+    else
+      pos = pos + str_put(mm_argv, pos, "--chat")
+    end
+    pos = mm_nul(pos)
+    pos = pos + str_put(mm_argv, pos, "--prompt")
+    pos = mm_nul(pos)
+    if pos + mm_meta[17] + 1 > 4095
+      return -1
+    end
+    buf_copy(mm_argv, mm_question, pos, 0, mm_meta[17])
+    pos = pos + mm_meta[17]
+    pos = mm_nul(pos)
+    if mm_meta[34] == 0
+      pos = pos + str_put(mm_argv, pos, "--quiet")
+      pos = mm_nul(pos)
+    end
+  else
+    pos = pos + str_put(mm_argv, pos, "--repl")
+    pos = mm_nul(pos)
+  end
+  if pos > 4095
+    return -1
+  end
+  mm_meta[11] = pos
+  return 0
+end
+
+fn mm_run_command()
+  rc = mm_load_env()
+  if rc != 0
+    return 1
+  end
+  rc = mm_resolve_model()
+  if rc != 0
+    return 1
+  end
+  rc = mm_find_engine()
+  if rc != 0
+    print("cannot locate jytron_llm engine; set JYTRON_LLM_ELF")
+    return 1
+  end
+  rc = mm_build_engine_argv()
+  if rc != 0
+    print("engine arguments are too long")
+    return 1
+  end
+  return mm_spawn()
+end

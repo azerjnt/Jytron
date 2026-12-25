@@ -40,6 +40,15 @@ array tok_len[131072]
 array tok_val[131072]
 array tok_line[131072]
 
+# Exact decimal-to-binary64 conversion scratch space.  Each limb is 30 bits,
+# so a limb product and carry always fit in signed i64.
+array lx_n[2048]
+array lx_d[2048]
+array lx_a[2048]
+array lx_b[2048]
+array lx_t[2048]
+array lx_meta[8]
+
 # Labels and branch fixups (kind: 0=B, 1=BL, 2=BCOND, 3=CBZ/CBNZ)
 array lbl_pos[65536]
 array fix_idx[131072]
@@ -95,7 +104,10 @@ array blk_fn[256]
 # st[81] = jtq2_vq2d_4tile_lbl st[82] = jtq2_vq2d_gemm_4tile_lbl st[83] = jtq2_vq2d_gemm_run_lbl
 # st[84] = loc_cur_gen st[85] = loc_cur_base
 # st[86] = need_tr_legacy st[87] = need_sha_legacy st[88] = sha_k_ro_off st[89] = q_slot_aoff
-array st[96]
+# st[91] = need_vec
+# st[92..95] = vector from_stack/arith/reduce/print helper labels
+# st[96..103] = numeric/integer/length/divzero/sum-type/call error labels
+array st[104]
 array mv_lbl[256]
 array tr_lbl[16]
 array load_ids[16]
@@ -234,19 +246,55 @@ fn emit_bl(lbl_id)
   return ci
 end
 
+fn is_runtime_error_lbl(id)
+  if id == st[28]
+    return 1
+  end
+  if id >= st[96]
+    if id <= st[103]
+      return 1
+    end
+  end
+  return 0
+end
+
 fn emit_bcond(cond, lbl_id)
+  if is_runtime_error_lbl(lbl_id) == 1
+    skip = lbl_new()
+    ci = add_fix(2, skip)
+    u32_write(code, ci * 4, 0x54000000 | ((cond & 15) ^ 1))
+    emit_b(lbl_id)
+    lbl_bind(skip)
+    return ci
+  end
   ci = add_fix(2, lbl_id)
   u32_write(code, ci * 4, 0x54000000 | (cond & 15))
   return ci
 end
 
 fn emit_cbz(reg, lbl_id)
+  if is_runtime_error_lbl(lbl_id) == 1
+    skip = lbl_new()
+    ci = add_fix(3, skip)
+    u32_write(code, ci * 4, 0xB5000000 | (reg & 31))
+    emit_b(lbl_id)
+    lbl_bind(skip)
+    return ci
+  end
   ci = add_fix(3, lbl_id)
   u32_write(code, ci * 4, 0xB4000000 | (reg & 31))
   return ci
 end
 
 fn emit_cbnz(reg, lbl_id)
+  if is_runtime_error_lbl(lbl_id) == 1
+    skip = lbl_new()
+    ci = add_fix(3, skip)
+    u32_write(code, ci * 4, 0xB4000000 | (reg & 31))
+    emit_b(lbl_id)
+    lbl_bind(skip)
+    return ci
+  end
   ci = add_fix(3, lbl_id)
   u32_write(code, ci * 4, 0xB5000000 | (reg & 31))
   return ci
@@ -460,6 +508,10 @@ fn ja_strb_r(t, n, m)
   return 0x38206800 | ((m & 31) << 16) | ((n & 31) << 5) | (t & 31)
 end
 
+fn ja_strb(t, n)
+  return 0x39000000 | ((n & 31) << 5) | (t & 31)
+end
+
 fn ja_ldrh_r(t, n, m)
   return 0x78606800 | ((m & 31) << 16) | ((n & 31) << 5) | (t & 31)
 end
@@ -608,6 +660,10 @@ end
 
 fn ja_fneg_d(d, n)
   return 0x1E614000 | ((n & 31) << 5) | (d & 31)
+end
+
+fn ja_fabs_d(d, n)
+  return 0x1E60C000 | ((n & 31) << 5) | (d & 31)
 end
 
 fn ja_fcmp_d(n, m)
@@ -988,9 +1044,13 @@ fn emit_push_f64(r)
   return 0
 end
 
-fn emit_pop_as_i64(rd)
+fn emit_pop_as_i64_error(rd, err_lbl)
   l_ok = lbl_new()
   emit_pop_tagged(16, rd)
+  if st[91] != 0
+    emit(ja_cmp_i(16, 2))
+    emit_bcond(0, err_lbl)
+  end
   emit_cbz(16, l_ok)
   emit(ja_fmov_dx(0, rd))
   emit(ja_fcvtzs_xd(rd, 0))
@@ -998,10 +1058,19 @@ fn emit_pop_as_i64(rd)
   return 0
 end
 
+fn emit_pop_as_i64(rd)
+  emit_pop_as_i64_error(rd, st[97])
+  return 0
+end
+
 fn emit_pop_as_f64(sd)
   l_flt = lbl_new()
   l_dn = lbl_new()
   emit_pop_tagged(16, 17)
+  if st[91] != 0
+    emit(ja_cmp_i(16, 2))
+    emit_bcond(0, st[96])
+  end
   emit_cbnz(16, l_flt)
   emit(ja_scvtf_dx(sd, 17))
   emit_b(l_dn)
@@ -1020,6 +1089,78 @@ fn emit_ro_addr(rd, ro_off)
   emit_add_imm_any(rd, 23, ro_off, rd)
   return 0
 end
+fn emit_error_bytes(n)
+  if n > 900
+    n = 900
+  end
+  emit(ja_sub_i(31, 31, 1024))
+  emit(ja_add_i(9, 31, n - 1))
+  i = n - 1
+  while i >= 0
+    b = u8_read(tmp, i)
+    emit(ja_movz(2, b, 0))
+    emit(ja_strb(2, 9))
+    emit(ja_sub_i(9, 9, 1))
+    i = i - 1
+  end
+  emit(ja_add_i(1, 9, 1))
+  emit(ja_movz(0, 2, 0))
+  emit(ja_movz(2, n, 0))
+  emit(ja_movz(8, 64, 0))
+  emit(0xD4000001)
+  emit(ja_add_i(31, 31, 1024))
+  emit(ja_movz(0, 2, 0))
+  emit(ja_movz(8, 94, 0))
+  emit(0xD4000001)
+  return 0
+end
+
+fn emit_error_literal(which)
+  n = 0
+  if which == 0
+    str_put(tmp, 0, "expected numeric value\n")
+    n = 23
+  end
+  if which == 1
+    str_put(tmp, 0, "expected integer value\n")
+    n = 23
+  end
+  if which == 2
+    str_put(tmp, 0, "vector length mismatch\n")
+    n = 23
+  end
+  if which == 3
+    str_put(tmp, 0, "division by zero\n")
+    n = 17
+  end
+  if which == 4
+    str_put(tmp, 0, "sum: expected numeric vector\n")
+    n = 29
+  end
+  if which == 5
+    str_put(tmp, 0, "built-in 'sum' is unsupported or called with wrong argument count (1)\n")
+    n = 70
+  end
+  if which == 6
+    str_put(tmp, 0, "built-in 'dot' is unsupported or called with wrong argument count (2)\n")
+    n = 70
+  end
+  if which == 7
+    str_put(tmp, 0, "built-in 'len' is unsupported or called with wrong argument count (1)\n")
+    n = 70
+  end
+  emit_error_bytes(n)
+  return 0
+end
+
+fn emit_not_array_error(off, ln)
+  str_put(tmp, 0, "not an array: ")
+  buf_copy(tmp, pool, 14, off, ln)
+  u8_write(tmp, 14 + ln, 10)
+  emit_error_bytes(15 + ln)
+  return 0
+end
+
 
 fn emit_slot_load(base_reg, slot_idx)
   off = slot_idx * 16
@@ -1082,6 +1223,22 @@ fn emit_runtime_helpers()
   emit(ja_movz(0, 2, 0))
   emit(ja_movz(8, 94, 0))
   emit(0xD4000001)
+  lbl_bind(st[96])
+  emit_error_literal(0)
+  lbl_bind(st[97])
+  emit_error_literal(1)
+  lbl_bind(st[98])
+  emit_error_literal(2)
+  lbl_bind(st[99])
+  emit_error_literal(3)
+  lbl_bind(st[100])
+  emit_error_literal(4)
+  lbl_bind(st[101])
+  emit_error_literal(5)
+  lbl_bind(st[102])
+  emit_error_literal(6)
+  lbl_bind(st[103])
+  emit_error_literal(7)
 
   # jc_print_str(x0=ptr, x1=len)
   if st[26] != 0
@@ -1099,6 +1256,7 @@ fn emit_runtime_helpers()
     l_pos = lbl_new()
     l_lp = lbl_new()
     l_wr = lbl_new()
+    l_write = lbl_new()
     lbl_bind(st[29])
     emit(ja_sub_i(31, 31, 48))
     emit(ja_add_i(1, 31, 31))
@@ -1128,6 +1286,9 @@ fn emit_runtime_helpers()
     emit(ja_strb_r(8, 1, 31))
     emit(ja_add_i(3, 3, 1))
     lbl_bind(l_wr)
+    emit_cbz(18, l_write)
+    emit(ja_sub_i(3, 3, 1))
+    lbl_bind(l_write)
     emit(ja_movz(0, 1, 0))
     emit(ja_mov(2, 3))
     emit(ja_movz(8, 64, 0))
@@ -1136,89 +1297,419 @@ fn emit_runtime_helpers()
     emit(0xD65F03C0)
   end
 
-  # jc_print_flt(x0=double_bits)
+  # jc_print_flt(x0=double_bits).  This mirrors the C AOT formatter:
+  # six fractional digits, explicit NaN/Inf handling, and a sign bit.
   if st[25] != 0
-    l_pf_pos = lbl_new()
-    l_pf_nz = lbl_new()
-    l_pf_noc = lbl_new()
-    l_pf_il = lbl_new()
-    l_pi_lp = lbl_new()
-    l_pi_cp = lbl_new()
+    l_pf_nc = lbl_new()
     l_pf_fl = lbl_new()
+    l_pf_il = lbl_new()
+    l_pf_wr = lbl_new()
+    l_pf_nan = lbl_new()
+    l_pf_inf = lbl_new()
+    l_pf_with_nl = lbl_new()
+    l_pf_write_len = lbl_new()
+    l_pf_exact = lbl_new()
     lbl_bind(st[30])
-    emit(ja_stp_pre(29, 30, 31, 0 - 32))
-    emit(ja_sub_i(31, 31, 80))
+    emit(ja_sub_i(31, 31, 16))
+    emit(ja_str_o(30, 31, 8))
+    emit_bl(l_pf_exact)
+    emit(ja_ldr_o(30, 31, 8))
+    emit(ja_add_i(31, 31, 16))
+    emit(0xD65F03C0)
+    emit(ja_sub_i(31, 31, 64))
+    emit(ja_add_i(9, 31, 63))
+    emit(ja_movz(10, 10, 0))
+    emit(ja_strb(10, 9))
     emit(ja_fmov_dx(0, 0))
-    emit(ja_movz(9, 0, 0))
-    emit(ja_fcmp0_d(0))
-    emit_bcond(10, l_pf_pos)
-    emit(ja_movz(9, 1, 0))
-    emit(ja_fneg_d(0, 0))
-    lbl_bind(l_pf_pos)
-    emit(ja_fcvtzs_xd(10, 0))
-    emit(ja_scvtf_dx(1, 10))
-    emit(ja_fsub_d(0, 0, 1))
-    emit_load_u64(11, 1000000)
-    emit(ja_scvtf_dx(2, 11))
-    emit(ja_fmul_d(0, 0, 2))
-    emit(ja_fcvtns_xd(0, 0))
-    emit(ja_cmp_i(0, 0))
-    emit_bcond(10, l_pf_nz)
-    emit(ja_movz(0, 0, 0))
-    lbl_bind(l_pf_nz)
-    emit(ja_mov(12, 0))
-    emit(ja_cmp_r(12, 11))
-    emit_bcond(11, l_pf_noc)
-    emit(ja_sub_r(12, 12, 11))
-    emit(ja_add_i(10, 10, 1))
-    lbl_bind(l_pf_noc)
-    emit(ja_add_i(1, 31, 32))
-    emit(ja_movz(3, 0, 0))
-    emit_cbz(9, l_pf_il)
-    emit(ja_movz(13, 45, 0))
-    emit(ja_strb_r(13, 1, 3))
-    emit(ja_add_i(3, 3, 1))
-    lbl_bind(l_pf_il)
-    emit(ja_add_i(2, 31, 0))
-    emit(ja_movz(14, 0, 0))
-    emit(ja_movz(15, 10, 0))
-    lbl_bind(l_pi_lp)
-    emit(ja_udiv(16, 10, 15))
-    emit(ja_msub(17, 16, 15, 10))
-    emit(ja_add_i(17, 17, 48))
-    emit(ja_strb_r(17, 2, 14))
+    emit(ja_movz(13, 0, 0))
+    emit(ja_fcmp_d(0, 0))
+    emit_bcond(6, l_pf_nan)
+    emit(ja_lsr_i(13, 0, 63))
+    emit(ja_fabs_d(0, 0))
+    # 1e15 and 1000000.0 as IEEE-754 binary64 bit patterns.
+    emit_load_u64(10, 0x430C6BF526340000)
+    emit(ja_fmov_dx(1, 10))
+    emit(ja_fcmp_d(0, 1))
+    emit_bcond(12, l_pf_inf)
+    emit(ja_fcvtzs_xd(14, 0))
+    emit(ja_scvtf_dx(1, 14))
+    emit(ja_fsub_d(2, 0, 1))
+    emit_load_u64(10, 0x412E848000000000)
+    emit(ja_fmov_dx(3, 10))
+    emit(ja_fmul_d(2, 2, 3))
+    emit(ja_fcvtns_xd(15, 2))
+    emit_load_u64(10, 1000000)
+    emit(ja_cmp_r(15, 10))
+    emit_bcond(3, l_pf_nc)
     emit(ja_add_i(14, 14, 1))
-    emit(ja_mov(10, 16))
-    emit_cbnz(10, l_pi_lp)
-    lbl_bind(l_pi_cp)
-    emit(ja_sub_i(14, 14, 1))
-    emit(ja_ldrb_r(17, 2, 14))
-    emit(ja_strb_r(17, 1, 3))
-    emit(ja_add_i(3, 3, 1))
-    emit_cbnz(14, l_pi_cp)
-    emit(ja_movz(17, 46, 0))
-    emit(ja_strb_r(17, 1, 3))
-    emit(ja_add_i(3, 3, 1))
-    emit(ja_movz(14, 6, 0))
-    emit_load_u64(16, 100000)
+    emit(ja_movz(15, 0, 0))
+    lbl_bind(l_pf_nc)
+    emit(ja_mov(12, 9))
+    emit(ja_movz(11, 10, 0))
+    emit(ja_movz(16, 6, 0))
     lbl_bind(l_pf_fl)
-    emit(ja_udiv(17, 12, 16))
-    emit(ja_msub(12, 17, 16, 12))
-    emit(ja_add_i(17, 17, 48))
-    emit(ja_strb_r(17, 1, 3))
-    emit(ja_add_i(3, 3, 1))
-    emit(ja_udiv(16, 16, 15))
-    emit(ja_sub_i(14, 14, 1))
-    emit_cbnz(14, l_pf_fl)
-    emit(ja_movz(17, 10, 0))
-    emit(ja_strb_r(17, 1, 3))
-    emit(ja_add_i(3, 3, 1))
+    emit(ja_udiv(1, 15, 11))
+    emit(ja_msub(2, 1, 11, 15))
+    emit(ja_mov(15, 1))
+    emit(ja_add_i(2, 2, 48))
+    emit(ja_sub_i(12, 12, 1))
+    emit(ja_strb(2, 12))
+    emit(ja_sub_i(16, 16, 1))
+    emit_cbnz(16, l_pf_fl)
+    emit(ja_movz(2, 46, 0))
+    emit(ja_sub_i(12, 12, 1))
+    emit(ja_strb(2, 12))
+    lbl_bind(l_pf_il)
+    emit(ja_udiv(1, 14, 11))
+    emit(ja_msub(2, 1, 11, 14))
+    emit(ja_mov(14, 1))
+    emit(ja_add_i(2, 2, 48))
+    emit(ja_sub_i(12, 12, 1))
+    emit(ja_strb(2, 12))
+    emit_cbnz(14, l_pf_il)
+    emit_cbz(13, l_pf_wr)
+    emit(ja_movz(2, 45, 0))
+    emit(ja_sub_i(12, 12, 1))
+    emit(ja_strb(2, 12))
+    lbl_bind(l_pf_wr)
     emit(ja_movz(0, 1, 0))
-    emit(ja_mov(2, 3))
+    emit(ja_mov(1, 12))
+    emit(ja_sub_r(2, 9, 12))
+    emit_cbz(18, l_pf_with_nl)
+    emit_b(l_pf_write_len)
+    lbl_bind(l_pf_with_nl)
+    emit(ja_add_i(2, 2, 1))
+    lbl_bind(l_pf_write_len)
     emit(ja_movz(8, 64, 0))
     emit(0xD4000001)
-    emit(ja_add_i(31, 31, 80))
-    emit(ja_ldp_post(29, 30, 31, 32))
+    emit(ja_add_i(31, 31, 64))
+    emit(0xD65F03C0)
+    lbl_bind(l_pf_nan)
+    emit(ja_movz(2, 110, 0))
+    emit(ja_sub_i(12, 9, 1))
+    emit(ja_strb(2, 12))
+    emit(ja_movz(2, 97, 0))
+    emit(ja_sub_i(12, 12, 1))
+    emit(ja_strb(2, 12))
+    emit(ja_movz(2, 110, 0))
+    emit(ja_sub_i(12, 12, 1))
+    emit(ja_strb(2, 12))
+    emit_b(l_pf_wr)
+    lbl_bind(l_pf_inf)
+    emit(ja_mov(12, 9))
+    emit(ja_movz(2, 102, 0))
+    emit(ja_sub_i(12, 12, 1))
+    emit(ja_strb(2, 12))
+    emit(ja_movz(2, 110, 0))
+    emit(ja_sub_i(12, 12, 1))
+    emit(ja_strb(2, 12))
+    emit(ja_movz(2, 105, 0))
+    emit(ja_sub_i(12, 12, 1))
+    emit(ja_strb(2, 12))
+    emit_cbz(13, l_pf_wr)
+    emit(ja_movz(2, 45, 0))
+    emit(ja_sub_i(12, 12, 1))
+    emit(ja_strb(2, 12))
+    emit_b(l_pf_wr)
+    lbl_bind(l_pf_exact)
+    emit(0xD12003FF)
+    emit(0xA90053F3)
+    emit(0xA9015BF5)
+    emit(0xA90263F7)
+    emit(0xA9036BF9)
+    emit(0xA90473FB)
+    emit(0xAA0003F3)
+    emit(0xD37FFE74)
+    emit(0x910403FA)
+    emit(0x910703FB)
+    emit(0xD2800000)
+    emit(0xD2800019)
+    emit(0xB8396B40)
+    emit(0xB8396B60)
+    emit(0x91001339)
+    emit(0xF102833F)
+    emit(0x54FFFF81)
+    emit(0xD374FE75)
+    emit(0xD280FFE0)
+    emit(0x8A0002B5)
+    emit(0xD29FFFE0)
+    emit(0xF2BFFFE0)
+    emit(0xF2DFFFE0)
+    emit(0xF2E001E0)
+    emit(0x8A000276)
+    emit(0xF11FFEBF)
+    emit(0x54001C40)
+    emit(0xF10002BF)
+    emit(0x540000A0)
+    emit(0xD110CEB7)
+    emit(0xD2E00200)
+    emit(0xAA0002D6)
+    emit(0x14000002)
+    emit(0x92808637)
+    emit(0xD2884818)
+    emit(0xF2A001F8)
+    emit(0xD29FFFE1)
+    emit(0xF2BFFFE1)
+    emit(0x8A0102C0)
+    emit(0xD360FEC1)
+    emit(0x9B187C02)
+    emit(0xD360FC43)
+    emit(0xB9000342)
+    emit(0x9B187C24)
+    emit(0x8B030084)
+    emit(0xB9000744)
+    emit(0xD360FC85)
+    emit(0xB9000B45)
+    emit(0xF10002FF)
+    emit(0x540004CB)
+    emit(0xB4000497)
+    emit(0xD345FEF5)
+    emit(0x924012F6)
+    emit(0xD2800417)
+    emit(0xCB1602F7)
+    emit(0xD37EF6B8)
+    emit(0xD29FFFEE)
+    emit(0xF2BFFFEE)
+    emit(0xD2800019)
+    emit(0xD280007C)
+    emit(0xB4000256)
+    emit(0xB8796B40)
+    emit(0x8B190302)
+    emit(0x9AD62001)
+    emit(0x8A0E0021)
+    emit(0xB8626B64)
+    emit(0xAA010084)
+    emit(0xB8226B64)
+    emit(0x9AD72401)
+    emit(0x8A0E0021)
+    emit(0x91001045)
+    emit(0xB8656B64)
+    emit(0xAA010084)
+    emit(0xB8256B64)
+    emit(0x91001339)
+    emit(0xD100079C)
+    emit(0xB5FFFE3C)
+    emit(0x14000007)
+    emit(0xB8796B40)
+    emit(0x8B190302)
+    emit(0xB8226B60)
+    emit(0x91001339)
+    emit(0xD100079C)
+    emit(0xB5FFFF7C)
+    emit(0xAA1B03FA)
+    emit(0x1400005D)
+    emit(0x1400005C)
+    emit(0xCB1703F7)
+    emit(0xF1012AFF)
+    emit(0x54000AEA)
+    emit(0xD345FEF5)
+    emit(0xD37EF6B5)
+    emit(0x924012F6)
+    emit(0xD2800418)
+    emit(0xCB160318)
+    emit(0xD29FFFEE)
+    emit(0xF2BFFFEE)
+    emit(0xD2800013)
+    emit(0xB40002B6)
+    emit(0x8B150279)
+    emit(0xF100333F)
+    emit(0x540001CA)
+    emit(0xB8796B40)
+    emit(0x9AD62401)
+    emit(0x91001322)
+    emit(0xF100305F)
+    emit(0x540000EA)
+    emit(0xB8626B42)
+    emit(0x9AD82042)
+    emit(0x8A0E0042)
+    emit(0xAA020021)
+    emit(0x8A0E0021)
+    emit(0x14000002)
+    emit(0x8A0E0021)
+    emit(0xB8336B61)
+    emit(0x91001273)
+    emit(0xF100327F)
+    emit(0x54FFFDCB)
+    emit(0x14000009)
+    emit(0x8B150279)
+    emit(0xF100333F)
+    emit(0x5400006A)
+    emit(0xB8796B40)
+    emit(0xB8336B60)
+    emit(0x91001273)
+    emit(0xF100327F)
+    emit(0x54FFFF2B)
+    emit(0xD10006F5)
+    emit(0xD280001C)
+    emit(0xD2800019)
+    emit(0xD2800018)
+    emit(0xCB1802B6)
+    emit(0xF10002DF)
+    emit(0x5400020B)
+    emit(0xF10082DF)
+    emit(0x5400012A)
+    emit(0xD2800037)
+    emit(0x9AD622F7)
+    emit(0xD10006F7)
+    emit(0x8B190341)
+    emit(0xB87F6820)
+    emit(0x8A170000)
+    emit(0xB50000C0)
+    emit(0x14000006)
+    emit(0x8B190341)
+    emit(0xB87F6820)
+    emit(0xB5000040)
+    emit(0x14000002)
+    emit(0xD280003C)
+    emit(0x91001339)
+    emit(0x91008318)
+    emit(0xF100333F)
+    emit(0x54FFFD6B)
+    emit(0xD345FEB6)
+    emit(0x924012B7)
+    emit(0xD37EF6D6)
+    emit(0x8B160341)
+    emit(0xB87F6820)
+    emit(0x9AD72400)
+    emit(0x92400000)
+    emit(0xB40001C0)
+    emit(0xB500009C)
+    emit(0xB9400363)
+    emit(0x92400063)
+    emit(0xB4000143)
+    emit(0xD2800019)
+    emit(0xB8796B60)
+    emit(0x91000400)
+    emit(0xB8396B60)
+    emit(0xD360FC01)
+    emit(0xB4000081)
+    emit(0x91001339)
+    emit(0xF100433F)
+    emit(0x54FFFF2B)
+    emit(0xAA1B03FA)
+    emit(0x14000003)
+    emit(0xAA1B03FA)
+    emit(0x14000001)
+    emit(0xD2884818)
+    emit(0xF2A001F8)
+    emit(0xD280000F)
+    emit(0xD2801399)
+    emit(0xD3607DE0)
+    emit(0xB8796B41)
+    emit(0xAA010000)
+    emit(0x9AD80803)
+    emit(0x9B188064)
+    emit(0xB8396B43)
+    emit(0xAA0403EF)
+    emit(0xD1001339)
+    emit(0xF100033F)
+    emit(0x54FFFEEA)
+    emit(0xAA0F03FC)
+    emit(0x910A03F3)
+    emit(0xAA1303FB)
+    emit(0xD280014E)
+    emit(0xD280000D)
+    emit(0xD280000F)
+    emit(0xD2801399)
+    emit(0xD3607DE0)
+    emit(0xB8796B41)
+    emit(0xAA010000)
+    emit(0x9ACE0803)
+    emit(0x9B0E8064)
+    emit(0xB8396B43)
+    emit(0xAA0301AD)
+    emit(0xAA0403EF)
+    emit(0xD1001339)
+    emit(0xF100033F)
+    emit(0x54FFFECA)
+    emit(0x9100C1E0)
+    emit(0x383F6A60)
+    emit(0x91000673)
+    emit(0xB400004D)
+    emit(0x17FFFFEE)
+    emit(0xAA1303ED)
+    emit(0x910F5BF3)
+    emit(0xD28000D0)
+    emit(0xD280014E)
+    emit(0x9ACE0B83)
+    emit(0x9B0EF064)
+    emit(0xAA0303FC)
+    emit(0x9100C080)
+    emit(0xD1000673)
+    emit(0x383F6A60)
+    emit(0xD1000610)
+    emit(0xB5FFFF30)
+    emit(0x911003F1)
+    emit(0xB4000094)
+    emit(0xD28005A0)
+    emit(0x383F6A20)
+    emit(0x91000631)
+    emit(0xEB1B01BF)
+    emit(0x540000E0)
+    emit(0xD10005AD)
+    emit(0x387F69A0)
+    emit(0x383F6A20)
+    emit(0x91000631)
+    emit(0xEB1B01BF)
+    emit(0x54FFFF61)
+    emit(0xD28005C0)
+    emit(0x383F6A20)
+    emit(0x91000631)
+    emit(0x910F43F3)
+    emit(0xD28000D0)
+    emit(0x387F6A60)
+    emit(0x383F6A20)
+    emit(0x91000673)
+    emit(0x91000631)
+    emit(0xD1000610)
+    emit(0xB5FFFF70)
+    emit(0x14000020)
+    emit(0xB4000216)
+    emit(0x911003F1)
+    emit(0xB4000094)
+    emit(0xD28005A0)
+    emit(0x383F6A20)
+    emit(0x91000631)
+    emit(0xD2800DC0)
+    emit(0x383F6A20)
+    emit(0x91000631)
+    emit(0xD2800C20)
+    emit(0x383F6A20)
+    emit(0x91000631)
+    emit(0xD2800DC0)
+    emit(0x383F6A20)
+    emit(0x91000631)
+    emit(0x14000010)
+    emit(0x911003F1)
+    emit(0xB4000094)
+    emit(0xD28005A0)
+    emit(0x383F6A20)
+    emit(0x91000631)
+    emit(0xD2800D20)
+    emit(0x383F6A20)
+    emit(0x91000631)
+    emit(0xD2800DC0)
+    emit(0x383F6A20)
+    emit(0x91000631)
+    emit(0xD2800CC0)
+    emit(0x383F6A20)
+    emit(0x91000631)
+    emit(0x14000001)
+    emit(0xB5000092)
+    emit(0xD2800140)
+    emit(0x383F6A20)
+    emit(0x91000631)
+    emit(0xD2800020)
+    emit(0x911003E1)
+    emit(0xCB010222)
+    emit(0xD2800808)
+    emit(0xD4000001)
+    emit(0xA94053F3)
+    emit(0xA9415BF5)
+    emit(0xA94263F7)
+    emit(0xA9436BF9)
+    emit(0xA94473FB)
+    emit(0x912003FF)
     emit(0xD65F03C0)
   end
   if st[37] != 0
@@ -5410,6 +5901,330 @@ fn push_tok(tag, off, ln, val, line_no)
   return 0
 end
 
+# Big-integer helpers for correctly rounded decimal literals.  Limb IDs are
+# 0=N, 1=D, 2=A, 3=B, 4=T; lx_meta holds their lengths.
+fn lx_get(which, idx)
+  if which == 0
+    return lx_n[idx]
+  elif which == 1
+    return lx_d[idx]
+  elif which == 2
+    return lx_a[idx]
+  elif which == 3
+    return lx_b[idx]
+  end
+  return lx_t[idx]
+end
+
+fn lx_set(which, idx, val)
+  if which == 0
+    lx_n[idx] = val
+  elif which == 1
+    lx_d[idx] = val
+  elif which == 2
+    lx_a[idx] = val
+  elif which == 3
+    lx_b[idx] = val
+  else
+    lx_t[idx] = val
+  end
+  return 0
+end
+
+fn lx_bitlen(which)
+  n = lx_meta[which]
+  if n <= 0
+    return 0
+  end
+  v = lx_get(which, n - 1)
+  bits = (n - 1) * 30
+  while v > 0
+    bits = bits + 1
+    v = v >> 1
+  end
+  return bits
+end
+
+# dst = src << bits.  The source and destination may be any scratch limb set.
+fn lx_copy_shift(src, dst, bits)
+  src_n = lx_meta[src]
+  word = bits / 30
+  rem = bits % 30
+  new_n = src_n + word
+  if rem != 0
+    new_n = new_n + 1
+  end
+  if new_n > 2048
+    fail(977)
+    return 0
+  end
+  i = 0
+  while i < new_n
+    j = i - word
+    v = 0
+    if j >= 0
+      if j < src_n
+        if rem == 0
+          v = lx_get(src, j)
+        else
+          v = (lx_get(src, j) << rem) & 1073741823
+        end
+      end
+      if rem != 0
+        if j > 0
+          if j - 1 < src_n
+            v = v | (lx_get(src, j - 1) >> (30 - rem))
+          end
+        end
+      end
+    end
+    lx_set(dst, i, v)
+    i = i + 1
+  end
+  while new_n > 1
+    if lx_get(dst, new_n - 1) == 0
+      new_n = new_n - 1
+    else
+      break
+    end
+  end
+  lx_meta[dst] = new_n
+  return 0
+end
+
+fn lx_cmp(a, b)
+  na = lx_meta[a]
+  nb = lx_meta[b]
+  if na > nb
+    return 1
+  end
+  if na < nb
+    return -1
+  end
+  i = na - 1
+  while i >= 0
+    va = lx_get(a, i)
+    vb = lx_get(b, i)
+    if va > vb
+      return 1
+    end
+    if va < vb
+      return -1
+    end
+    i = i - 1
+  end
+  return 0
+end
+
+# a = a - b, with a >= b.
+fn lx_sub(a, b)
+  borrow = 0
+  i = 0
+  na = lx_meta[a]
+  nb = lx_meta[b]
+  while i < na
+    va = lx_get(a, i)
+    vb = 0
+    if i < nb
+      vb = lx_get(b, i)
+    end
+    v = va - vb - borrow
+    if v < 0
+      v = v + 1073741824
+      borrow = 1
+    else
+      borrow = 0
+    end
+    lx_set(a, i, v)
+    i = i + 1
+  end
+  while na > 1
+    if lx_get(a, na - 1) == 0
+      na = na - 1
+    else
+      break
+    end
+  end
+  lx_meta[a] = na
+  return 0
+end
+
+# In-place multiply by a small integer and add a small digit.
+fn lx_mul_add(which, mul, add)
+  carry = add
+  i = 0
+  n = lx_meta[which]
+  while i < n
+    v = lx_get(which, i) * mul + carry
+    lx_set(which, i, v & 1073741823)
+    carry = v >> 30
+    i = i + 1
+  end
+  while carry > 0
+    if n >= 2048
+      fail(977)
+      return 0
+    end
+    lx_set(which, n, carry & 1073741823)
+    n = n + 1
+    carry = carry >> 30
+  end
+  lx_meta[which] = n
+  return 0
+end
+
+fn lx_load_n(start, int_len, frac_start, frac_len)
+  lx_meta[0] = 1
+  lx_n[0] = 0
+  i = 0
+  while i < int_len
+    d = u8_read(src, start + i) - 48
+    lx_mul_add(0, 10, d)
+    i = i + 1
+  end
+  i = 0
+  while i < frac_len
+    d = u8_read(src, frac_start + i) - 48
+    lx_mul_add(0, 10, d)
+    i = i + 1
+  end
+  return 0
+end
+
+fn lx_load_d(frac_len)
+  lx_meta[1] = 1
+  lx_d[0] = 1
+  i = 0
+  while i < frac_len
+    lx_mul_add(1, 10, 0)
+    i = i + 1
+  end
+  return 0
+end
+
+# Exact positive decimal N / 10^frac_len -> IEEE-754 binary64 bits.
+# The long division produces at most 54 quotient bits; all rounding decisions
+# are made on the integer remainder, never on an intermediate f64.
+fn lex_decimal_exact(start, int_len, frac_start, frac_len)
+  lx_load_n(start, int_len, frac_start, frac_len)
+  lx_load_d(frac_len)
+  if lx_meta[0] == 1
+    if lx_n[0] == 0
+      return 0
+    end
+  end
+  nb = lx_bitlen(0)
+  db = lx_bitlen(1)
+  delta = nb - db
+  if delta >= 0
+    lx_copy_shift(1, 4, delta)
+    cmp = lx_cmp(0, 4)
+  else
+    lx_copy_shift(0, 2, 0 - delta)
+    lx_copy_shift(1, 4, 0)
+    cmp = lx_cmp(2, 4)
+  end
+  if cmp >= 0
+    e = delta
+  else
+    e = delta - 1
+  end
+  if e > 1023
+    return 0x7FF0000000000000
+  end
+  if e < -1075
+    return 0
+  end
+  subnormal = 0
+  if e < -1022
+    subnormal = 1
+    lx_copy_shift(0, 2, 1074)
+    lx_copy_shift(1, 3, 0)
+  else
+    k = 52 - e
+    if k >= 0
+      lx_copy_shift(0, 2, k)
+      lx_copy_shift(1, 3, 0)
+    else
+      lx_copy_shift(0, 2, 0)
+      lx_copy_shift(1, 3, 0 - k)
+    end
+  end
+  q = 0
+  shift = lx_bitlen(2) - lx_bitlen(3)
+  while shift >= 0
+    lx_copy_shift(3, 4, shift)
+    if lx_cmp(2, 4) >= 0
+      lx_sub(2, 4)
+      q = q | (1 << shift)
+    end
+    shift = shift - 1
+  end
+  # Compare 2*remainder with the denominator and apply ties-to-even.
+  lx_copy_shift(2, 4, 1)
+  cmp = lx_cmp(4, 3)
+  if cmp > 0
+    q = q + 1
+  elif cmp == 0
+    if (q & 1) == 1
+      q = q + 1
+    end
+  end
+  if subnormal == 1
+    if q >= 0x10000000000000
+      return 0x0010000000000000
+    end
+    return q
+  end
+  if q >= 0x20000000000000
+    q = q >> 1
+    e = e + 1
+  end
+  if e > 1023
+    return 0x7FF0000000000000
+  end
+  return ((e + 1023) << 52) | (q - 0x10000000000000)
+end
+
+# Short literals retain the original compact path.  Longer literals use the
+# exact converter, avoiding both i64 overflow and accumulated f64 rounding.
+fn lex_decimal_f64(start, int_len, frac_start, frac_len)
+  use_fast = 0
+  if int_len <= 18
+    use_fast = 1
+    i = 0
+    while i < frac_len
+      if u8_read(src, frac_start + i) != 48
+        use_fast = 0
+      end
+      i = i + 1
+    end
+  end
+  if use_fast == 1
+    iv = 0
+    i = 0
+    while i < int_len
+      iv = iv * 10 + (u8_read(src, start + i) - 48)
+      i = i + 1
+    end
+    fv = 0
+    i = 0
+    while i < frac_len
+      fv = fv * 10 + (u8_read(src, frac_start + i) - 48)
+      i = i + 1
+    end
+    div = 1.0
+    i = 0
+    while i < frac_len
+      div = div * 10.0
+      i = i + 1
+    end
+    dv = float(iv) + (float(fv) / div)
+    return f64_bits(dv)
+  end
+  return lex_decimal_exact(start, int_len, frac_start, frac_len)
+end
+
 fn lex_all()
   slen = st[0]
   i = 0
@@ -5453,6 +6268,8 @@ fn lex_all()
             if is_hex == 1
               i = i + 2
               hv = 0
+              hex_sig = 0
+              hex_over = 0
               go = 1
               while go == 1
                 if i >= slen
@@ -5460,7 +6277,23 @@ fn lex_all()
                 else
                   dc = u8_read(src, i)
                   if is_xdigit(dc) == 1
-                    hv = (hv << 4) | hex_val(dc)
+                    hd = hex_val(dc)
+                    if hex_over == 0
+                      if hex_sig == 0
+                        if hd != 0
+                          hex_sig = 1
+                          hv = hd
+                        end
+                      else
+                        hex_sig = hex_sig + 1
+                        if hex_sig > 16
+                          hv = 0 - 1
+                          hex_over = 1
+                        else
+                          hv = (hv << 4) | hd
+                        end
+                      end
+                    end
                     i = i + 1
                   else
                     go = 0
@@ -5470,6 +6303,7 @@ fn lex_all()
               push_tok(1, 0, 0, hv, line)
             else
               # decimal starting with 0 (may be float 0.xxx)
+              num_start = i
               iv = 0
               go = 1
               while go == 1
@@ -5478,7 +6312,20 @@ fn lex_all()
                 else
                   dc = u8_read(src, i)
                   if is_digit(dc) == 1
-                    iv = iv * 10 + (dc - '0')
+                    dig = dc - '0'
+                    if iv > 922337203685477580
+                      iv = 9223372036854775807
+                    else
+                      if iv == 922337203685477580
+                        if dig > 7
+                          iv = 9223372036854775807
+                        else
+                          iv = iv * 10 + dig
+                        end
+                      else
+                        iv = iv * 10 + dig
+                      end
+                    end
                     i = i + 1
                   else
                     go = 0
@@ -5489,9 +6336,8 @@ fn lex_all()
               if i < slen
                 if u8_read(src, i) == '.'
                   is_f = 1
+                  dot_pos = i
                   i = i + 1
-                  fv = 0
-                  fd = 0
                   go = 1
                   while go == 1
                     if i >= slen
@@ -5499,22 +6345,14 @@ fn lex_all()
                     else
                       dc = u8_read(src, i)
                       if is_digit(dc) == 1
-                        fv = fv * 10 + (dc - '0')
-                        fd = fd + 1
                         i = i + 1
                       else
                         go = 0
                       end
                     end
                   end
-                  div = 1.0
-                  k = 0
-                  while k < fd
-                    div = div * 10.0
-                    k = k + 1
-                  end
-                  dv = float(iv) + (float(fv) / div)
-                  push_tok(2, 0, 0, f64_bits(dv), line)
+                  dv = lex_decimal_f64(num_start, dot_pos - num_start, dot_pos + 1, i - dot_pos - 1)
+                  push_tok(2, 0, 0, dv, line)
                 end
               end
               if is_f == 0
@@ -5523,6 +6361,7 @@ fn lex_all()
             end
           else
             if is_digit(c) == 1
+              num_start = i
               iv = 0
               go = 1
               while go == 1
@@ -5531,7 +6370,20 @@ fn lex_all()
                 else
                   dc = u8_read(src, i)
                   if is_digit(dc) == 1
-                    iv = iv * 10 + (dc - '0')
+                    dig = dc - '0'
+                    if iv > 922337203685477580
+                      iv = 9223372036854775807
+                    else
+                      if iv == 922337203685477580
+                        if dig > 7
+                          iv = 9223372036854775807
+                        else
+                          iv = iv * 10 + dig
+                        end
+                      else
+                        iv = iv * 10 + dig
+                      end
+                    end
                     i = i + 1
                   else
                     go = 0
@@ -5542,9 +6394,8 @@ fn lex_all()
               if i < slen
                 if u8_read(src, i) == '.'
                   is_f = 1
+                  dot_pos = i
                   i = i + 1
-                  fv = 0
-                  fd = 0
                   go = 1
                   while go == 1
                     if i >= slen
@@ -5552,22 +6403,14 @@ fn lex_all()
                     else
                       dc = u8_read(src, i)
                       if is_digit(dc) == 1
-                        fv = fv * 10 + (dc - '0')
-                        fd = fd + 1
                         i = i + 1
                       else
                         go = 0
                       end
                     end
                   end
-                  div = 1.0
-                  k = 0
-                  while k < fd
-                    div = div * 10.0
-                    k = k + 1
-                  end
-                  dv = float(iv) + (float(fv) / div)
-                  push_tok(2, 0, 0, f64_bits(dv), line)
+                  dv = lex_decimal_f64(num_start, dot_pos - num_start, dot_pos + 1, i - dot_pos - 1)
+                  push_tok(2, 0, 0, dv, line)
                 end
               end
               if is_f == 0
@@ -6618,6 +7461,31 @@ fn parse_atom()
     return 0
   end
   if tg == 5
+    if tk_is_sym1(p, '[') == 1
+      st[5] = p + 1
+      st[91] = 1
+      st[41] = 1
+      vn = 0
+      if tk_is_sym1(st[5], ']') == 0
+        parse_cond()
+        vn = 1
+        go = 1
+        while go == 1
+          if tk_is_sym1(st[5], ',') == 1
+            st[5] = st[5] + 1
+            parse_cond()
+            vn = vn + 1
+          else
+            go = 0
+          end
+        end
+      end
+      expect_sym1(']')
+      emit_load_u64(0, vn)
+      emit_bl(st[92])
+      emit_push_tagged(0, 1)
+      return 0
+    end
     if tk_is_sym1(p, '(') == 1
       parse_cond()
       expect_sym1(')')
@@ -6627,7 +7495,13 @@ fn parse_atom()
       parse_atom()
       lf = lbl_new()
       ld = lbl_new()
+      lv = lbl_new()
+      la = lbl_new()
       emit_pop_tagged(0, 1)
+      if st[91] != 0
+        emit(ja_cmp_i(0, 2))
+        emit_bcond(0, lv)
+      end
       emit_cbnz(0, lf)
       emit(ja_movz(2, 0, 0))
       emit(ja_sub_r(1, 2, 1))
@@ -6638,6 +7512,16 @@ fn parse_atom()
       emit(ja_fmov_xd(1, 0))
       lbl_bind(ld)
       emit_push_tagged(0, 1)
+      if st[91] != 0
+        emit_b(la)
+        lbl_bind(lv)
+        emit(ja_movz(2, 0, 0))
+        emit_load_i64(3, 0 - 1)
+        emit(ja_movz(4, 2, 0))
+        emit_bl(st[93])
+        emit_push_tagged(0, 1)
+        lbl_bind(la)
+      end
       return 0
     end
     fail(950)
@@ -6652,7 +7536,7 @@ fn parse_atom()
       if str_eq(pool, off, ln, "int") == 1
         parse_cond()
         expect_sym1(')')
-        emit_pop_as_i64(1)
+        emit_pop_as_i64_error(1, st[96])
         emit_push_i64(1)
         return 0
       end
@@ -6664,15 +7548,71 @@ fn parse_atom()
         emit_push_f64(1)
         return 0
       end
-      if str_eq(pool, off, ln, "len") == 1
-        bt = expect_id()
-        expect_sym1(')')
-        ai = find_arr(tok_off[bt], tok_len[bt])
-        if ai < 0
+      if str_eq(pool, off, ln, "sum") == 1
+        na = parse_call_args_comma()
+        if na != 1
           fail(950)
           return 0
         end
-        emit_load_u64(0, arr_elem[ai])
+        st[91] = 1
+        st[41] = 1
+        emit_pop_tagged(0, 1)
+        emit(ja_cmp_i(0, 2))
+        emit_bcond(1, st[101])
+        emit(ja_movz(2, 0, 0))
+        emit(ja_movz(3, 0, 0))
+        emit(ja_movz(4, 0, 0))
+        emit_bl(st[94])
+        emit_push_tagged(0, 1)
+        return 0
+      end
+      if str_eq(pool, off, ln, "dot") == 1
+        na = parse_call_args_comma()
+        if na != 2
+          fail(950)
+          return 0
+        end
+        st[91] = 1
+        st[41] = 1
+        emit_pop_tagged(2, 3)
+        emit_pop_tagged(0, 1)
+        emit(ja_cmp_i(0, 2))
+        emit_bcond(1, st[102])
+        emit(ja_cmp_i(2, 2))
+        emit_bcond(1, st[102])
+        emit(ja_movz(4, 1, 0))
+        emit_bl(st[94])
+        emit_push_tagged(0, 1)
+        return 0
+      end
+      if str_eq(pool, off, ln, "len") == 1
+        save = st[5]
+        if tk_tag(st[5]) == 3
+          if tk_is_sym1(st[5] + 1, ')') == 1
+            bt = expect_id()
+            expect_sym1(')')
+            ai = find_arr(tok_off[bt], tok_len[bt])
+            if ai >= 0
+              emit_load_u64(0, arr_elem[ai])
+              emit_push_i64(0)
+              return 0
+            end
+            st[5] = save
+          end
+        end
+        na = parse_call_args_comma()
+        if na != 1
+          fail(950)
+          return 0
+        end
+        st[91] = 1
+        st[41] = 1
+        emit_pop_tagged(0, 1)
+        emit(ja_cmp_i(0, 2))
+        emit_bcond(1, st[103])
+        emit(ja_ldr_o(2, 28, 16))
+        emit(ja_add_r(2, 2, 1))
+        emit(ja_ldr_o(0, 2, 0))
         emit_push_i64(0)
         return 0
       end
@@ -10006,6 +10946,167 @@ fn parse_atom()
         emit_push_i64(0)
         return 0
       end
+      spawn_mode = 0 - 1
+      if str_eq(pool, off, ln, "execve") == 1
+        spawn_mode = 0
+      end
+      if str_eq(pool, off, ln, "spawn") == 1
+        spawn_mode = 1
+      end
+      if spawn_mode >= 0
+        pt = expect_id()
+        expect_sym1(',')
+        at = expect_id()
+        expect_sym1(',')
+        parse_cond()
+        expect_sym1(',')
+        parse_cond()
+        expect_sym1(')')
+        ip = find_arr(tok_off[pt], tok_len[pt])
+        ia = find_arr(tok_off[at], tok_len[at])
+        if ip < 0
+          fail(976)
+          return 0
+        end
+        if ia < 0
+          fail(976)
+          return 0
+        end
+        if arr_kind[ip] != 5
+          fail(976)
+          return 0
+        end
+        if arr_kind[ia] != 5
+          fail(976)
+          return 0
+        end
+        l_ac = lbl_new()
+        l_acd = lbl_new()
+        l_aout = lbl_new()
+        l_ascan = lbl_new()
+        l_afound = lbl_new()
+        l_adone = lbl_new()
+        l_sp_child = lbl_new()
+        l_sp_fork_err = lbl_new()
+        l_sp_wait_err = lbl_new()
+        l_sp_signal = lbl_new()
+        l_sp_have = lbl_new()
+        l_sp_done = lbl_new()
+        emit_pop_as_i64(13) # argv_len
+        emit_pop_as_i64(12) # path_len
+        emit(ja_cmp_i(13, 0))
+        emit_bcond(13, st[28])
+        emit_load_u64(10, 4095)
+        emit(ja_cmp_r(13, 10))
+        emit_bcond(8, st[28])
+        emit_load_u64(10, arr_bytes[ia])
+        emit(ja_cmp_r(13, 10))
+        emit_bcond(8, st[28])
+        # The path helper reserves one 4096-byte page and NUL-terminates it.
+        emit_copy_path_and_check(ip, 12)
+        # Reserve argv bytes (one page) and an 8-page pointer vector.
+        # 4095 empty arguments plus NULL need 4096 pointers (32 KiB).
+        emit(ja_sub_i_lsl12(31, 31, 9))
+        emit_arr_base(9, arr_aoff[ia])
+        emit(ja_add_i(15, 31, 0))
+        emit(ja_movz(10, 0, 0))
+        lbl_bind(l_ac)
+        emit(ja_cmp_r(10, 13))
+        emit_bcond(10, l_acd)
+        emit(ja_ldrb_r(14, 9, 10))
+        emit(ja_strb_r(14, 15, 10))
+        emit(ja_add_i(10, 10, 1))
+        emit_b(l_ac)
+        lbl_bind(l_acd)
+        # Build argv[] from the NUL-separated strings just copied to SP.
+        emit(ja_add_i_lsl12(14, 31, 1))
+        # x10 is already the argv byte count; x11 is the current byte offset.
+        emit(ja_movz(11, 0, 0))
+        lbl_bind(l_aout)
+        emit(ja_cmp_r(11, 10))
+        emit_bcond(10, l_adone)
+        emit(ja_mov(12, 11))
+        lbl_bind(l_ascan)
+        emit(ja_cmp_r(12, 10))
+        emit_bcond(10, st[28])
+        emit(ja_ldrb_r(6, 15, 12))
+        emit_cbz(6, l_afound)
+        emit(ja_add_i(12, 12, 1))
+        emit_b(l_ascan)
+        lbl_bind(l_afound)
+        emit(ja_add_r(16, 15, 11))
+        emit(ja_str_o(16, 14, 0))
+        emit(ja_add_i(14, 14, 8))
+        emit(ja_add_i(11, 12, 1))
+        emit_b(l_aout)
+        lbl_bind(l_adone)
+        emit(ja_movz(6, 0, 0))
+        emit(ja_str_o(6, 14, 0))
+        # Path was copied one page below the original SP (final SP+36864);
+        # argv strings are at final SP and the pointer vector at SP+4096.
+        emit(ja_add_i_lsl12(0, 31, 9))
+        emit(ja_add_i_lsl12(1, 31, 1))
+        if spawn_mode == 1
+          # AArch64 clone(SIGCHLD, 0, ...) is the process-fork operation.
+          emit(ja_movz(0, 17, 0))
+          emit(ja_movz(1, 0, 0))
+          emit(ja_movz(2, 0, 0))
+          emit(ja_movz(3, 0, 0))
+          emit(ja_movz(4, 0, 0))
+          emit(ja_movz(8, 220, 0))
+          emit(0xD4000001)
+          emit_cbz(0, l_sp_child)
+          emit(ja_cmp_i(0, 0))
+          emit_bcond(11, l_sp_fork_err)
+          # Parent: wait4(pid, &status, 0, NULL).
+          emit(ja_sub_i(31, 31, 16))
+          emit(ja_add_i(1, 31, 0))
+          emit(ja_movz(2, 0, 0))
+          emit(ja_movz(3, 0, 0))
+          emit(ja_movz(8, 260, 0))
+          emit(0xD4000001)
+          emit(ja_cmp_i(0, 0))
+          emit_bcond(11, l_sp_wait_err)
+          emit(ja_ldr_w_o(1, 31, 0))
+          emit_load_u64(3, 127)
+          emit(ja_and_r(2, 1, 3))
+          emit_cbnz(2, l_sp_signal)
+          emit(ja_lsr_i(0, 1, 8))
+          emit(ja_and_ff(0, 0))
+          emit_b(l_sp_have)
+          lbl_bind(l_sp_signal)
+          emit(ja_add_i(0, 2, 128))
+          lbl_bind(l_sp_wait_err)
+          lbl_bind(l_sp_have)
+          emit(ja_add_i(31, 31, 16))
+          emit(ja_add_i_lsl12(31, 31, 10))
+          emit_push_i64(0)
+          emit_b(l_sp_done)
+          lbl_bind(l_sp_child)
+        end
+        # envp = sp_init + (argc + 2) * 8; inherit the original environment.
+        emit(ja_ldr_o(4, 28, 0))
+        emit(ja_ldr_o(5, 4, 0))
+        emit(ja_add_i(5, 5, 2))
+        emit(ja_lsl_i(5, 5, 3))
+        emit(ja_add_r(2, 4, 5))
+        emit(ja_movz(8, 221, 0))
+        emit(0xD4000001)
+        if spawn_mode == 1
+          # execve returns only in the child on failure.
+          emit(ja_movz(0, 127, 0))
+          emit(ja_movz(8, 93, 0))
+          emit(0xD4000001)
+          lbl_bind(l_sp_fork_err)
+          emit(ja_add_i_lsl12(31, 31, 10))
+          emit_push_i64(0)
+          lbl_bind(l_sp_done)
+        else
+          emit(ja_add_i_lsl12(31, 31, 10))
+          emit_push_i64(0)
+        end
+        return 0
+      end
       # User function call
       fid = find_fn(off, ln)
       if fid < 0
@@ -10025,7 +11126,25 @@ fn parse_atom()
       st[5] = st[5] + 1
       ai = find_arr(off, ln)
       if ai < 0
-        fail(960)
+        known_value = 0
+        if st[16] == 1
+          if find_loc_in(st[35], st[34], off, ln) >= 0
+            known_value = 1
+          end
+        end
+        if find_glob(off, ln) >= 0
+          known_value = 1
+        end
+        if known_value == 0
+          fail(960)
+          return 0
+        end
+        # A known vector/scalar variable is not indexable.  Keep the VM's
+        # runtime failure status rather than rejecting the whole build.
+        parse_cond()
+        expect_sym1(']')
+        emit_pop_as_i64(0)
+        emit_not_array_error(off, ln)
         return 0
       end
       parse_cond()
@@ -10063,8 +11182,24 @@ fn emit_arith_op(kind)
   l_go = lbl_new()
   l_bok = lbl_new()
   l_dn = lbl_new()
+  l_vec = lbl_new()
+  l_scalar = lbl_new()
+  l_done = lbl_new()
   emit_pop_tagged(2, 3)
   emit_pop_tagged(0, 1)
+  if st[91] != 0
+    emit(ja_cmp_i(0, 2))
+    emit_bcond(0, l_vec)
+    emit(ja_cmp_i(2, 2))
+    emit_bcond(0, l_vec)
+    emit_b(l_scalar)
+    lbl_bind(l_vec)
+    emit(ja_movz(4, kind, 0))
+    emit_bl(st[93])
+    emit_push_tagged(0, 1)
+    emit_b(l_done)
+    lbl_bind(l_scalar)
+  end
   emit(ja_orr_r(4, 0, 2))
   emit_cbnz(4, l_flt)
   if kind == 0
@@ -10077,7 +11212,7 @@ fn emit_arith_op(kind)
     emit(ja_mul(1, 1, 3))
   end
   if kind == 3
-    emit_cbz(3, st[28])
+    emit_cbz(3, st[99])
     emit(ja_sdiv(1, 1, 3))
   end
   emit(ja_movz(0, 0, 0))
@@ -10106,13 +11241,14 @@ fn emit_arith_op(kind)
   end
   if kind == 3
     emit(ja_fcmp0_d(1))
-    emit_bcond(0, st[28])
+    emit_bcond(0, st[99])
     emit(ja_fdiv_d(0, 0, 1))
   end
   emit(ja_fmov_xd(1, 0))
   emit(ja_movz(0, 1, 0))
   lbl_bind(l_dn)
   emit_push_tagged(0, 1)
+  lbl_bind(l_done)
   return 0
 end
 
@@ -10125,6 +11261,12 @@ fn emit_cmp_op(cond_code)
   l_dn = lbl_new()
   emit_pop_tagged(2, 3)
   emit_pop_tagged(0, 1)
+  if st[91] != 0
+    emit(ja_cmp_i(0, 2))
+    emit_bcond(0, st[96])
+    emit(ja_cmp_i(2, 2))
+    emit_bcond(0, st[96])
+  end
   emit(ja_orr_r(4, 0, 2))
   emit_cbnz(4, l_flt)
   emit(ja_cmp_r(1, 3))
@@ -10154,10 +11296,37 @@ end
 
 fn emit_bit_op(kind)
   # 0=MOD, 1=SHL, 2=SHR, 3=BAND, 4=BXOR, 5=BOR
-  emit_pop_as_i64(3)
-  emit_pop_as_i64(1)
+  l_vec = lbl_new()
+  l_done = lbl_new()
+  l_af = lbl_new()
+  l_ar = lbl_new()
+  l_bf = lbl_new()
+  l_br = lbl_new()
+  emit_pop_tagged(2, 3)
+  emit_pop_tagged(0, 1)
+  if st[91] != 0
+    emit(ja_cmp_i(0, 2))
+    emit_bcond(0, l_vec)
+    emit(ja_cmp_i(2, 2))
+    emit_bcond(0, l_vec)
+  end
+  # The VM requires integer operands for these scalar operations.
+  emit(ja_orr_r(4, 0, 2))
+  emit_cbnz(4, st[97])
+  emit_cbnz(0, l_af)
+  emit_b(l_ar)
+  lbl_bind(l_af)
+  emit(ja_fmov_dx(15, 1))
+  emit(ja_fcvtzs_xd(1, 15))
+  lbl_bind(l_ar)
+  emit_cbnz(2, l_bf)
+  emit_b(l_br)
+  lbl_bind(l_bf)
+  emit(ja_fmov_dx(15, 3))
+  emit(ja_fcvtzs_xd(3, 15))
+  lbl_bind(l_br)
   if kind == 0
-    emit_cbz(3, st[28])
+    emit_cbz(3, st[99])
     emit(ja_sdiv(4, 1, 3))
     emit(ja_msub(1, 4, 3, 1))
   end
@@ -10179,6 +11348,14 @@ fn emit_bit_op(kind)
     emit(ja_orr_r(1, 1, 3))
   end
   emit_push_i64(1)
+  emit_b(l_done)
+  if st[91] != 0
+    lbl_bind(l_vec)
+    emit(ja_movz(4, kind + 4, 0))
+    emit_bl(st[93])
+    emit_push_tagged(0, 1)
+  end
+  lbl_bind(l_done)
   return 0
 end
 
@@ -10366,7 +11543,12 @@ end
 fn emit_truthy_jz(lbl_id)
   l_flt = lbl_new()
   l_go = lbl_new()
+  l_vec = lbl_new()
   emit_pop_tagged(0, 1)
+  if st[91] != 0
+    emit(ja_cmp_i(0, 2))
+    emit_bcond(0, l_vec)
+  end
   emit_cbnz(0, l_flt)
   emit_cbz(1, lbl_id)
   emit_b(l_go)
@@ -10374,6 +11556,14 @@ fn emit_truthy_jz(lbl_id)
   emit(ja_fmov_dx(0, 1))
   emit(ja_fcmp0_d(0))
   emit_bcond(0, lbl_id)
+  emit_b(l_go)
+  if st[91] != 0
+    lbl_bind(l_vec)
+    emit(ja_ldr_o(2, 28, 16))
+    emit(ja_add_r(2, 2, 1))
+    emit(ja_ldr_o(2, 2, 0))
+    emit_cbz(2, lbl_id)
+  end
   lbl_bind(l_go)
   return 0
 end
@@ -10564,13 +11754,17 @@ fn parse_stmt()
   end
 
   if str_eq(pool, off, ln, "return") == 1
-    if st[16] == 0
-      fail(974)
-      return 0
-    end
     st[5] = p + 1
     parse_cond()
-    emit_fn_epilogue()
+    if st[16] == 1
+      emit_fn_epilogue()
+    else
+      # Top-level return <status>: exit_group(status & 255)
+      emit_pop_as_i64(0)
+      emit(ja_and_ff(0, 0))
+      emit(ja_movz(8, 94, 0))
+      emit(0xD4000001)
+    end
     return 0
   end
 
@@ -10594,12 +11788,26 @@ fn parse_stmt()
     expect_sym1(')')
     l_flt = lbl_new()
     l_dn = lbl_new()
+    l_vec = lbl_new()
+    l_scalar = lbl_new()
     emit_pop_tagged(0, 1)
+    if st[91] != 0
+      emit(ja_cmp_i(0, 2))
+      emit_bcond(0, l_vec)
+      emit_b(l_scalar)
+      lbl_bind(l_vec)
+      emit(ja_mov(0, 1))
+      emit_bl(st[95])
+      emit_b(l_dn)
+      lbl_bind(l_scalar)
+    end
     emit_cbnz(0, l_flt)
+    emit(ja_movz(18, 0, 0))
     emit(ja_mov(0, 1))
     emit_bl(st[29])
     emit_b(l_dn)
     lbl_bind(l_flt)
+    emit(ja_movz(18, 0, 0))
     emit(ja_mov(0, 1))
     emit_bl(st[30])
     lbl_bind(l_dn)
@@ -11821,8 +13029,12 @@ fn write_elf64()
     hw = hw + 1
   end
 
-  # Patch mmap arena size rounded up to 4 KB
+  # Patch mmap arena size rounded up to 4 KB.  The dynamic arena header stays
+  # zero until the first allocation; jc_arena_alloc then creates its first slab.
   total_arena = align4k(st[13])
+  if total_arena < 65536
+    total_arena = 65536
+  end
   mp = st[15]
   hw = 0
   while hw < 4
@@ -11896,6 +13108,10 @@ fn write_elf64()
 end
 
 # ---------------- Main driver ----------------
+# parse_cli return protocol: 1=compile, 0=success without compilation,
+# -1=command-line error.  Keeping errors distinct from successful --help and
+# --version is essential: the top-level driver must never turn a failed compile
+# into a successful process status.
 fn parse_cli()
   ac = argc()
   if ac < 2
@@ -11910,28 +13126,54 @@ fn parse_cli()
     if str_eq(tmp, 0, ln, "-o") == 1
       if i + 1 >= ac
         print("error: -o expects output path")
-        return 0
+        return -1
       end
       i = i + 1
       ol = argv(out_path, i)
+      if ol <= 0
+        print("error: -o expects output path")
+        return -1
+      end
       st[23] = ol
       has_out = 1
+    elif str_eq(tmp, 0, ln, "--version") == 1
+      print("jytronc-selfhost 2.2.0 (pure Jytron ARM64 ELF64 compiler)")
+      return 0
+    elif str_eq(tmp, 0, ln, "-V") == 1
+      print("jytronc-selfhost 2.2.0 (pure Jytron ARM64 ELF64 compiler)")
+      return 0
+    elif str_eq(tmp, 0, ln, "--help") == 1
+      print("usage: jytronc <file.jy> [-o <output>]")
+      return 0
+    elif str_eq(tmp, 0, ln, "-h") == 1
+      print("usage: jytronc <file.jy> [-o <output>]")
+      return 0
     else
-      if str_eq(tmp, 0, ln, "--version") == 1
-        print("jytronc-selfhost 2.2.0 (pure Jytron ARM64 ELF64 compiler)")
-        return 2
+      # A single '-' is a path, matching the native compiler; longer option-like
+      # arguments are rejected instead of being mistaken for input files.
+      if ln > 1
+        if u8_read(tmp, 0) == 45
+          print("error: unknown option")
+          return -1
+        end
       end
-      if has_in == 0
-        buf_copy(in_path, tmp, 0, 0, ln)
-        st[22] = ln
-        has_in = 1
+      if has_in == 1
+        print("error: unexpected argument")
+        return -1
       end
+      if ln <= 0
+        print("error: no input file")
+        return -1
+      end
+      buf_copy(in_path, tmp, 0, 0, ln)
+      st[22] = ln
+      has_in = 1
     end
     i = i + 1
   end
   if has_in == 0
     print("error: no input file")
-    return 0
+    return -1
   end
   if has_out == 0
     il = st[22]
@@ -11974,14 +13216,611 @@ fn init_pack_ro()
   return 0
 end
 
+fn emit_vec_helpers()
+  if st[91] == 0
+    return 0
+  end
+  l_jvf_loop = lbl_new()
+  l_jvf_done = lbl_new()
+  l_jva_a_vec = lbl_new()
+  l_jva_b_vec = lbl_new()
+  l_jva_have_n = lbl_new()
+  l_jva_loop = lbl_new()
+  l_jva_done = lbl_new()
+  l_jva_left_scalar = lbl_new()
+  l_jva_left_ready = lbl_new()
+  l_jva_right_scalar = lbl_new()
+  l_jva_right_ready = lbl_new()
+  l_jva_nested = lbl_new()
+  l_jva_not_nested = lbl_new()
+  l_jva_float = lbl_new()
+  l_jva_i_add = lbl_new()
+  l_jva_i_sub = lbl_new()
+  l_jva_i_mul = lbl_new()
+  l_jva_int_bit = lbl_new()
+  l_jva_mod = lbl_new()
+  l_jva_shl = lbl_new()
+  l_jva_shr = lbl_new()
+  l_jva_band = lbl_new()
+  l_jva_bxor = lbl_new()
+  l_jva_i_done = lbl_new()
+  l_jva_store = lbl_new()
+  l_jva_left_float = lbl_new()
+  l_jva_left_ready_f = lbl_new()
+  l_jva_right_float = lbl_new()
+  l_jva_right_ready_f = lbl_new()
+  l_jva_f_add = lbl_new()
+  l_jva_f_sub = lbl_new()
+  l_jva_f_mul = lbl_new()
+  l_jva_f_done = lbl_new()
+  l_jvr_sum_mode = lbl_new()
+  l_jvr_have_len = lbl_new()
+  l_jvr_loop = lbl_new()
+  l_jvr_done = lbl_new()
+  l_jvr_sum_product = lbl_new()
+  l_jvr_product_float = lbl_new()
+  l_jvr_accumulate = lbl_new()
+  l_jvr_tag_ok = lbl_new()
+  l_jvr_pa_float = lbl_new()
+  l_jvr_pa_ready = lbl_new()
+  l_jvr_pb_float = lbl_new()
+  l_jvr_pb_ready = lbl_new()
+  l_jvr_existing_float = lbl_new()
+  l_jvr_first_float = lbl_new()
+  l_jvr_next = lbl_new()
+  l_jvr_existing_float_value = lbl_new()
+  l_jvr_add_float = lbl_new()
+  l_jvr_return_float = lbl_new()
+  l_jvp_loop = lbl_new()
+  l_jvp_done = lbl_new()
+  l_jvp_separator = lbl_new()
+  l_jvp_element = lbl_new()
+  l_jvp_int = lbl_new()
+  l_jvp_float = lbl_new()
+  l_jvp_next = lbl_new()
+  lbl_bind(st[92])
+  emit(ja_stp_pre(29, 30, 31, -64))
+  emit(ja_add_i(29, 31, 0))
+  emit(ja_stp_x(24, 25, 31, 16))
+  emit(ja_mov(24, 0))
+  emit(ja_add_i(0, 24, 1))
+  emit(ja_lsl_i(0, 0, 4))
+  emit_bl(st[42])
+  emit(ja_mov(25, 0))
+  emit(ja_str_o(25, 31, 40))
+  emit(ja_ldr_o(5, 28, 16))
+  emit(ja_add_r(6, 5, 25))
+  emit(ja_str_o(24, 6, 0))
+  emit(ja_mov(13, 24))
+  lbl_bind(l_jvf_loop)
+  emit_cbz(13, l_jvf_done)
+  emit(ja_sub_i(13, 13, 1))
+  emit_pop_tagged(2, 3)
+  emit(ja_add_i(7, 6, 16))
+  emit(ja_lsl_i(8, 13, 4))
+  emit(ja_add_r(7, 7, 8))
+  emit(ja_stp_x(2, 3, 7, 0))
+  emit_b(l_jvf_loop)
+  lbl_bind(l_jvf_done)
+  emit(ja_movz(0, 2, 0))
+  emit(ja_ldr_o(1, 31, 40))
+  emit(ja_ldp_x(24, 25, 31, 16))
+  emit(ja_ldp_post(29, 30, 31, 64))
+  emit(0xD65F03C0)
+  lbl_bind(st[93])
+  emit(ja_stp_pre(29, 30, 31, -96))
+  emit(ja_add_i(29, 31, 0))
+  emit(ja_stp_x(24, 25, 31, 16))
+  emit(ja_stp_x(26, 27, 31, 32))
+  emit(ja_str_o(4, 31, 48))
+  emit(ja_mov(24, 0))
+  emit(ja_mov(25, 1))
+  emit(ja_mov(26, 2))
+  emit(ja_mov(27, 3))
+  emit(ja_cmp_i(24, 2))
+  emit_bcond(0, l_jva_a_vec)
+  emit(ja_cmp_i(26, 2))
+  emit_bcond(0, l_jva_b_vec)
+  emit_b(st[28])
+  lbl_bind(l_jva_a_vec)
+  emit(ja_ldr_o(5, 28, 16))
+  emit(ja_add_r(5, 5, 25))
+  emit(ja_ldr_o(7, 5, 0))
+  emit(ja_cmp_i(26, 2))
+  emit_bcond(1, l_jva_have_n)
+  emit(ja_ldr_o(8, 28, 16))
+  emit(ja_add_r(8, 8, 27))
+  emit(ja_ldr_o(9, 8, 0))
+  emit(ja_cmp_r(7, 9))
+  emit_bcond(1, st[98])
+  emit_b(l_jva_have_n)
+  lbl_bind(l_jva_b_vec)
+  emit(ja_ldr_o(5, 28, 16))
+  emit(ja_add_r(5, 5, 27))
+  emit(ja_ldr_o(7, 5, 0))
+  lbl_bind(l_jva_have_n)
+  emit(ja_str_o(7, 31, 56))
+  emit(ja_add_i(0, 7, 1))
+  emit(ja_lsl_i(0, 0, 4))
+  emit_bl(st[42])
+  emit(ja_mov(15, 0))
+  emit(ja_str_o(15, 31, 64))
+  emit(ja_ldr_o(5, 28, 16))
+  emit(ja_add_r(6, 5, 15))
+  emit(ja_str_o(6, 31, 80))
+  emit(ja_ldr_o(7, 31, 56))
+  emit(ja_str_o(7, 6, 0))
+  emit(ja_movz(13, 0, 0))
+  emit(ja_ldr_o(14, 31, 56))
+  lbl_bind(l_jva_loop)
+  emit(ja_ldr_o(14, 31, 56))
+  emit(ja_cmp_r(13, 14))
+  emit_bcond(10, l_jva_done)
+  emit(ja_cmp_i(24, 2))
+  emit_bcond(1, l_jva_left_scalar)
+  emit(ja_ldr_o(10, 28, 16))
+  emit(ja_add_r(10, 10, 25))
+  emit(ja_lsl_i(11, 13, 4))
+  emit(ja_add_r(10, 10, 11))
+  emit(ja_add_i(10, 10, 16))
+  emit(ja_ldp_x(8, 9, 10, 0))
+  emit_b(l_jva_left_ready)
+  lbl_bind(l_jva_left_scalar)
+  emit(ja_mov(8, 24))
+  emit(ja_mov(9, 25))
+  lbl_bind(l_jva_left_ready)
+  emit(ja_cmp_i(26, 2))
+  emit_bcond(1, l_jva_right_scalar)
+  emit(ja_ldr_o(12, 28, 16))
+  emit(ja_add_r(12, 12, 27))
+  emit(ja_lsl_i(16, 13, 4))
+  emit(ja_add_r(12, 12, 16))
+  emit(ja_add_i(12, 12, 16))
+  emit(ja_ldp_x(10, 11, 12, 0))
+  emit_b(l_jva_right_ready)
+  lbl_bind(l_jva_right_scalar)
+  emit(ja_mov(10, 26))
+  emit(ja_mov(11, 27))
+  lbl_bind(l_jva_right_ready)
+  emit(ja_cmp_i(8, 2))
+  emit_bcond(0, l_jva_nested)
+  emit(ja_cmp_i(10, 2))
+  emit_bcond(1, l_jva_not_nested)
+  lbl_bind(l_jva_nested)
+  emit(ja_ldr_o(12, 29, 48))
+  emit(ja_str_o(13, 29, 72))
+  emit(ja_mov(0, 8))
+  emit(ja_mov(1, 9))
+  emit(ja_mov(2, 10))
+  emit(ja_mov(3, 11))
+  emit(ja_mov(4, 12))
+  emit_bl(st[93])
+  emit(ja_ldr_o(13, 29, 72))
+  emit(ja_mov(8, 0))
+  emit(ja_mov(9, 1))
+  emit_b(l_jva_store)
+  lbl_bind(l_jva_not_nested)
+  emit(ja_orr_r(16, 8, 10))
+  emit_cbnz(16, l_jva_float)
+  emit(ja_ldr_o(12, 29, 48))
+  emit(ja_cmp_i(12, 4))
+  emit_bcond(10, l_jva_int_bit)
+  emit(ja_cmp_i(12, 0))
+  emit_bcond(0, l_jva_i_add)
+  emit(ja_cmp_i(12, 1))
+  emit_bcond(0, l_jva_i_sub)
+  emit(ja_cmp_i(12, 2))
+  emit_bcond(0, l_jva_i_mul)
+  emit_cbz(11, st[99])
+  emit(ja_sdiv(9, 9, 11))
+  emit_b(l_jva_i_done)
+  lbl_bind(l_jva_i_add)
+  emit(ja_add_r(9, 9, 11))
+  emit_b(l_jva_i_done)
+  lbl_bind(l_jva_i_sub)
+  emit(ja_sub_r(9, 9, 11))
+  emit_b(l_jva_i_done)
+  lbl_bind(l_jva_i_mul)
+  emit(ja_mul(9, 9, 11))
+  emit_b(l_jva_i_done)
+  lbl_bind(l_jva_int_bit)
+  emit(ja_cmp_i(12, 4))
+  emit_bcond(0, l_jva_mod)
+  emit(ja_cmp_i(12, 5))
+  emit_bcond(0, l_jva_shl)
+  emit(ja_cmp_i(12, 6))
+  emit_bcond(0, l_jva_shr)
+  emit(ja_cmp_i(12, 7))
+  emit_bcond(0, l_jva_band)
+  emit(ja_cmp_i(12, 8))
+  emit_bcond(0, l_jva_bxor)
+  emit(ja_orr_r(9, 9, 11))
+  emit_b(l_jva_i_done)
+  lbl_bind(l_jva_mod)
+  emit_cbz(11, st[99])
+  emit(ja_sdiv(16, 9, 11))
+  emit(ja_msub(9, 16, 11, 9))
+  emit_b(l_jva_i_done)
+  lbl_bind(l_jva_shl)
+  emit(ja_and_63(11, 11))
+  emit(ja_lslv(9, 9, 11))
+  emit_b(l_jva_i_done)
+  lbl_bind(l_jva_shr)
+  emit(ja_and_63(11, 11))
+  emit(ja_lsrv(9, 9, 11))
+  emit_b(l_jva_i_done)
+  lbl_bind(l_jva_band)
+  emit(ja_and_r(9, 9, 11))
+  emit_b(l_jva_i_done)
+  lbl_bind(l_jva_bxor)
+  emit(ja_eor_r(9, 9, 11))
+  lbl_bind(l_jva_i_done)
+  emit(ja_movz(8, 0, 0))
+  emit_b(l_jva_store)
+  lbl_bind(l_jva_float)
+  emit(ja_ldr_o(12, 29, 48))
+  emit(ja_cmp_i(12, 4))
+  emit_bcond(10, st[97])
+  emit(ja_cmp_i(8, 2))
+  emit_bcond(0, st[96])
+  emit(ja_cmp_i(10, 2))
+  emit_bcond(0, st[96])
+  emit_cbnz(8, l_jva_left_float)
+  emit(ja_scvtf_dx(0, 9))
+  emit_b(l_jva_left_ready_f)
+  lbl_bind(l_jva_left_float)
+  emit(ja_fmov_dx(0, 9))
+  lbl_bind(l_jva_left_ready_f)
+  emit_cbnz(10, l_jva_right_float)
+  emit(ja_scvtf_dx(1, 11))
+  emit_b(l_jva_right_ready_f)
+  lbl_bind(l_jva_right_float)
+  emit(ja_fmov_dx(1, 11))
+  lbl_bind(l_jva_right_ready_f)
+  emit(ja_ldr_o(12, 29, 48))
+  emit(ja_cmp_i(12, 0))
+  emit_bcond(0, l_jva_f_add)
+  emit(ja_cmp_i(12, 1))
+  emit_bcond(0, l_jva_f_sub)
+  emit(ja_cmp_i(12, 2))
+  emit_bcond(0, l_jva_f_mul)
+  emit(ja_fcmp0_d(1))
+  emit_bcond(0, st[99])
+  emit(ja_fdiv_d(0, 0, 1))
+  emit_b(l_jva_f_done)
+  lbl_bind(l_jva_f_add)
+  emit(ja_fadd_d(0, 0, 1))
+  emit_b(l_jva_f_done)
+  lbl_bind(l_jva_f_sub)
+  emit(ja_fsub_d(0, 0, 1))
+  emit_b(l_jva_f_done)
+  lbl_bind(l_jva_f_mul)
+  emit(ja_fmul_d(0, 0, 1))
+  lbl_bind(l_jva_f_done)
+  emit(ja_fmov_xd(9, 0))
+  emit(ja_movz(8, 1, 0))
+  lbl_bind(l_jva_store)
+  emit(ja_ldr_o(16, 31, 80))
+  emit(ja_lsl_i(17, 13, 4))
+  emit(ja_add_r(16, 16, 17))
+  emit(ja_add_i(16, 16, 16))
+  emit(ja_stp_x(8, 9, 16, 0))
+  emit(ja_add_i(13, 13, 1))
+  emit_b(l_jva_loop)
+  lbl_bind(l_jva_done)
+  emit(ja_movz(0, 2, 0))
+  emit(ja_ldr_o(1, 31, 64))
+  emit(ja_ldp_x(24, 25, 31, 16))
+  emit(ja_ldp_x(26, 27, 31, 32))
+  emit(ja_ldp_post(29, 30, 31, 96))
+  emit(0xD65F03C0)
+  lbl_bind(st[94])
+  emit(ja_cmp_i(0, 2))
+  emit_bcond(1, st[28])
+  emit(ja_cmp_i(4, 1))
+  emit_bcond(1, l_jvr_sum_mode)
+  emit(ja_cmp_i(2, 2))
+  emit_bcond(1, st[28])
+  lbl_bind(l_jvr_sum_mode)
+  emit(ja_ldr_o(5, 28, 16))
+  emit(ja_add_r(5, 5, 1))
+  emit(ja_ldr_o(6, 5, 0))
+  emit(ja_cmp_i(4, 1))
+  emit_bcond(1, l_jvr_have_len)
+  emit(ja_ldr_o(7, 28, 16))
+  emit(ja_add_r(7, 7, 3))
+  emit(ja_ldr_o(8, 7, 0))
+  emit(ja_cmp_r(6, 8))
+  emit_bcond(1, st[98])
+  lbl_bind(l_jvr_have_len)
+  emit(ja_movz(9, 0, 0))
+  emit(ja_movz(10, 0, 0))
+  emit(ja_movz(11, 0, 0))
+  lbl_bind(l_jvr_loop)
+  emit(ja_cmp_r(11, 6))
+  emit_bcond(10, l_jvr_done)
+  emit(ja_lsl_i(12, 11, 4))
+  emit(ja_add_r(12, 5, 12))
+  emit(ja_add_i(12, 12, 16))
+  emit(ja_ldp_x(13, 14, 12, 0))
+  emit(ja_cmp_i(4, 1))
+  emit_bcond(1, l_jvr_sum_product)
+  emit(ja_lsl_i(15, 11, 4))
+  emit(ja_ldr_o(16, 28, 16))
+  emit(ja_add_r(16, 16, 3))
+  emit(ja_add_r(16, 16, 15))
+  emit(ja_add_i(16, 16, 16))
+  emit(ja_ldp_x(15, 16, 16, 0))
+  emit(ja_orr_r(12, 13, 15))
+  emit_cbnz(12, l_jvr_product_float)
+  emit(ja_mul(18, 14, 16))
+  emit(ja_movz(17, 0, 0))
+  emit_b(l_jvr_accumulate)
+  lbl_bind(l_jvr_product_float)
+  emit(ja_cmp_i(13, 2))
+  emit_bcond(0, st[96])
+  emit(ja_cmp_i(15, 2))
+  emit_bcond(0, st[96])
+  emit_cbnz(13, l_jvr_pa_float)
+  emit(ja_scvtf_dx(0, 14))
+  emit_b(l_jvr_pa_ready)
+  lbl_bind(l_jvr_pa_float)
+  emit(ja_fmov_dx(0, 14))
+  lbl_bind(l_jvr_pa_ready)
+  emit_cbnz(15, l_jvr_pb_float)
+  emit(ja_scvtf_dx(1, 16))
+  emit_b(l_jvr_pb_ready)
+  lbl_bind(l_jvr_pb_float)
+  emit(ja_fmov_dx(1, 16))
+  lbl_bind(l_jvr_pb_ready)
+  emit(ja_fmul_d(2, 0, 1))
+  emit(ja_fmov_xd(18, 2))
+  emit(ja_movz(17, 1, 0))
+  emit_b(l_jvr_accumulate)
+  lbl_bind(l_jvr_sum_product)
+  emit(ja_mov(17, 13))
+  emit(ja_mov(18, 14))
+  lbl_bind(l_jvr_accumulate)
+  emit(ja_cmp_i(17, 2))
+  emit_bcond(1, l_jvr_tag_ok)
+  emit(ja_cmp_i(4, 0))
+  emit_bcond(0, st[100])
+  emit_b(st[96])
+  lbl_bind(l_jvr_tag_ok)
+  emit_cbnz(10, l_jvr_existing_float)
+  emit(ja_cmp_i(17, 0))
+  emit_bcond(1, l_jvr_first_float)
+  emit(ja_add_r(9, 9, 18))
+  emit_b(l_jvr_next)
+  lbl_bind(l_jvr_first_float)
+  emit(ja_scvtf_dx(3, 9))
+  emit(ja_movz(10, 1, 0))
+  emit(ja_fmov_dx(0, 18))
+  emit(ja_fadd_d(3, 3, 0))
+  emit_b(l_jvr_next)
+  lbl_bind(l_jvr_existing_float)
+  emit(ja_cmp_i(17, 0))
+  emit_bcond(1, l_jvr_existing_float_value)
+  emit(ja_scvtf_dx(0, 18))
+  emit_b(l_jvr_add_float)
+  lbl_bind(l_jvr_existing_float_value)
+  emit(ja_fmov_dx(0, 18))
+  lbl_bind(l_jvr_add_float)
+  emit(ja_fadd_d(3, 3, 0))
+  lbl_bind(l_jvr_next)
+  emit(ja_add_i(11, 11, 1))
+  emit_b(l_jvr_loop)
+  lbl_bind(l_jvr_done)
+  emit_cbnz(10, l_jvr_return_float)
+  emit(ja_movz(0, 0, 0))
+  emit(ja_mov(1, 9))
+  emit(0xD65F03C0)
+  lbl_bind(l_jvr_return_float)
+  emit(ja_movz(0, 1, 0))
+  emit(ja_fmov_xd(1, 3))
+  emit(0xD65F03C0)
+  lbl_bind(st[95])
+  emit(ja_stp_pre(29, 30, 31, -96))
+  emit(ja_add_i(29, 31, 0))
+  emit(ja_stp_x(24, 25, 31, 16))
+  emit(ja_stp_x(26, 27, 31, 32))
+  emit(ja_ldr_o(27, 28, 16))
+  emit(ja_add_r(24, 27, 0))
+  emit(ja_ldr_o(25, 24, 0))
+  emit(ja_movz(26, 0, 0))
+  emit(ja_movz(1, '[', 0))
+  emit(0x39000000 | (64 << 10) | (29 << 5) | 1)
+  emit(ja_movz(0, 1, 0))
+  emit(ja_add_i(1, 29, 64))
+  emit(ja_movz(2, 1, 0))
+  emit(ja_movz(8, 64, 0))
+  emit(0xD4000001)
+  lbl_bind(l_jvp_loop)
+  emit(ja_cmp_r(26, 25))
+  emit_bcond(10, l_jvp_done)
+  emit_cbnz(26, l_jvp_separator)
+  emit_b(l_jvp_element)
+  lbl_bind(l_jvp_separator)
+  emit(ja_movz(1, ',', 0))
+  emit(0x39000000 | (64 << 10) | (29 << 5) | 1)
+  emit(ja_movz(1, ' ', 0))
+  emit(0x39000000 | (65 << 10) | (29 << 5) | 1)
+  emit(ja_movz(0, 1, 0))
+  emit(ja_add_i(1, 29, 64))
+  emit(ja_movz(2, 2, 0))
+  emit(ja_movz(8, 64, 0))
+  emit(0xD4000001)
+  lbl_bind(l_jvp_element)
+  emit(ja_lsl_i(1, 26, 4))
+  emit(ja_add_r(12, 24, 1))
+  emit(ja_add_i(12, 12, 16))
+  emit(ja_ldp_x(0, 1, 12, 0))
+  emit(ja_cmp_i(0, 0))
+  emit_bcond(0, l_jvp_int)
+  emit(ja_cmp_i(0, 1))
+  emit_bcond(0, l_jvp_float)
+  emit(ja_cmp_i(0, 2))
+  emit_bcond(1, st[28])
+  emit_load_u64(1, 0x00005d2e2e2e5b)
+  emit(ja_str_o(1, 29, 64))
+  emit(ja_movz(0, 1, 0))
+  emit(ja_add_i(1, 29, 64))
+  emit(ja_movz(2, 5, 0))
+  emit(ja_movz(8, 64, 0))
+  emit(0xD4000001)
+  emit_b(l_jvp_next)
+  lbl_bind(l_jvp_int)
+  emit(ja_mov(0, 1))
+  emit(ja_movz(18, 1, 0))
+  emit_bl(st[29])
+  emit_b(l_jvp_next)
+  lbl_bind(l_jvp_float)
+  emit(ja_mov(0, 1))
+  emit(ja_movz(18, 1, 0))
+  emit_bl(st[30])
+  lbl_bind(l_jvp_next)
+  emit(ja_add_i(26, 26, 1))
+  emit_b(l_jvp_loop)
+  lbl_bind(l_jvp_done)
+  emit(ja_movz(1, ']', 0))
+  emit(0x39000000 | (64 << 10) | (29 << 5) | 1)
+  emit(ja_movz(10, 10, 0))
+  emit(0x39000000 | (65 << 10) | (29 << 5) | 10)
+  emit(ja_movz(0, 1, 0))
+  emit(ja_add_i(1, 29, 64))
+  emit(ja_movz(2, 2, 0))
+  emit(ja_movz(8, 64, 0))
+  emit(0xD4000001)
+  emit(ja_ldp_x(24, 25, 31, 16))
+  emit(ja_ldp_x(26, 27, 31, 32))
+  emit(ja_ldp_post(29, 30, 31, 96))
+  emit(0xD65F03C0)
+  return 0
+end
+
+fn vec_prefix_token(q)
+  if q < 0
+    return 0
+  end
+  if tk_tag(q) == 3
+    if str_eq(pool, tok_off[q], tok_len[q], "return") == 1
+      return 1
+    end
+    return 0
+  end
+  if tk_tag(q) != 5
+    return 0
+  end
+  if tk_is_sym1(q, '=') == 1
+    return 1
+  end
+  if tk_is_sym1(q, '(') == 1
+    return 1
+  end
+  if tk_is_sym1(q, ',') == 1
+    return 1
+  end
+  if tk_is_sym1(q, '+') == 1
+    return 1
+  end
+  if tk_is_sym1(q, '-') == 1
+    return 1
+  end
+  if tk_is_sym1(q, '*') == 1
+    return 1
+  end
+  if tk_is_sym1(q, '/') == 1
+    return 1
+  end
+  if tk_is_sym1(q, '%') == 1
+    return 1
+  end
+  if tk_is_sym1(q, '<') == 1
+    return 1
+  end
+  if tk_is_sym1(q, '>') == 1
+    return 1
+  end
+  if tk_is_sym1(q, '&') == 1
+    return 1
+  end
+  if tk_is_sym1(q, '|') == 1
+    return 1
+  end
+  if tk_is_sym1(q, '^') == 1
+    return 1
+  end
+  if tk_is_sym1(q, '[') == 1
+    return 1
+  end
+  return 0
+end
+
+fn prescan_vec()
+  p = 0
+  while p < st[4]
+    if tk_is_sym1(p, '[') == 1
+      q = p - 1
+      go = 1
+      while go == 1
+        if q < 0
+          go = 0
+        elif tk_tag(q) == 6
+          q = q - 1
+        else
+          go = 0
+        end
+      end
+      if vec_prefix_token(q) == 1
+        st[91] = 1
+        return 0
+      end
+    end
+    if tk_tag(p) == 3
+      if tk_is_sym1(p + 1, '(') == 1
+        if str_eq(pool, tok_off[p], tok_len[p], "sum") == 1
+          st[91] = 1
+          return 0
+        end
+        if str_eq(pool, tok_off[p], tok_len[p], "dot") == 1
+          st[91] = 1
+          return 0
+        end
+        if str_eq(pool, tok_off[p], tok_len[p], "len") == 1
+          simple_array = 0
+          if tk_tag(p + 2) == 3
+            if tk_is_sym1(p + 3, ')') == 1
+              ai = find_arr(tok_off[p + 2], tok_len[p + 2])
+              if ai >= 0
+                simple_array = 1
+              end
+            end
+          end
+          if simple_array == 0
+            st[91] = 1
+            return 0
+          end
+        end
+      end
+    end
+    p = p + 1
+  end
+  return 0
+end
+
 fn compile_all()
   st[13] = 80 # [x28+0]=sp_init, +8=mt_ptr, +16..39=dyn_arena, +40=hwcap, +48=spin_budget, +56=pread_res, +64=jtq2_pool
   ht_reset_all()
+  st[91] = 0
   lex_all()
   if st[19] != 0
     return 0
   end
   prescan()
+  if st[19] != 0
+    return 0
+  end
+  prescan_vec()
   if st[19] != 0
     return 0
   end
@@ -12049,6 +13888,18 @@ fn compile_all()
   st[88] = 0
   st[89] = st[13]
   st[13] = st[13] + 16
+  st[92] = lbl_new()
+  st[93] = lbl_new()
+  st[94] = lbl_new()
+  st[95] = lbl_new()
+  st[96] = lbl_new()
+  st[97] = lbl_new()
+  st[98] = lbl_new()
+  st[99] = lbl_new()
+  st[100] = lbl_new()
+  st[101] = lbl_new()
+  st[102] = lbl_new()
+  st[103] = lbl_new()
   ti_k = 0
   while ti_k < 16
     tr_lbl[ti_k] = lbl_new()
@@ -12183,9 +14034,16 @@ fn compile_all()
     fi = fi + 1
   end
 
+  # Vector helpers use the scalar formatters and the dynamic arena allocator.
+  if st[91] != 0
+    st[24] = 1
+    st[25] = 1
+    st[41] = 1
+  end
   # Emit runtime helpers
   emit_runtime_helpers()
   emit_arena_helper()
+  emit_vec_helpers()
   if st[86] != 0
     st[66] = 1
   end
@@ -12557,24 +14415,35 @@ fn load_src_inc(plen, depth)
 end
 
 cr = parse_cli()
-if cr == 1
-  st[0] = 0
-  st[43] = 0
-  st[44] = 0
-  st[45] = 0
-  st[46] = 0
-  buf_copy(inc_join, in_path, 0, 0, st[22])
-  root_len = inc_norm_path(st[22])
-  load_src_inc(root_len, 0)
-  if st[46] == 0
-    if st[0] >= 1048576
-      print("error: source exceeds 1048576-byte compiler buffer")
-    else
-      sz = compile_all()
-      if st[19] == 0
-        print("ELF written bytes:")
-        print(sz)
-      end
-    end
-  end
+if cr < 0
+  return 1
 end
+if cr == 0
+  return 0
+end
+
+st[0] = 0
+st[43] = 0
+st[44] = 0
+st[45] = 0
+st[46] = 0
+buf_copy(inc_join, in_path, 0, 0, st[22])
+root_len = inc_norm_path(st[22])
+load_src_inc(root_len, 0)
+if st[46] != 0
+  return 1
+end
+if st[0] >= 1048576
+  print("error: source exceeds 1048576-byte compiler buffer")
+  return 1
+end
+sz = compile_all()
+if st[19] != 0
+  return 1
+end
+if sz <= 0
+  return 1
+end
+print("ELF written bytes:")
+print(sz)
+return 0

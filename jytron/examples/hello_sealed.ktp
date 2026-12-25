@@ -1,0 +1,4 @@
+// Jytron kilitli mod: acik ust sinirlar + okunakli kanal takma adi (@out = @1).
+[cap: @out 16B, arena 0B, ops 16]
+
+"hello world\n" -> @out

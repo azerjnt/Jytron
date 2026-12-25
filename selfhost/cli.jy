@@ -1,14 +1,19 @@
-# selfhost/cli.jy — Unified Pure-Jytron CLI Frontend (v2.4)
+# selfhost/cli.jy — Unified Pure-Jytron CLI Frontend
 # Zero C, zero Python, zero libc.
 # Commands:
 #   cli --version
 #   cli --help
-#   cli models
-#   cli sha256 <file>
+#   cli models [available_RAM_MB]
+#   cli sha256 <file> [out_hex_file]
 #   cli check-name <name>
+#   cli pull <alias|hf://...|url> [--sha256 <hex64>]
+#   cli rm <alias|filename>
+#   cli run <model|alias|url|path> [question...] [options]
+#   cli ask <model|alias|url|path> <question...> [options]
 
 include "sha256.jy"
 include "models.jy"
+include "model_manager.jy"
 
 pack8 cli_arg[4096]
 pack8 cli_buf[65536]
@@ -18,14 +23,19 @@ fn cli_print_help()
   print("Usage:")
   print("  jytron-cli --version")
   print("  jytron-cli --help")
-  print("  jytron-cli models")
-  print("  jytron-cli sha256 <file>")
+  print("  jytron-cli models [available_RAM_MB]")
+  print("  jytron-cli sha256 <file> [out_hex_file]")
   print("  jytron-cli check-name <filename>")
+  print("  jytron-cli pull <alias|hf://...|url> [--sha256 <hex64>]")
+  print("  jytron-cli rm <alias|filename>")
+  print("  jytron-cli run <model|alias|url|path> [question...] [options]")
+  print("  jytron-cli ask <model|alias|url|path> <question...> [options]")
+  print("Engine: set JYTRON_LLM_ELF to a compiled jytron_llm ARM64 ELF.")
   print("Standalone pure-Jytron tools:")
   print("  selfhost/jytronc.jy             ARM64 ELF64 compiler (O(1) FNV-1a HT, JTQ2 v3)")
   print("  selfhost/jquant/gguf2jtq2.jy    GGUF -> JTQ2 v3 / VQ2D-K16 converter (22/22 SHA-256 exact)")
-  print("  selfhost/kutup/kutup_fmt.jy     Canonical Kutup (.ktp) formatter (32/32 byte exact)")
-  print("  selfhost/kutup/kutup_pkg.jy     Capability-aware SHA-256 lock & cap-diff verifier")
+  print("  selfhost/jytron/jytron_fmt.jy     Canonical Jytron (.ktp) formatter (32/32 byte exact)")
+  print("  selfhost/jytron/jytron_pkg.jy     Capability-aware SHA-256 lock & cap-diff verifier")
   return 0
 end
 
@@ -81,6 +91,447 @@ fn cli_sha256_file(plen, has_out, olen)
   return 0
 end
 
+fn cli_set_spec(idx)
+  nl = argv(cli_arg, idx)
+  if nl <= 0
+    return -1
+  end
+  if nl >= 4096
+    return -1
+  end
+  buf_copy(mm_spec, cli_arg, 0, 0, nl)
+  mm_meta[13] = nl
+  return nl
+end
+
+fn cli_set_sha(idx)
+  nl = argv(cli_arg, idx)
+  if nl != 64
+    return -1
+  end
+  buf_copy(mm_sha, cli_arg, 0, 0, nl)
+  mm_meta[14] = nl
+  return 0
+end
+
+fn cli_append_question(idx)
+  nl = argv(cli_arg, idx)
+  if nl <= 0
+    return -1
+  end
+  if mm_meta[17] > 0
+    if mm_meta[17] + nl + 1 >= 4096
+      return -1
+    end
+    u8_write(mm_question, mm_meta[17], 32)
+    mm_meta[17] = mm_meta[17] + 1
+    buf_copy(mm_question, cli_arg, mm_meta[17], 0, nl)
+    mm_meta[17] = mm_meta[17] + nl
+  else
+    if nl >= 4096
+      return -1
+    end
+    buf_copy(mm_question, cli_arg, 0, 0, nl)
+    mm_meta[17] = nl
+  end
+  return 0
+end
+
+# Save one engine option. kind: 0=threads, 1=kv, 2=cpu,
+# 3=max-tokens, 4=temp, 5=top-k, 6=top-p, 7=seed,
+# 8=spec-k, 9=rep-pen, 10=chat-fmt, 11=kv-save, 12=kv-load.
+# Scalar options retain the original 63-byte limit; path-valued KV options
+# use the same 4095-byte buffer capacity as the other path arguments.
+fn cli_save_option(kind, idx)
+  nl = argv(cli_arg, idx)
+  if nl <= 0
+    return -1
+  end
+  if kind < 0
+    return -1
+  end
+  if kind <= 10
+    if nl >= 64
+      return -1
+    end
+  else
+    if nl >= 4096
+      return -1
+    end
+  end
+  buf_copy(mm_candidate, cli_arg, 0, 0, nl)
+  if kind == 0
+    buf_copy(mm_threads, mm_candidate, 0, 0, nl)
+    mm_meta[25] = nl
+  elif kind == 1
+    buf_copy(mm_kv, mm_candidate, 0, 0, nl)
+    mm_meta[26] = nl
+  elif kind == 2
+    buf_copy(mm_cpu, mm_candidate, 0, 0, nl)
+    mm_meta[27] = nl
+  elif kind == 3
+    buf_copy(mm_max_tokens, mm_candidate, 0, 0, nl)
+    mm_meta[28] = nl
+  elif kind == 4
+    buf_copy(mm_temp, mm_candidate, 0, 0, nl)
+    mm_meta[29] = nl
+  elif kind == 5
+    buf_copy(mm_topk, mm_candidate, 0, 0, nl)
+    mm_meta[30] = nl
+  elif kind == 6
+    buf_copy(mm_topp, mm_candidate, 0, 0, nl)
+    mm_meta[31] = nl
+  elif kind == 7
+    buf_copy(mm_seed, mm_candidate, 0, 0, nl)
+    mm_meta[32] = nl
+  elif kind == 8
+    buf_copy(mm_spec_k, mm_candidate, 0, 0, nl)
+    mm_meta[38] = nl
+  elif kind == 9
+    buf_copy(mm_rep_pen, mm_candidate, 0, 0, nl)
+    mm_meta[39] = nl
+  elif kind == 10
+    buf_copy(mm_chat_fmt, mm_candidate, 0, 0, nl)
+    mm_meta[40] = nl
+  elif kind == 11
+    buf_copy(mm_kv_save, mm_candidate, 0, 0, nl)
+    mm_meta[41] = nl
+  elif kind == 12
+    buf_copy(mm_kv_load, mm_candidate, 0, 0, nl)
+    mm_meta[42] = nl
+  else
+    return -1
+  end
+  return 0
+end
+
+fn cli_models_main()
+  mdl_init()
+  avail = 4096
+  na = argc()
+  if na >= 3
+    nl = argv(cli_arg, 2)
+    v = 0
+    j = 0
+    while j < nl
+      ch = u8_read(cli_arg, j)
+      if ch >= 48
+        if ch <= 57
+          v = v * 10 + (ch - 48)
+        end
+      end
+      j = j + 1
+    end
+    if v > 0
+      avail = v
+    end
+  end
+  mdl_print_catalog(avail)
+  return 0
+end
+
+fn cli_pull_main()
+  na = argc()
+  if na < 3
+    print("usage: jytron-cli pull <alias|hf://...|url> [--sha256 <hex64>]")
+    return 1
+  end
+  rc = cli_set_spec(2)
+  if rc < 0
+    print("pull: invalid model specifier")
+    return 1
+  end
+  mm_meta[14] = 0
+  i = 3
+  while i < na
+    al = argv(cli_arg, i)
+    if str_eq(cli_arg, 0, al, "--sha256") == 1
+      i = i + 1
+      if i >= na
+        print("pull: --sha256 requires 64 hex characters")
+        return 1
+      end
+      rc = cli_set_sha(i)
+      if rc != 0
+        print("pull: --sha256 requires 64 hex characters")
+        return 1
+      end
+    else
+      print("pull: unexpected argument")
+      return 1
+    end
+    i = i + 1
+  end
+  return mm_pull()
+end
+
+fn cli_rm_main()
+  na = argc()
+  if na != 3
+    print("usage: jytron-cli rm <alias|filename>")
+    return 1
+  end
+  rc = cli_set_spec(2)
+  if rc < 0
+    print("rm: invalid model specifier")
+    return 1
+  end
+  return mm_rm_spec()
+end
+
+fn cli_run_main(force_ask)
+  na = argc()
+  if na < 3
+    if force_ask == 1
+      print("usage: jytron-cli ask <model|alias|url|path> <question...> [options]")
+    else
+      print("usage: jytron-cli run <model|alias|url|path> [question...] [options]")
+    end
+    return 1
+  end
+  mm_meta[13] = 0
+  mm_meta[14] = 0
+  mm_meta[17] = 0
+  mm_meta[18] = force_ask
+  mm_meta[19] = 1
+  mm_meta[25] = 0
+  mm_meta[26] = 0
+  mm_meta[27] = 0
+  mm_meta[28] = 0
+  mm_meta[29] = 0
+  mm_meta[30] = 0
+  mm_meta[31] = 0
+  mm_meta[32] = 0
+  mm_meta[38] = 0
+  mm_meta[39] = 0
+  mm_meta[40] = 0
+  mm_meta[41] = 0
+  mm_meta[42] = 0
+  mm_meta[33] = 0
+  mm_meta[34] = 0
+  spec_found = 0
+  i = 2
+  while i < na
+    al = argv(cli_arg, i)
+    if al < 0
+      print("run: cannot read argument")
+      return 1
+    end
+    if str_eq(cli_arg, 0, al, "--no-download") == 1
+      mm_meta[19] = 0
+    elif str_eq(cli_arg, 0, al, "--sha256") == 1
+      i = i + 1
+      if i >= na
+        print("run: --sha256 requires 64 hex characters")
+        return 1
+      end
+      rc = cli_set_sha(i)
+      if rc != 0
+        print("run: --sha256 requires 64 hex characters")
+        return 1
+      end
+    elif str_eq(cli_arg, 0, al, "--prompt") == 1
+      i = i + 1
+      if i >= na
+        print("run: --prompt requires text")
+        return 1
+      end
+      # Like the native CLI, an explicit --prompt replaces any earlier bare
+      # question words; later bare words are appended to this prompt.
+      mm_meta[17] = 0
+      rc = cli_append_question(i)
+      if rc != 0
+        print("run: prompt is too long")
+        return 1
+      end
+    elif str_eq(cli_arg, 0, al, "--threads") == 1
+      i = i + 1
+      if i >= na
+        print("run: --threads requires a value")
+        return 1
+      end
+      rc = cli_save_option(0, i)
+      if rc != 0
+        print("run: invalid --threads value")
+        return 1
+      end
+    elif str_eq(cli_arg, 0, al, "--kv-mode") == 1
+      i = i + 1
+      if i >= na
+        print("run: --kv-mode requires a value")
+        return 1
+      end
+      rc = cli_save_option(1, i)
+      if rc != 0
+        print("run: invalid --kv-mode value")
+        return 1
+      end
+    elif str_eq(cli_arg, 0, al, "--cpu-mode") == 1
+      i = i + 1
+      if i >= na
+        print("run: --cpu-mode requires a value")
+        return 1
+      end
+      rc = cli_save_option(2, i)
+      if rc != 0
+        print("run: invalid --cpu-mode value")
+        return 1
+      end
+    elif str_eq(cli_arg, 0, al, "--max-tokens") == 1
+      i = i + 1
+      if i >= na
+        print("run: --max-tokens requires a value")
+        return 1
+      end
+      rc = cli_save_option(3, i)
+      if rc != 0
+        print("run: invalid --max-tokens value")
+        return 1
+      end
+    elif str_eq(cli_arg, 0, al, "--temp") == 1
+      i = i + 1
+      if i >= na
+        print("run: --temp requires a value")
+        return 1
+      end
+      rc = cli_save_option(4, i)
+      if rc != 0
+        print("run: invalid --temp value")
+        return 1
+      end
+    elif str_eq(cli_arg, 0, al, "--top-k") == 1
+      i = i + 1
+      if i >= na
+        print("run: --top-k requires a value")
+        return 1
+      end
+      rc = cli_save_option(5, i)
+      if rc != 0
+        print("run: invalid --top-k value")
+        return 1
+      end
+    elif str_eq(cli_arg, 0, al, "--top-p") == 1
+      i = i + 1
+      if i >= na
+        print("run: --top-p requires a value")
+        return 1
+      end
+      rc = cli_save_option(6, i)
+      if rc != 0
+        print("run: invalid --top-p value")
+        return 1
+      end
+    elif str_eq(cli_arg, 0, al, "--seed") == 1
+      i = i + 1
+      if i >= na
+        print("run: --seed requires a value")
+        return 1
+      end
+      rc = cli_save_option(7, i)
+      if rc != 0
+        print("run: invalid --seed value")
+        return 1
+      end
+    elif str_eq(cli_arg, 0, al, "--spec-k") == 1
+      i = i + 1
+      if i >= na
+        print("run: --spec-k requires a value")
+        return 1
+      end
+      rc = cli_save_option(8, i)
+      if rc != 0
+        print("run: invalid --spec-k value")
+        return 1
+      end
+    elif str_eq(cli_arg, 0, al, "--rep-pen") == 1
+      i = i + 1
+      if i >= na
+        print("run: --rep-pen requires a value")
+        return 1
+      end
+      rc = cli_save_option(9, i)
+      if rc != 0
+        print("run: invalid --rep-pen value")
+        return 1
+      end
+    elif str_eq(cli_arg, 0, al, "--chat-fmt") == 1
+      i = i + 1
+      if i >= na
+        print("run: --chat-fmt requires a value")
+        return 1
+      end
+      rc = cli_save_option(10, i)
+      if rc != 0
+        print("run: invalid --chat-fmt value")
+        return 1
+      end
+    elif str_eq(cli_arg, 0, al, "--kv-save") == 1
+      i = i + 1
+      if i >= na
+        print("run: --kv-save requires a value")
+        return 1
+      end
+      rc = cli_save_option(11, i)
+      if rc != 0
+        print("run: invalid --kv-save value")
+        return 1
+      end
+    elif str_eq(cli_arg, 0, al, "--kv-load") == 1
+      i = i + 1
+      if i >= na
+        print("run: --kv-load requires a value")
+        return 1
+      end
+      rc = cli_save_option(12, i)
+      if rc != 0
+        print("run: invalid --kv-load value")
+        return 1
+      end
+    elif str_eq(cli_arg, 0, al, "--text") == 1
+      mm_meta[33] = 1
+    elif str_eq(cli_arg, 0, al, "--raw") == 1
+      mm_meta[33] = 1
+    elif str_eq(cli_arg, 0, al, "--chat") == 1
+      mm_meta[33] = 0
+    elif str_eq(cli_arg, 0, al, "--quiet") == 1
+      mm_meta[34] = 0
+    elif str_eq(cli_arg, 0, al, "--verbose") == 1
+      mm_meta[34] = 1
+    elif al > 0
+      if u8_read(cli_arg, 0) == 45
+        print("run: unknown option")
+        return 1
+      end
+      if spec_found == 0
+        rc = cli_set_spec(i)
+        if rc < 0
+          print("run: invalid model specifier")
+          return 1
+        end
+        spec_found = 1
+      else
+        rc = cli_append_question(i)
+        if rc != 0
+          print("run: question is too long")
+          return 1
+        end
+      end
+    end
+    i = i + 1
+  end
+  if spec_found == 0
+    print("run: missing model name")
+    return 1
+  end
+  if force_ask == 1
+    if mm_meta[17] <= 0
+      print("ask: missing question")
+      return 1
+    end
+  end
+  return mm_run_command()
+end
+
 fn cli_main()
   na = argc()
   if na < 2
@@ -98,27 +549,9 @@ fn cli_main()
   elif str_eq(cli_arg, 0, al, "-h") == 1
     return cli_print_help()
   elif str_eq(cli_arg, 0, al, "models") == 1
-    mdl_init()
-    avail = 4096
-    if na >= 3
-      nl = argv(cli_arg, 2)
-      v = 0
-      j = 0
-      while j < nl
-        ch = u8_read(cli_arg, j)
-        if ch >= 48
-          if ch <= 57
-            v = v * 10 + (ch - 48)
-          end
-        end
-        j = j + 1
-      end
-      if v > 0
-        avail = v
-      end
-    end
-    mdl_print_catalog(avail)
-    return 0
+    return cli_models_main()
+  elif str_eq(cli_arg, 0, al, "list") == 1
+    return cli_models_main()
   elif str_eq(cli_arg, 0, al, "sha256") == 1
     if na < 3
       print("usage: jytron-cli sha256 <file> [out_hex_file]")
@@ -151,8 +584,16 @@ fn cli_main()
     end
     print("UNSAFE")
     return 1
+  elif str_eq(cli_arg, 0, al, "pull") == 1
+    return cli_pull_main()
+  elif str_eq(cli_arg, 0, al, "rm") == 1
+    return cli_rm_main()
+  elif str_eq(cli_arg, 0, al, "run") == 1
+    return cli_run_main(0)
+  elif str_eq(cli_arg, 0, al, "ask") == 1
+    return cli_run_main(1)
   end
   return cli_print_help()
 end
 
-cli_rc = cli_main()
+return cli_main()

@@ -1,0 +1,31 @@
+# selfhost/tests/test_jytron_seccomp.jy — Dump all 512x2 seccomp-bpf programs for exact C parity check
+include "../sha256.jy"
+include "../jytron/jytron_seccomp.jy"
+
+sh_init()
+arch = 0
+while arch < 2
+  caps = 0
+  while caps < 512
+    n = ksec_emit_bpf(64, arch, caps)
+    sh_update_byte(n & 0xFF)
+    bi = 0
+    nb = n * 8
+    while bi < nb
+      sh_update_byte(u8_read(ksec_bpf, bi))
+      bi = bi + 1
+    end
+    caps = caps + 1
+  end
+  arch = arch + 1
+end
+sh_final()
+u8_write(sh_hex, 64, 10)
+pack8 kp_out_p[64]
+str_put(kp_out_p, 0, "/tmp/ksec_jy.sha")
+wfd = file_open_wr(kp_out_p, 16)
+if wfd >= 0
+  wn = file_write_at(sh_hex, wfd, 0, 65)
+  file_close(wfd)
+end
+print("SECCOMP 1024 COMBOS DONE")

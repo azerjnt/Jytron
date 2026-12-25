@@ -122,6 +122,9 @@ end
 
 # Resolve alias in mdl_q[0..ln-1] -> catalog index [0..11], or -1 if unknown
 pack8 mdl_q[256]
+pack8 mdl_repo[256]
+pack8 mdl_file[256]
+array mdl_last[2]
 
 fn mdl_find_alias(ln)
   if str_eq(mdl_q, 0, ln, "smollm") == 1
@@ -150,6 +153,77 @@ fn mdl_find_alias(ln)
     return 11
   end
   return 0 - 1
+end
+
+# Case-insensitive alias lookup for the native model manager interface.
+# The input buffer is normalized in place; callers that need the original
+# spelling keep it in their own buffer.
+fn mdl_find_alias_ci(ln)
+  if ln <= 0
+    return 0 - 1
+  end
+  if ln > 256
+    return 0 - 1
+  end
+  i = 0
+  while i < ln
+    c = u8_read(mdl_q, i)
+    if c >= 65
+      if c <= 90
+        c = c + 32
+        u8_write(mdl_q, i, c)
+      end
+    end
+    i = i + 1
+  end
+  return mdl_find_alias(ln)
+end
+
+# Copy a catalog entry into the shared repository/filename buffers.
+# mdl_last[0] and mdl_last[1] are their exact byte lengths.
+fn mdl_get_catalog(idx)
+  mdl_last[0] = 0
+  mdl_last[1] = 0
+  if idx == 0
+    mdl_last[0] = str_put(mdl_repo, 0, "bartowski/SmolLM2-135M-Instruct-GGUF")
+    mdl_last[1] = str_put(mdl_file, 0, "SmolLM2-135M-Instruct-Q4_0.gguf")
+  elif idx == 1
+    mdl_last[0] = str_put(mdl_repo, 0, "bartowski/SmolLM2-135M-Instruct-GGUF")
+    mdl_last[1] = str_put(mdl_file, 0, "SmolLM2-135M-Instruct-Q4_0.gguf")
+  elif idx == 2
+    mdl_last[0] = str_put(mdl_repo, 0, "bartowski/SmolLM2-135M-Instruct-GGUF")
+    mdl_last[1] = str_put(mdl_file, 0, "SmolLM2-135M-Instruct-Q2_K.gguf")
+  elif idx == 3
+    mdl_last[0] = str_put(mdl_repo, 0, "bartowski/SmolLM2-135M-Instruct-GGUF")
+    mdl_last[1] = str_put(mdl_file, 0, "SmolLM2-135M-Instruct-Q5_K_M.gguf")
+  elif idx == 4
+    mdl_last[0] = str_put(mdl_repo, 0, "bartowski/Qwen2.5-0.5B-Instruct-GGUF")
+    mdl_last[1] = str_put(mdl_file, 0, "Qwen2.5-0.5B-Instruct-Q4_0.gguf")
+  elif idx == 5
+    mdl_last[0] = str_put(mdl_repo, 0, "bartowski/Qwen2.5-0.5B-Instruct-GGUF")
+    mdl_last[1] = str_put(mdl_file, 0, "Qwen2.5-0.5B-Instruct-Q4_K_M.gguf")
+  elif idx == 6
+    mdl_last[0] = str_put(mdl_repo, 0, "bartowski/Qwen2.5-1.5B-Instruct-GGUF")
+    mdl_last[1] = str_put(mdl_file, 0, "Qwen2.5-1.5B-Instruct-Q2_K.gguf")
+  elif idx == 7
+    mdl_last[0] = str_put(mdl_repo, 0, "bartowski/Qwen2.5-3B-Instruct-GGUF")
+    mdl_last[1] = str_put(mdl_file, 0, "Qwen2.5-3B-Instruct-Q2_K.gguf")
+  elif idx == 8
+    mdl_last[0] = str_put(mdl_repo, 0, "bartowski/DeepSeek-R1-Distill-Qwen-1.5B-GGUF")
+    mdl_last[1] = str_put(mdl_file, 0, "DeepSeek-R1-Distill-Qwen-1.5B-IQ4_NL.gguf")
+  elif idx == 9
+    mdl_last[0] = str_put(mdl_repo, 0, "bartowski/DeepSeek-R1-Distill-Qwen-1.5B-GGUF")
+    mdl_last[1] = str_put(mdl_file, 0, "DeepSeek-R1-Distill-Qwen-1.5B-IQ4_NL.gguf")
+  elif idx == 10
+    mdl_last[0] = str_put(mdl_repo, 0, "bartowski/OLMoE-1B-7B-0924-Instruct-GGUF")
+    mdl_last[1] = str_put(mdl_file, 0, "OLMoE-1B-7B-0924-Instruct-Q2_K.gguf")
+  elif idx == 11
+    mdl_last[0] = str_put(mdl_repo, 0, "bartowski/OLMoE-1B-7B-0924-Instruct-GGUF")
+    mdl_last[1] = str_put(mdl_file, 0, "OLMoE-1B-7B-0924-Instruct-Q2_K.gguf")
+  else
+    return 0 - 1
+  end
+  return 0
 end
 
 fn mdl_print_catalog(avail_mb)

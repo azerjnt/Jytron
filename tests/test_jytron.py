@@ -73,7 +73,8 @@ class Jytron2Tests(unittest.TestCase):
 
         vc = subprocess.run([JYC, "--version"], capture_output=True, text=True)
         self.assertEqual(vc.returncode, 0)
-        self.assertIn("jytronc 2.3.0", vc.stdout)
+        self.assertIn("jytronc 20.0.0", vc.stdout)
+        self.assertIn("unified Jytron", vc.stdout)
 
         r = subprocess.run([JY], input="print(40 + 2)\nexit\n", capture_output=True, text=True)
         self.assertEqual(r.returncode, 0)

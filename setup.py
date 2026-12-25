@@ -56,27 +56,32 @@ def build_native(build_lib_pkg: Path | None = None) -> Path:
     dst_bin_dir = (build_lib_pkg / "bin") if build_lib_pkg else (PKG_DIR / "bin")
     dst_bin_dir.mkdir(parents=True, exist_ok=True)
     out_exe = dst_bin_dir / "jytron"
-    cmd = [
-        cc,
-        "-O2",
-        "-std=c11",
-        "-Wall",
-        "-Wextra",
-        "-Wshadow",
-        "-Wno-unused-parameter",
-        "-o",
-        str(out_exe),
-        str(native_src),
-        "-lm",
-        "-pthread",
+    dispatch_exe = dst_bin_dir / "jytronc"
+    streaming_exe = dst_bin_dir / "jytron-jyt"
+    commands = [
+        [
+            cc, "-O2", "-std=c11", "-Wall", "-Wextra", "-Wshadow",
+            "-Wno-unused-parameter", "-o", str(out_exe), str(native_src),
+            "-lm", "-pthread",
+        ],
+        [
+            cc, "-O2", "-std=c11", "-Wall", "-Wextra", "-Wshadow", "-Werror",
+            "-o", str(dispatch_exe), str(ROOT / "native" / "jytronc_dispatch.c"),
+        ],
+        [
+            cc, "-O2", "-std=c11", "-Wall", "-Wextra", "-Wshadow", "-Werror",
+            "-Wno-unused-function", "-I", str(ROOT / "native"), "-o",
+            str(streaming_exe), str(ROOT / "jytron" / "jytron_jyt.c"),
+        ],
     ]
-    print("jytron: building standalone native C11 binary:", " ".join(cmd), file=sys.stderr)
-    res = subprocess.run(cmd, cwd=str(ROOT))
-    if res.returncode != 0:
-        if out_exe.exists():
-            out_exe.unlink()
-        raise SystemExit(f"jytron: native C11 build failed (exit {res.returncode})")
-    os.chmod(out_exe, 0o755)
+    for cmd, exe in zip(commands, (out_exe, dispatch_exe, streaming_exe)):
+        print("jytron: building standalone native C11 binary:", " ".join(cmd), file=sys.stderr)
+        res = subprocess.run(cmd, cwd=str(ROOT))
+        if res.returncode != 0:
+            if exe.exists():
+                exe.unlink()
+            raise SystemExit(f"jytron: native C11 build failed (exit {res.returncode})")
+        os.chmod(exe, 0o755)
     return out_exe
 
 

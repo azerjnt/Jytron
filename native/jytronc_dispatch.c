@@ -38,7 +38,7 @@ static void build_sibling(const char *argv0, const char *name, char *out, size_t
 }
 
 int main(int argc, char **argv) {
-    int want_jyt = 0, want_jy = 0, show_ver = 0;
+    int want_jyt = 0, want_jy = 0, want_inline = 0, show_ver = 0;
     const char *input = NULL;
 
     for (int i = 1; i < argc; i++) {
@@ -56,15 +56,19 @@ int main(int argc, char **argv) {
             }
         } else if (strcmp(a, "-c") == 0) {
             want_jy = 1;
+            want_inline = 1;
+            if (i + 1 < argc) i++;
+        } else if (strcmp(a, "-o") == 0) {
+            /* Output path is shared by the legacy and streaming frontends. */
             if (i + 1 < argc) i++;
         } else if (strcmp(a, "--targets") == 0 || strcmp(a, "--seal") == 0 ||
                    strcmp(a, "--check") == 0 || strcmp(a, "--report") == 0 ||
                    strcmp(a, "--no-fold") == 0 || strcmp(a, "--target") == 0 ||
                    strcmp(a, "--allow-file") == 0 || strcmp(a, "--allow-out-file") == 0 ||
                    strcmp(a, "--allow-net") == 0 || strcmp(a, "--require-sha") == 0 ||
-                   strcmp(a, "--clamp-bounds") == 0 || strcmp(a, "-o") == 0) {
+                   strcmp(a, "--clamp-bounds") == 0) {
             want_jyt = 1;
-            if (strcmp(a, "--target") == 0 || strcmp(a, "-o") == 0) i++;
+            if (strcmp(a, "--target") == 0 && i + 1 < argc) i++;
         } else if (a[0] != '-') {
             input = a;
             if (ends_with(a, ".jyt") || ends_with(a, ".ktp")) want_jyt = 1;
@@ -86,7 +90,13 @@ int main(int argc, char **argv) {
     char path[1024];
     build_sibling(argv[0], target_bin, path, sizeof(path));
     if (strcmp(target_bin, "jytron") == 0) {
-        argv[0] = (char *)"jytron";
+        /* The legacy binary selects AOT compiler mode by argv[0], while
+         * -c is runtime inline execution mode. Preserve both dispatch paths. */
+        argv[0] = want_inline ? (char *)"jytron" : (char *)"jytronc";
+    } else {
+        /* Do not let the dispatcher name make the streaming compiler take
+         * its compatibility/version path. */
+        argv[0] = (char *)"jytron-jyt";
     }
 
     if (strchr(path, '/') != NULL) execv(path, argv);

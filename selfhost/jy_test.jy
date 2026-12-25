@@ -4,17 +4,17 @@
 include "sha256.jy"
 include "models.jy"
 include "jquant/iq3_tables.jy"
-include "kutup/kutup_opt.jy"
-include "kutup/kutup_wgsl.jy"
-include "kutup/kutup_lsp.jy"
-include "kutup/kutup_seccomp.jy"
-include "kutup/kutup_assets.jy"
-include "kutup/kutup_wayland.jy"
-include "kutup/kutup_arm64_enc.jy"
-include "kutup/kutup_arm64_sdot.jy"
-include "kutup/kutup_types.jy"
-include "kutup/kutup_lex.jy"
-include "kutup/kutup_elf.jy"
+include "jytron/jytron_opt.jy"
+include "jytron/jytron_wgsl.jy"
+include "jytron/jytron_lsp.jy"
+include "jytron/jytron_seccomp.jy"
+include "jytron/jytron_assets.jy"
+include "jytron/jytron_wayland.jy"
+include "jytron/jytron_arm64_enc.jy"
+include "jytron/jytron_arm64_sdot.jy"
+include "jytron/jytron_types.jy"
+include "jytron/jytron_lex.jy"
+include "jytron/jytron_elf.jy"
 include "jytron_dispatch.jy"
 include "jytron_vm.jy"
 
@@ -104,7 +104,7 @@ fn jt_run_all()
     failed = failed + 1
   end
 
-  # 4. Kutup math (km_sin/km_cos/km_sqrt)
+  # 4. Jytron math (km_sin/km_cos/km_sqrt)
   d1 = km_sin(km_half_pi()) - 1.0
   if d1 < 0.0
     d1 = 0.0 - d1
@@ -117,15 +117,15 @@ fn jt_run_all()
     if d2 < bits_f64(0x3ddb7cdfd9d7bdbb)
       passed = passed + 1
     else
-      print("FAIL kutup_math sqrt")
+      print("FAIL jytron_math sqrt")
       failed = failed + 1
     end
   else
-    print("FAIL kutup_math sin")
+    print("FAIL jytron_math sin")
     failed = failed + 1
   end
 
-  # 5. Kutup optimizer (double neg + algebra + dead match + fold)
+  # 5. Jytron optimizer (double neg + algebra + dead match + fold)
   ko_reset()
   vx = ko_var(1)
   r = ko_opt(ko_builtin(7, 3, ko_builtin(4, 1, ko_int(0 - 15), 0, 0), ko_int(2), ko_int(10)))
@@ -143,7 +143,7 @@ fn jt_run_all()
     failed = failed + 1
   end
 
-  # 6. Kutup WGSL emitter
+  # 6. Jytron WGSL emitter
   ko_reset()
   kw_pos[0] = 0
   vx = ko_var(1)
@@ -154,15 +154,15 @@ fn jt_run_all()
     if str_eq(kw_out, 0, 74, "select(select(clamp(x, 0, 255), 0, ((x - y)) == 0), (-(1)), ((x - y)) < 0)") == 1
       passed = passed + 1
     else
-      print("FAIL kutup_wgsl content")
+      print("FAIL jytron_wgsl content")
       failed = failed + 1
     end
   else
-    print("FAIL kutup_wgsl len")
+    print("FAIL jytron_wgsl len")
     failed = failed + 1
   end
 
-  # 7. Kutup LSP diagnostics
+  # 7. Jytron LSP diagnostics
   str_put(klsp_src, 0, "z = evaluate(1)\n")
   c_ok = kl_check_text(16)
   str_put(klsp_src, 0, "a = 1\nc = NULL\n")
@@ -181,7 +181,7 @@ fn jt_run_all()
     failed = failed + 1
   end
 
-  # 8. Kutup seccomp-bpf (all 512x2 combos SHA-256 exact vs C)
+  # 8. Jytron seccomp-bpf (all 512x2 combos SHA-256 exact vs C)
   sh_init()
   arch = 0
   while arch < 2
@@ -203,11 +203,11 @@ fn jt_run_all()
   if str_eq(sh_hex, 0, 64, "2f677402d5b4f5d292cf9acdb934c22394464b75fb3359fdedca53599a1ea86e") == 1
     passed = passed + 1
   else
-    print("FAIL kutup_seccomp 1024")
+    print("FAIL jytron_seccomp 1024")
     failed = failed + 1
   end
 
-  # 9. Kutup assets (CRC32 + PNG + WAV + HTML/JSON + font SHA-256 exact vs C)
+  # 9. Jytron assets (CRC32 + PNG + WAV + HTML/JSON + font SHA-256 exact vs C)
   sh_init()
   ka_font_init()
   n = ka_png_prefix(320, 240)
@@ -259,11 +259,11 @@ fn jt_run_all()
   if str_eq(sh_hex, 0, 64, "84bfe53d063e3d950140fcecd755e8a7d53ab1ac37202268c34d2168b492a69e") == 1
     passed = passed + 1
   else
-    print("FAIL kutup_assets")
+    print("FAIL jytron_assets")
     failed = failed + 1
   end
 
-  # 10. Kutup Wayland wire protocol (SHA-256 exact vs Python/C spec)
+  # 10. Jytron Wayland wire protocol (SHA-256 exact vs Python/C spec)
   sh_init()
   n = wl_msg_get_registry(2)
   i = 0
@@ -325,7 +325,7 @@ fn jt_run_all()
   if str_eq(sh_hex, 0, 64, "b8e13b054912953c48380e930f34d89f2fac29435a74c741248954f2044f8417") == 1
     passed = passed + 1
   else
-    print("FAIL kutup_wayland")
+    print("FAIL jytron_wayland")
     failed = failed + 1
   end
 
@@ -446,11 +446,11 @@ fn jt_run_all()
   if str_eq(sh_hex, 0, 64, "e8713dbf9d94e4c5205bb1d66e3325c18f654c85f300df3ec0e440dbaa363599") == 1
     passed = passed + 1
   else
-    print("FAIL kutup_arm64_enc 37 sha256")
+    print("FAIL jytron_arm64_enc 37 sha256")
     failed = failed + 1
   end
 
-  # 14. Kutup lexer (exact token kinds/offsets/lens/lines + error cases matching kutupc.c)
+  # 14. Jytron lexer (exact token kinds/offsets/lens/lines + error cases matching jytronc.c)
   str_put(kl_src, 0, "// c\n0..4 | i -> @1\n")
   nt = kl_tokenize(20)
   lex_ok = 1
@@ -489,7 +489,7 @@ fn jt_run_all()
       lex_ok = 0
     end
   end
-  # Raw newline inside string must fail (matches kutupc.c read_string)
+  # Raw newline inside string must fail (matches jytronc.c read_string)
   str_put(kl_src, 0, "\"a\nb\"")
   if kl_tokenize(5) >= 0
     lex_ok = 0
@@ -508,7 +508,7 @@ fn jt_run_all()
   if lex_ok == 1
     passed = passed + 1
   else
-    print("FAIL kutup_lex")
+    print("FAIL jytron_lex")
     failed = failed + 1
   end
 
@@ -542,7 +542,7 @@ fn jt_run_all()
     failed = failed + 1
   end
 
-  # 16. kutup_elf W^X AArch64 ELF64 header/linker check (exit(0) program)
+  # 16. jytron_elf W^X AArch64 ELF64 header/linker check (exit(0) program)
   ke_reset()
   ke_load_u64(0, 0)
   ke_load_u64(8, 93)
@@ -563,11 +563,11 @@ fn jt_run_all()
   if elf_ok == 1
     passed = passed + 1
   else
-    print("FAIL kutup_elf W^X")
+    print("FAIL jytron_elf W^X")
     failed = failed + 1
   end
 
-  # 17. kutup_arm64_sdot NEON/Crypto 16/16 SHA-256 exact vs native/jyasm.h
+  # 17. jytron_arm64_sdot NEON/Crypto 16/16 SHA-256 exact vs native/jyasm.h
   sh_init()
   jt_sh_u32(jas_dup_4s_w(0, 1))
   jt_sh_u32(jas_sdot_4s(2, 3, 4))
@@ -589,11 +589,11 @@ fn jt_run_all()
   if str_eq(sh_hex, 0, 64, "63af6a62f26893adf36f518118c978d57189a8c0d6f04e0aae7a7c09cb666691") == 1
     passed = passed + 1
   else
-    print("FAIL kutup_arm64_sdot")
+    print("FAIL jytron_arm64_sdot")
     failed = failed + 1
   end
 
-  # 18. kutup_types symmetric s4/s8 pack/unpack
+  # 18. jytron_types symmetric s4/s8 pack/unpack
   pk = kt_pack_s4x2(0 - 5, 6)
   if kt_is_s4(0 - 8) == 0
     if kt_clamp_s4(99) == 7

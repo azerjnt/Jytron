@@ -1,0 +1,77 @@
+# selfhost/jytron/jytron_types.jy — Pure-Jytron Symmetric s4/s8 & Range Helpers (Phase 5)
+# Mirrors jytron/jytron_types.h (zero C, zero libc).
+
+fn kt_is_s4(v)
+  if v >= (0 - 7)
+    if v <= 7
+      return 1
+    end
+  end
+  return 0
+end
+
+fn kt_clamp_s4(v)
+  if v < (0 - 7)
+    return 0 - 7
+  elif v > 7
+    return 7
+  end
+  return v
+end
+
+fn kt_is_s8(v)
+  if v >= (0 - 127)
+    if v <= 127
+      return 1
+    end
+  end
+  return 0
+end
+
+fn kt_clamp_s8(v)
+  if v < (0 - 127)
+    return 0 - 127
+  elif v > 127
+    return 127
+  end
+  return v
+end
+
+fn kt_sign3(v)
+  if v > 0
+    return 1
+  elif v < 0
+    return 0 - 1
+  end
+  return 0
+end
+
+fn kt_in_range(v, lo, hi)
+  if v >= lo
+    if v <= hi
+      return 1
+    end
+  end
+  return 0
+end
+
+fn kt_pack_s4x2(a, b)
+  # Pack two symmetric s4 values [-7..+7] into one byte (low nibble = a, high nibble = b)
+  return (kt_clamp_s4(a) & 15) | ((kt_clamp_s4(b) & 15) << 4)
+end
+
+fn kt_unpack_s4_lo(byte_v)
+  v = byte_v & 15
+  if v >= 8
+    return v - 16
+  end
+  return v
+end
+
+fn kt_unpack_s4_hi(byte_v)
+  v = (byte_v >> 4) & 15
+  if v >= 8
+    return v - 16
+  end
+  return v
+end
