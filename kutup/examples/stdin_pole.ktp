@@ -1,8 +1,0 @@
-// Kutup v0.2: @in (@0) guvenli okuma + 3 kutuplu yonlendirme.
-x: i64 <- @in
-
-x ?
-  + : "pozitif\n"
-  0 : "notr\n"
-  - : "negatif\n"
--> @out

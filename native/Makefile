@@ -3,33 +3,38 @@ CFLAGS ?= -O2 -std=c11 -Wall -Wextra -Wshadow -Wno-unused-parameter
 LDFLAGS ?= -lm -pthread
 PREFIX ?= $(HOME)/.local
 BINDIR ?= $(PREFIX)/bin
-
 SHAREDIR ?= $(PREFIX)/share/jytron
 
 .PHONY: all install uninstall clean test
 
-all: jytron jytronc
+all: jytron jytronc jytron-jyt
 
 jytron: jytron.c jytronc.h jyasm.h sha256.h jytron_models.h
 	$(CC) $(CFLAGS) -o $@ jytron.c $(LDFLAGS)
 
-jytronc: jytron
-	ln -sf jytron jytronc
+# jytronc is the unified frontend, not a symlink to the legacy .jy compiler.
+jytronc: jytronc_dispatch.c
+	$(CC) -O2 -std=c11 -Wall -Wextra -Wshadow -Werror -o $@ jytronc_dispatch.c
 
-install: jytron
+jytron-jyt: ../jytron/jytron_jyt.c ../jytron/jytron_types.h ../jytron/jytron_seccomp.h ../jytron/jytron_x64_asm.h ../jytron/jytron_x64.h ../jytron/jytron_assets.h ../jytron/jytron_wasm.h ../jytron/jytron_wgsl.h ../jytron/jytron_arm64_ext.h ../jytron/jytron_targets_extra.h jyasm.h sha256.h
+	$(CC) -O2 -std=c11 -Wall -Wextra -Wshadow -Werror -Wno-unused-function -I. -o $@ ../jytron/jytron_jyt.c
+
+install: all
 	install -d "$(DESTDIR)$(BINDIR)" "$(DESTDIR)$(SHAREDIR)/examples" "$(DESTDIR)$(SHAREDIR)/lib"
 	install -m 755 jytron "$(DESTDIR)$(BINDIR)/jytron"
-	ln -sf jytron "$(DESTDIR)$(BINDIR)/jytronc"
+	install -m 755 jytronc "$(DESTDIR)$(BINDIR)/jytronc"
+	install -m 755 jytron-jyt "$(DESTDIR)$(BINDIR)/jytron-jyt"
 	install -m 644 ../examples/jytron_llm.jy "$(DESTDIR)$(SHAREDIR)/examples/jytron_llm.jy"
 	install -m 644 ../lib/*.jy "$(DESTDIR)$(SHAREDIR)/lib/"
 
 uninstall:
-	rm -f "$(DESTDIR)$(BINDIR)/jytron" "$(DESTDIR)$(BINDIR)/jytronc"
+	rm -f "$(DESTDIR)$(BINDIR)/jytron" "$(DESTDIR)$(BINDIR)/jytronc" "$(DESTDIR)$(BINDIR)/jytron-jyt"
 
-test: jytron jytronc
+test: all
 	./jytron --version
 	./jytronc --version
+	./jytron-jyt --version
 	./jytron -c 'print(40 + 2)'
 
 clean:
-	rm -f jytron jytronc
+	rm -f jytron jytronc jytron-jyt

@@ -1,0 +1,271 @@
+# selfhost/models.jy — Pure-Jytron Model Catalog & RAM-Fit Resolver
+# Replaces native/jytron_models.h catalog metadata, alias lookup, filename safety, and RAM fit logic.
+# Zero C, zero Python, zero libc.
+
+# Catalog layout: 12 built-in models (matches native/jytron_models.h JY_MODEL_CATALOG)
+array mdl_bytes[16]
+array mdl_ram_mb[16]
+array mdl_count[2]
+
+fn mdl_init()
+  mdl_count[0] = 12
+  # 0: smollm        -> SmolLM2-135M-Instruct-Q4_0.gguf        (91.9 MB, 256 MB RAM)
+  mdl_bytes[0] = 91893088
+  mdl_ram_mb[0] = 256
+  # 1: smollm:135m   -> SmolLM2-135M-Instruct-Q4_0.gguf        (91.9 MB, 256 MB RAM)
+  mdl_bytes[1] = 91893088
+  mdl_ram_mb[1] = 256
+  # 2: smollm:q2     -> SmolLM2-135M-Instruct-Q2_K.gguf        (88.2 MB, 220 MB RAM)
+  mdl_bytes[2] = 88202080
+  mdl_ram_mb[2] = 220
+  # 3: smollm:q5     -> SmolLM2-135M-Instruct-Q5_K_M.gguf      (112.1 MB, 320 MB RAM)
+  mdl_bytes[3] = 112103776
+  mdl_ram_mb[3] = 320
+  # 4: qwen:0.5b     -> Qwen2.5-0.5B-Instruct-Q4_0.gguf        (353.0 MB, 600 MB RAM)
+  mdl_bytes[4] = 352972352
+  mdl_ram_mb[4] = 600
+  # 5: qwen:0.5b-q4km -> Qwen2.5-0.5B-Instruct-Q4_K_M.gguf     (398.0 MB, 680 MB RAM)
+  mdl_bytes[5] = 398000000
+  mdl_ram_mb[5] = 680
+  # 6: qwen:1.5b     -> Qwen2.5-1.5B-Instruct-Q2_K.gguf        (676.3 MB, 950 MB RAM)
+  mdl_bytes[6] = 676304992
+  mdl_ram_mb[6] = 950
+  # 7: qwen:3b       -> Qwen2.5-3B-Instruct-Q2_K.gguf          (1274.8 MB, 1700 MB RAM)
+  mdl_bytes[7] = 1274756256
+  mdl_ram_mb[7] = 1700
+  # 8: deepseek      -> DeepSeek-R1-Distill-Qwen-1.5B-IQ4_NL   (1067.6 MB, 1450 MB RAM)
+  mdl_bytes[8] = 1067603552
+  mdl_ram_mb[8] = 1450
+  # 9: deepseek:1.5b -> DeepSeek-R1-Distill-Qwen-1.5B-IQ4_NL   (1067.6 MB, 1450 MB RAM)
+  mdl_bytes[9] = 1067603552
+  mdl_ram_mb[9] = 1450
+  # 10: olmoe        -> OLMoE-1B-7B-0924-Instruct-Q2_K.gguf    (2562.8 MB, 1200 MB RAM, MoE stream)
+  mdl_bytes[10] = 2562763584
+  mdl_ram_mb[10] = 1200
+  # 11: olmoe:1b-7b  -> OLMoE-1B-7B-0924-Instruct-Q2_K.gguf    (2562.8 MB, 1200 MB RAM, MoE stream)
+  mdl_bytes[11] = 2562763584
+  mdl_ram_mb[11] = 1200
+  return 0
+end
+
+# Validate safe basename in mdl_q[0..ln-1] (reject empty, '.', '..', '/', '\', control chars)
+fn mdl_safe_name(ln)
+  if ln <= 0
+    return 0
+  end
+  if ln == 1
+    if u8_read(mdl_q, 0) == 46
+      return 0
+    end
+  end
+  if ln == 2
+    if u8_read(mdl_q, 0) == 46
+      if u8_read(mdl_q, 1) == 46
+        return 0
+      end
+    end
+  end
+  i = 0
+  while i < ln
+    c = u8_read(mdl_q, i)
+    if c == 47
+      return 0
+    elif c == 92
+      return 0
+    elif c < 32
+      return 0
+    elif c == 127
+      return 0
+    end
+    if c == 46
+      if (i + 1) < ln
+        if u8_read(mdl_q, i + 1) == 46
+          return 0
+        end
+      end
+    end
+    i = i + 1
+  end
+  return 1
+end
+
+fn mdl_is_hex64(ln)
+  if ln != 64
+    return 0
+  end
+  i = 0
+  while i < 64
+    c = u8_read(mdl_q, i)
+    ok = 0
+    if c >= 48
+      if c <= 57
+        ok = 1
+      end
+    end
+    if c >= 97
+      if c <= 102
+        ok = 1
+      end
+    end
+    if c >= 65
+      if c <= 70
+        ok = 1
+      end
+    end
+    if ok == 0
+      return 0
+    end
+    i = i + 1
+  end
+  return 1
+end
+
+# Resolve alias in mdl_q[0..ln-1] -> catalog index [0..11], or -1 if unknown
+pack8 mdl_q[256]
+pack8 mdl_repo[256]
+pack8 mdl_file[256]
+array mdl_last[2]
+
+fn mdl_find_alias(ln)
+  if str_eq(mdl_q, 0, ln, "smollm") == 1
+    return 0
+  elif str_eq(mdl_q, 0, ln, "smollm:135m") == 1
+    return 1
+  elif str_eq(mdl_q, 0, ln, "smollm:q2") == 1
+    return 2
+  elif str_eq(mdl_q, 0, ln, "smollm:q5") == 1
+    return 3
+  elif str_eq(mdl_q, 0, ln, "qwen:0.5b") == 1
+    return 4
+  elif str_eq(mdl_q, 0, ln, "qwen:0.5b-q4km") == 1
+    return 5
+  elif str_eq(mdl_q, 0, ln, "qwen:1.5b") == 1
+    return 6
+  elif str_eq(mdl_q, 0, ln, "qwen:3b") == 1
+    return 7
+  elif str_eq(mdl_q, 0, ln, "deepseek") == 1
+    return 8
+  elif str_eq(mdl_q, 0, ln, "deepseek:1.5b") == 1
+    return 9
+  elif str_eq(mdl_q, 0, ln, "olmoe") == 1
+    return 10
+  elif str_eq(mdl_q, 0, ln, "olmoe:1b-7b") == 1
+    return 11
+  end
+  return 0 - 1
+end
+
+# Case-insensitive alias lookup for the native model manager interface.
+# The input buffer is normalized in place; callers that need the original
+# spelling keep it in their own buffer.
+fn mdl_find_alias_ci(ln)
+  if ln <= 0
+    return 0 - 1
+  end
+  if ln > 256
+    return 0 - 1
+  end
+  i = 0
+  while i < ln
+    c = u8_read(mdl_q, i)
+    if c >= 65
+      if c <= 90
+        c = c + 32
+        u8_write(mdl_q, i, c)
+      end
+    end
+    i = i + 1
+  end
+  return mdl_find_alias(ln)
+end
+
+# Copy a catalog entry into the shared repository/filename buffers.
+# mdl_last[0] and mdl_last[1] are their exact byte lengths.
+fn mdl_get_catalog(idx)
+  mdl_last[0] = 0
+  mdl_last[1] = 0
+  if idx == 0
+    mdl_last[0] = str_put(mdl_repo, 0, "bartowski/SmolLM2-135M-Instruct-GGUF")
+    mdl_last[1] = str_put(mdl_file, 0, "SmolLM2-135M-Instruct-Q4_0.gguf")
+  elif idx == 1
+    mdl_last[0] = str_put(mdl_repo, 0, "bartowski/SmolLM2-135M-Instruct-GGUF")
+    mdl_last[1] = str_put(mdl_file, 0, "SmolLM2-135M-Instruct-Q4_0.gguf")
+  elif idx == 2
+    mdl_last[0] = str_put(mdl_repo, 0, "bartowski/SmolLM2-135M-Instruct-GGUF")
+    mdl_last[1] = str_put(mdl_file, 0, "SmolLM2-135M-Instruct-Q2_K.gguf")
+  elif idx == 3
+    mdl_last[0] = str_put(mdl_repo, 0, "bartowski/SmolLM2-135M-Instruct-GGUF")
+    mdl_last[1] = str_put(mdl_file, 0, "SmolLM2-135M-Instruct-Q5_K_M.gguf")
+  elif idx == 4
+    mdl_last[0] = str_put(mdl_repo, 0, "bartowski/Qwen2.5-0.5B-Instruct-GGUF")
+    mdl_last[1] = str_put(mdl_file, 0, "Qwen2.5-0.5B-Instruct-Q4_0.gguf")
+  elif idx == 5
+    mdl_last[0] = str_put(mdl_repo, 0, "bartowski/Qwen2.5-0.5B-Instruct-GGUF")
+    mdl_last[1] = str_put(mdl_file, 0, "Qwen2.5-0.5B-Instruct-Q4_K_M.gguf")
+  elif idx == 6
+    mdl_last[0] = str_put(mdl_repo, 0, "bartowski/Qwen2.5-1.5B-Instruct-GGUF")
+    mdl_last[1] = str_put(mdl_file, 0, "Qwen2.5-1.5B-Instruct-Q2_K.gguf")
+  elif idx == 7
+    mdl_last[0] = str_put(mdl_repo, 0, "bartowski/Qwen2.5-3B-Instruct-GGUF")
+    mdl_last[1] = str_put(mdl_file, 0, "Qwen2.5-3B-Instruct-Q2_K.gguf")
+  elif idx == 8
+    mdl_last[0] = str_put(mdl_repo, 0, "bartowski/DeepSeek-R1-Distill-Qwen-1.5B-GGUF")
+    mdl_last[1] = str_put(mdl_file, 0, "DeepSeek-R1-Distill-Qwen-1.5B-IQ4_NL.gguf")
+  elif idx == 9
+    mdl_last[0] = str_put(mdl_repo, 0, "bartowski/DeepSeek-R1-Distill-Qwen-1.5B-GGUF")
+    mdl_last[1] = str_put(mdl_file, 0, "DeepSeek-R1-Distill-Qwen-1.5B-IQ4_NL.gguf")
+  elif idx == 10
+    mdl_last[0] = str_put(mdl_repo, 0, "bartowski/OLMoE-1B-7B-0924-Instruct-GGUF")
+    mdl_last[1] = str_put(mdl_file, 0, "OLMoE-1B-7B-0924-Instruct-Q2_K.gguf")
+  elif idx == 11
+    mdl_last[0] = str_put(mdl_repo, 0, "bartowski/OLMoE-1B-7B-0924-Instruct-GGUF")
+    mdl_last[1] = str_put(mdl_file, 0, "OLMoE-1B-7B-0924-Instruct-Q2_K.gguf")
+  else
+    return 0 - 1
+  end
+  return 0
+end
+
+fn mdl_print_catalog(avail_mb)
+  mdl_init()
+  print("alias            size_MB  min_RAM_MB  fit")
+  print("-----------------------------------------")
+  i = 0
+  while i < mdl_count[0]
+    sz_mb = mdl_bytes[i] / 1048576
+    fit = 0
+    if avail_mb >= mdl_ram_mb[i]
+      fit = 1
+    end
+    if i == 0
+      print("smollm")
+    elif i == 1
+      print("smollm:135m")
+    elif i == 2
+      print("smollm:q2")
+    elif i == 3
+      print("smollm:q5")
+    elif i == 4
+      print("qwen:0.5b")
+    elif i == 5
+      print("qwen:0.5b-q4km")
+    elif i == 6
+      print("qwen:1.5b")
+    elif i == 7
+      print("qwen:3b")
+    elif i == 8
+      print("deepseek")
+    elif i == 9
+      print("deepseek:1.5b")
+    elif i == 10
+      print("olmoe")
+    elif i == 11
+      print("olmoe:1b-7b")
+    end
+    print(sz_mb)
+    print(mdl_ram_mb[i])
+    print(fit)
+    i = i + 1
+  end
+  return 0
+end

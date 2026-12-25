@@ -1,0 +1,228 @@
+# selfhost/sha256.jy — Pure-Jytron FIPS 180-4 SHA-256 (replaces native/sha256.h)
+# Zero C, zero Python, zero libc.
+
+array sh_k[64]
+array sh_state[8]
+array sh_m[64]
+pack8 sh_data[64]
+pack8 sh_dig[64]
+pack8 sh_hex[128]
+array sh_meta[2]
+# sh_meta[0] = datalen, sh_meta[1] = bitlen
+
+fn sh_init_k()
+  sh_k[0] = 0x428a2f98
+  sh_k[1] = 0x71374491
+  sh_k[2] = 0xb5c0fbcf
+  sh_k[3] = 0xe9b5dba5
+  sh_k[4] = 0x3956c25b
+  sh_k[5] = 0x59f111f1
+  sh_k[6] = 0x923f82a4
+  sh_k[7] = 0xab1c5ed5
+  sh_k[8] = 0xd807aa98
+  sh_k[9] = 0x12835b01
+  sh_k[10] = 0x243185be
+  sh_k[11] = 0x550c7dc3
+  sh_k[12] = 0x72be5d74
+  sh_k[13] = 0x80deb1fe
+  sh_k[14] = 0x9bdc06a7
+  sh_k[15] = 0xc19bf174
+  sh_k[16] = 0xe49b69c1
+  sh_k[17] = 0xefbe4786
+  sh_k[18] = 0x0fc19dc6
+  sh_k[19] = 0x240ca1cc
+  sh_k[20] = 0x2de92c6f
+  sh_k[21] = 0x4a7484aa
+  sh_k[22] = 0x5cb0a9dc
+  sh_k[23] = 0x76f988da
+  sh_k[24] = 0x983e5152
+  sh_k[25] = 0xa831c66d
+  sh_k[26] = 0xb00327c8
+  sh_k[27] = 0xbf597fc7
+  sh_k[28] = 0xc6e00bf3
+  sh_k[29] = 0xd5a79147
+  sh_k[30] = 0x06ca6351
+  sh_k[31] = 0x14292967
+  sh_k[32] = 0x27b70a85
+  sh_k[33] = 0x2e1b2138
+  sh_k[34] = 0x4d2c6dfc
+  sh_k[35] = 0x53380d13
+  sh_k[36] = 0x650a7354
+  sh_k[37] = 0x766a0abb
+  sh_k[38] = 0x81c2c92e
+  sh_k[39] = 0x92722c85
+  sh_k[40] = 0xa2bfe8a1
+  sh_k[41] = 0xa81a664b
+  sh_k[42] = 0xc24b8b70
+  sh_k[43] = 0xc76c51a3
+  sh_k[44] = 0xd192e819
+  sh_k[45] = 0xd6990624
+  sh_k[46] = 0xf40e3585
+  sh_k[47] = 0x106aa070
+  sh_k[48] = 0x19a4c116
+  sh_k[49] = 0x1e376c08
+  sh_k[50] = 0x2748774c
+  sh_k[51] = 0x34b0bcb5
+  sh_k[52] = 0x391c0cb3
+  sh_k[53] = 0x4ed8aa4a
+  sh_k[54] = 0x5b9cca4f
+  sh_k[55] = 0x682e6ff3
+  sh_k[56] = 0x748f82ee
+  sh_k[57] = 0x78a5636f
+  sh_k[58] = 0x84c87814
+  sh_k[59] = 0x8cc70208
+  sh_k[60] = 0x90befffa
+  sh_k[61] = 0xa4506ceb
+  sh_k[62] = 0xbef9a3f7
+  sh_k[63] = 0xc67178f2
+  return 0
+end
+
+fn sh_rotr32(x, n)
+  u = x & 0xFFFFFFFF
+  return ((u >> n) | (u << (32 - n))) & 0xFFFFFFFF
+end
+
+fn sh_transform()
+  i = 0
+  while i < 16
+    b0 = u8_read(sh_data, i * 4)
+    b1 = u8_read(sh_data, i * 4 + 1)
+    b2 = u8_read(sh_data, i * 4 + 2)
+    b3 = u8_read(sh_data, i * 4 + 3)
+    sh_m[i] = ((b0 << 24) | (b1 << 16) | (b2 << 8) | b3) & 0xFFFFFFFF
+    i = i + 1
+  end
+  i = 16
+  while i < 64
+    x15 = sh_m[i - 15]
+    x2 = sh_m[i - 2]
+    s0 = sh_rotr32(x15, 7) ^ sh_rotr32(x15, 18) ^ (x15 >> 3)
+    s1 = sh_rotr32(x2, 17) ^ sh_rotr32(x2, 19) ^ (x2 >> 10)
+    sh_m[i] = (sh_m[i - 16] + s0 + sh_m[i - 7] + s1) & 0xFFFFFFFF
+    i = i + 1
+  end
+  a = sh_state[0]
+  b = sh_state[1]
+  c = sh_state[2]
+  dd = sh_state[3]
+  e = sh_state[4]
+  f = sh_state[5]
+  g = sh_state[6]
+  h = sh_state[7]
+  i = 0
+  while i < 64
+    s1 = sh_rotr32(e, 6) ^ sh_rotr32(e, 11) ^ sh_rotr32(e, 25)
+    ne = e ^ 0xFFFFFFFF
+    ch = (e & f) ^ (ne & g)
+    t1 = (h + s1 + ch + sh_k[i] + sh_m[i]) & 0xFFFFFFFF
+    s0 = sh_rotr32(a, 2) ^ sh_rotr32(a, 13) ^ sh_rotr32(a, 22)
+    maj = (a & b) ^ (a & c) ^ (b & c)
+    t2 = (s0 + maj) & 0xFFFFFFFF
+    h = g
+    g = f
+    f = e
+    e = (dd + t1) & 0xFFFFFFFF
+    dd = c
+    c = b
+    b = a
+    a = (t1 + t2) & 0xFFFFFFFF
+    i = i + 1
+  end
+  sh_state[0] = (sh_state[0] + a) & 0xFFFFFFFF
+  sh_state[1] = (sh_state[1] + b) & 0xFFFFFFFF
+  sh_state[2] = (sh_state[2] + c) & 0xFFFFFFFF
+  sh_state[3] = (sh_state[3] + dd) & 0xFFFFFFFF
+  sh_state[4] = (sh_state[4] + e) & 0xFFFFFFFF
+  sh_state[5] = (sh_state[5] + f) & 0xFFFFFFFF
+  sh_state[6] = (sh_state[6] + g) & 0xFFFFFFFF
+  sh_state[7] = (sh_state[7] + h) & 0xFFFFFFFF
+  return 0
+end
+
+fn sh_init()
+  sh_init_k()
+  sh_meta[0] = 0
+  sh_meta[1] = 0
+  sh_state[0] = 0x6a09e667
+  sh_state[1] = 0xbb67ae85
+  sh_state[2] = 0x3c6ef372
+  sh_state[3] = 0xa54ff53a
+  sh_state[4] = 0x510e527f
+  sh_state[5] = 0x9b05688c
+  sh_state[6] = 0x1f83d9ab
+  sh_state[7] = 0x5be0cd19
+  return 0
+end
+
+fn sh_update_byte(bv)
+  dl = sh_meta[0]
+  u8_write(sh_data, dl, bv & 0xFF)
+  dl = dl + 1
+  if dl == 64
+    sh_transform()
+    sh_meta[1] = sh_meta[1] + 512
+    dl = 0
+  end
+  sh_meta[0] = dl
+  return 0
+end
+
+fn sh_final()
+  dl = sh_meta[0]
+  i = dl
+  u8_write(sh_data, i, 0x80)
+  i = i + 1
+  if dl < 56
+    while i < 56
+      u8_write(sh_data, i, 0)
+      i = i + 1
+    end
+  else
+    while i < 64
+      u8_write(sh_data, i, 0)
+      i = i + 1
+    end
+    sh_transform()
+    i = 0
+    while i < 56
+      u8_write(sh_data, i, 0)
+      i = i + 1
+    end
+  end
+  bl = sh_meta[1] + dl * 8
+  j = 0
+  while j < 8
+    u8_write(sh_data, 63 - j, (bl >> (j * 8)) & 0xFF)
+    j = j + 1
+  end
+  sh_transform()
+  j = 0
+  while j < 4
+    k = 0
+    while k < 8
+      u8_write(sh_dig, k * 4 + j, (sh_state[k] >> (24 - j * 8)) & 0xFF)
+      k = k + 1
+    end
+    j = j + 1
+  end
+  i = 0
+  while i < 32
+    bv = u8_read(sh_dig, i)
+    hi = (bv >> 4) & 15
+    lo = bv & 15
+    hc = 48 + hi
+    if hi >= 10
+      hc = 87 + hi
+    end
+    lc = 48 + lo
+    if lo >= 10
+      lc = 87 + lo
+    end
+    u8_write(sh_hex, i * 2, hc)
+    u8_write(sh_hex, i * 2 + 1, lc)
+    i = i + 1
+  end
+  u8_write(sh_hex, 64, 0)
+  return 0
+end

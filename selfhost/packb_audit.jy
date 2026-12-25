@@ -1,0 +1,106 @@
+# selfhost/packb_audit.jy — Pure-Jytron Phase 7 File Classifier (zero Python, zero shell, zero C)
+# Classifies path passed via argv[1]:
+#   1 = pure Jytron (.jy/.jyt/.ktp)
+#   2 = backup/archive (.bak/.bakN)
+#   3 = external C/H (.c/.h)
+#   4 = external Python/Shell (.py/.sh)
+#   0 = other
+
+pack8 pa_buf[4096]
+
+fn pa_is_digit(c)
+  if c >= 48
+    if c <= 57
+      return 1
+    end
+  end
+  return 0
+end
+
+fn pa_classify(ln)
+  # Check .bak or .bak<digits>
+  i = ln - 1
+  while i >= 0
+    if pa_is_digit(u8_read(pa_buf, i)) == 1
+      i = i - 1
+    else
+      if i >= 3
+        if u8_read(pa_buf, i - 3) == 46
+          if u8_read(pa_buf, i - 2) == 98
+            if u8_read(pa_buf, i - 1) == 97
+              if u8_read(pa_buf, i) == 107
+                return 2
+              end
+            end
+          end
+        end
+      end
+      i = 0 - 1
+    end
+  end
+  # .jy
+  if ln >= 3
+    if u8_read(pa_buf, ln - 3) == 46
+      if u8_read(pa_buf, ln - 2) == 106
+        if u8_read(pa_buf, ln - 1) == 121
+          return 1
+        end
+      end
+    end
+  end
+  # .jyt / .ktp
+  if ln >= 4
+    if u8_read(pa_buf, ln - 4) == 46
+      c1 = u8_read(pa_buf, ln - 3)
+      c2 = u8_read(pa_buf, ln - 2)
+      c3 = u8_read(pa_buf, ln - 1)
+      if c1 == 106
+        if c2 == 121
+          if c3 == 116
+            return 1
+          end
+        end
+      elif c1 == 107
+        if c2 == 116
+          if c3 == 112
+            return 1
+          end
+        end
+      end
+    end
+  end
+  # .c / .h
+  if ln >= 2
+    if u8_read(pa_buf, ln - 2) == 46
+      c = u8_read(pa_buf, ln - 1)
+      if c == 99
+        return 3
+      elif c == 104
+        return 3
+      end
+    end
+  end
+  # .py / .sh
+  if ln >= 3
+    if u8_read(pa_buf, ln - 3) == 46
+      c1 = u8_read(pa_buf, ln - 2)
+      c2 = u8_read(pa_buf, ln - 1)
+      if c1 == 112
+        if c2 == 121
+          return 4
+        end
+      elif c1 == 115
+        if c2 == 104
+          return 4
+        end
+      end
+    end
+  end
+  return 0
+end
+
+na = argc()
+if na >= 2
+  al = argv(pa_buf, 1)
+  print(pa_classify(al))
+end

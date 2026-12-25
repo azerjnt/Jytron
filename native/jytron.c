@@ -30,6 +30,7 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include "jy_iq3_tables.h"
@@ -45,7 +46,7 @@
 
 #include "sha256.h"
 
-#define JYTRON_VERSION "2.3.0"
+#define JYTRON_VERSION "2.4.0"
 
 static int g_prog_argc = 0;
 static int g_cpu_spin_budget = 64;
@@ -958,6 +959,8 @@ static const TrSpec TR_EXPRS[] = {
     {"argv",       0, 1, 1},
     {"read_file",  0, 2, 2},
     {"write_file", 0, 2, 2},
+    {"execve",     0, 2, 2},
+    {"spawn",      0, 2, 2},
     {"buf_eq",       0, 2, 3},
     {"f64_bits",     0, 0, 1},
     {"bits_f64",     0, 0, 1},
@@ -1474,6 +1477,14 @@ static void p_atom(Parser *ps) {
                 } else {
                     int n = p_args(ps, ")");
                     if (ps->failed) return;
+                    int expected_arity = -1;
+                    if (strcmp(t.text, "sum") == 0 || strcmp(t.text, "len") == 0 ||
+                        strcmp(t.text, "int") == 0 || strcmp(t.text, "float") == 0) expected_arity = 1;
+                    else if (strcmp(t.text, "dot") == 0) expected_arity = 2;
+                    if (expected_arity >= 0 && n != expected_arity) {
+                        p_err(ps, "built-in '%s' expects %d arguments, got %d", t.text, expected_arity, n);
+                        return;
+                    }
                     Instr ins = {0};
                     ins.op = OP_CALL;
                     ins.s0 = xstrdup(t.text);
@@ -1809,14 +1820,6 @@ static bool parse_statement(Parser *ps) {
         push_block(pr, fb);
     } else if (p_is_id(t, "return")) {
         p_next(ps);
-        bool in_fn = false;
-        for (size_t i = 0; i < pr->block_len; i++) {
-            if (pr->blocks[i].kind == BLK_FN) in_fn = true;
-        }
-        if (!in_fn) {
-            p_err(ps, "return is only valid inside a function");
-            return false;
-        }
         if (p_peek(ps, 0).kind == TOK_END) {
             p_err(ps, "return: expected expression");
             return false;
@@ -2177,6 +2180,7 @@ typedef struct {
     Env *cur_env;
     Frame *frames;
     size_t fr_len, fr_cap;
+    int exit_status; /* top-level return <status> */
     ArrayBuf *arrs;
     size_t arr_len, arr_cap;
     int quality; /* 1 = lossless (default), 0 = fast */
@@ -2286,6 +2290,81 @@ static void write_all_file(const char *path, const uint8_t *src, size_t n_bytes)
         die(2, "write error: %s", path);
     }
     if (fclose(f) != 0) die(2, "close error: %s", path);
+}
+
+/* execve(path_buf, argv_buf, path_len, argv_len).  argv_buf contains
+ * NUL-terminated argument strings, with no extra terminator required.  The
+ * environment is inherited, matching execv and the AOT initial-stack envp. */
+static int64_t vm_execve_buffers(ArrayBuf *pbuf, ArrayBuf *abuf, int64_t plen, int64_t alen) {
+    if (pbuf->kind != ARR_PAK8 || abuf->kind != ARR_PAK8) die(2, "execve: expected pack8 buffers");
+    if (plen < 0 || plen > 4095 || (size_t)plen > pbuf->nbytes ||
+        alen <= 0 || alen > 4095 || (size_t)alen > abuf->nbytes) die(2, "execve: out of bounds");
+    char path[4096];
+    memcpy(path, pbuf->data, (size_t)plen);
+    path[plen] = '\0';
+    /* Empty arguments are valid, so the worst case is one argument per byte. */
+    char **args = xcalloc((size_t)alen + 1, sizeof(char *));
+    size_t count = 0, pos = 0;
+    while (pos < (size_t)alen) {
+        size_t start = pos;
+        while (pos < (size_t)alen && ((uint8_t *)abuf->data)[pos] != 0) pos++;
+        if (pos >= (size_t)alen) {
+            free(args);
+            die(2, "execve: unterminated argument buffer");
+        }
+        args[count++] = (char *)abuf->data + start;
+        pos++;
+    }
+    args[count] = NULL;
+    execv(path, args);
+    int err = errno;
+    free(args);
+    return -(int64_t)err;
+}
+
+/* Spawn a child and wait for it, returning its exit status.  Unlike
+ * vm_execve_buffers, this never replaces the caller and is therefore suitable
+ * for download/run commands which must verify or use the child's result. */
+static int64_t vm_spawn_buffers(ArrayBuf *pbuf, ArrayBuf *abuf, int64_t plen, int64_t alen) {
+    if (pbuf->kind != ARR_PAK8 || abuf->kind != ARR_PAK8) die(2, "spawn: expected pack8 buffers");
+    if (plen < 0 || plen > 4095 || (size_t)plen > pbuf->nbytes ||
+        alen <= 0 || alen > 4095 || (size_t)alen > abuf->nbytes) die(2, "spawn: out of bounds");
+    char path[4096];
+    memcpy(path, pbuf->data, (size_t)plen);
+    path[plen] = '\0';
+    char **args = xcalloc((size_t)alen + 1, sizeof(char *));
+    size_t count = 0, pos = 0;
+    while (pos < (size_t)alen) {
+        size_t start = pos;
+        while (pos < (size_t)alen && ((uint8_t *)abuf->data)[pos] != 0) pos++;
+        if (pos >= (size_t)alen) {
+            free(args);
+            die(2, "spawn: unterminated argument buffer");
+        }
+        args[count++] = (char *)abuf->data + start;
+        pos++;
+    }
+    args[count] = NULL;
+    pid_t pid = fork();
+    if (pid < 0) {
+        int err = errno;
+        free(args);
+        return -(int64_t)err;
+    }
+    if (pid == 0) {
+        execv(path, args);
+        _exit(127);
+    }
+    free(args);
+    int status = 0;
+    pid_t got;
+    do {
+        got = waitpid(pid, &status, 0);
+    } while (got < 0 && errno == EINTR);
+    if (got < 0) return -(int64_t)errno;
+    if (WIFEXITED(status)) return (int64_t)WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return (int64_t)(128 + WTERMSIG(status));
+    return -1;
 }
 
 /* ---------------- Numeric / AI Kernels ---------------- */
@@ -3182,7 +3261,13 @@ static void vm_run_from(VM *vm, size_t start_pc) {
                 break;
             }
             case OP_RET: {
-                if (vm->fr_len == 0) die(2, "call stack underflow");
+                if (vm->fr_len == 0) {
+                    Val status = vm_pop(vm);
+                    vm->exit_status = (int)(val_as_i64(status) & 255);
+                    val_release(status);
+                    vm->pc = pr->code_len;
+                    break;
+                }
                 Frame *fr = &vm->frames[--vm->fr_len];
                 vm->pc = fr->pc;
                 env_free(&fr->env);
@@ -3704,6 +3789,14 @@ static void vm_run_from(VM *vm, size_t start_pc) {
                     close(fd);
                     vm_push(vm, val_int(total));
                 wf_done:;
+                } else if (strcmp(op, "execve") == 0) {
+                    ArrayBuf *pbuf = vm_req_arr(vm, ins->names[0], ARR_PAK8, "execve");
+                    ArrayBuf *abuf = vm_req_arr(vm, ins->names[1], ARR_PAK8, "execve");
+                    vm_push(vm, val_int(vm_execve_buffers(pbuf, abuf, vals[0], vals[1])));
+                } else if (strcmp(op, "spawn") == 0) {
+                    ArrayBuf *pbuf = vm_req_arr(vm, ins->names[0], ARR_PAK8, "spawn");
+                    ArrayBuf *abuf = vm_req_arr(vm, ins->names[1], ARR_PAK8, "spawn");
+                    vm_push(vm, val_int(vm_spawn_buffers(pbuf, abuf, vals[0], vals[1])));
                 } else if (strcmp(op, "buf_eq") == 0) {
                     ArrayBuf *a = vm_req_arr(vm, ins->names[0], ARR_PAK8, "buf_eq");
                     ArrayBuf *b = vm_req_arr(vm, ins->names[1], ARR_PAK8, "buf_eq");
@@ -5713,10 +5806,11 @@ static int run_one_test_file(const char *path) {
     }
     VM vm; vm_init(&vm, &pr);
     vm_run_from(&vm, 0);
+    int rc = vm.exit_status;
     vm_free(&vm);
     prog_free(&pr);
-    printf("PASS %s\n", path);
-    return 0;
+    if (rc == 0) printf("PASS %s\n", path);
+    return rc == 0 ? 0 : 1;
 }
 
 static int run_test_cli(int argc, char **argv) {
@@ -5867,7 +5961,8 @@ int main(int argc, char **argv) {
         fprintf(stderr, "{\"wall_ms\":%.3f,\"max_rss_kb\":%ld,\"bytecode_ops\":%zu,\"funcs\":%zu}\n",
                 ms, ru.ru_maxrss, pr.code_len, pr.func_len);
     }
+    int rc = vm.exit_status;
     vm_free(&vm);
     prog_free(&pr);
-    return 0;
+    return rc;
 }

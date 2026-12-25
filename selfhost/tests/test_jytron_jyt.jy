@@ -1,0 +1,277 @@
+# selfhost/tests/test_jytron_jyt.jy — Pure-Jytron Jytron v1 compiler end-to-end test
+include "../jytron/jytron_jyt.jy"
+
+ok = 1
+
+# 1. Valid compile: hello string + cap @out 16B
+str_put(kl_src, 0, "[cap: @out 16B, arena 0B, ops 16]\n\"hello world\\n\" -> @out\n")
+str_put(ke_path, 0, "/tmp/tk_hello.elf")
+sz = kc_compile(58, 17)
+if sz != 4108
+  print("FAIL tk hello size")
+  print(sz)
+  ok = 0
+end
+
+# 2. Reject symmetric s4 = -8 (err_code 2)
+str_put(kl_src, 0, "x: s4 = -8\n")
+if kc_compile(11, 17) >= 0
+  print("FAIL tk s4=-8 accepted")
+  ok = 0
+elif kc_st[25] != 2
+  print("FAIL tk s4=-8 code")
+  ok = 0
+end
+
+# 3. Reject immutable binding write (err_code 3)
+str_put(kl_src, 0, "x: i64 = 5\nx + 1 -> x\n")
+if kc_compile(22, 17) >= 0
+  print("FAIL tk immut accepted")
+  ok = 0
+elif kc_st[25] != 3
+  print("FAIL tk immut code")
+  ok = 0
+end
+
+# 4. Reject @out cap exceeded (err_code 4)
+str_put(kl_src, 0, "[cap: @out 4B]\n\"hello\" -> @out\n")
+if kc_compile(31, 17) >= 0
+  print("FAIL tk cap accepted")
+  ok = 0
+elif kc_st[25] != 4
+  print("FAIL tk cap code")
+  ok = 0
+end
+
+# 5. Reject rule lo > hi (err_code 1)
+str_put(kl_src, 0, "rule f(n: 10..5) -> i64\n  n\n")
+if kc_compile(28, 17) >= 0
+  print("FAIL tk bad rule accepted")
+  ok = 0
+elif kc_st[25] != 1
+  print("FAIL tk bad rule code")
+  ok = 0
+end
+
+# 6. Verify recursive rule + branchless match compile cleanly
+str_put(kl_src, 0, "rule fact(n: 0..20) -> i64\n  n - 1 ?\n    - : 1\n    0 : 1\n    + : n * fact(n - 1)\nfact(6) -> @1\n")
+str_put(ke_path, 0, "/tmp/tk_fact.elf")
+fsz = kc_compile(95, 16)
+if fsz <= 0
+  print("FAIL tk fact compile")
+  print(kc_st[25])
+  ok = 0
+end
+
+# 7. Reject s4[N] containing -8 (err_code 2)
+str_put(kl_src, 0, "w: s4[4] = [1, -8, 2, 3]\n")
+if kc_compile(25, 16) >= 0
+  print("FAIL tk s4 vec -8 accepted")
+  ok = 0
+elif kc_st[25] != 2
+  print("FAIL tk s4 vec -8 code")
+  ok = 0
+end
+
+# 8. Valid s4[4] dot product + postfix 3-pole channel match
+str_put(kl_src, 0, "a: s4[4] = [1, -2, 3, -4]\nb: s4[4] = [2, 1, -1, -2]\ns = (a * b) -> sum\ns -> @1\n")
+str_put(ke_path, 0, "/tmp/tk_dot.elf")
+dsz = kc_compile(79, 15)
+if dsz <= 0
+  print("FAIL tk dot compile")
+  print(kc_st[25])
+  ok = 0
+end
+
+# 9. Valid @in stdin + postfix 3-pole match
+str_put(kl_src, 0, "x: i64 <- @in\nx ?\n  + : \"p\\n\"\n  0 : \"z\\n\"\n  - : \"n\\n\"\n-> @out\n")
+str_put(ke_path, 0, "/tmp/tk_stdin.elf")
+ssz = kc_compile(62, 17)
+if ssz <= 0
+  print("FAIL tk stdin compile")
+  print(kc_st[25])
+  ok = 0
+end
+
+# 10. Reject output to @in (err_code 1)
+str_put(kl_src, 0, "\"hi\" -> @in\n")
+if kc_compile(12, 17) >= 0
+  print("FAIL tk str->@in accepted")
+  ok = 0
+elif kc_st[25] != 1
+  print("FAIL tk str->@in code")
+  ok = 0
+end
+
+# 11. Reject read from @out (err_code 1)
+str_put(kl_src, 0, "x: i64 <- @out\n")
+if kc_compile(15, 17) >= 0
+  print("FAIL tk read @out accepted")
+  ok = 0
+elif kc_st[25] != 1
+  print("FAIL tk read @out code")
+  ok = 0
+end
+
+# 12. Valid s4 <- @in compile
+str_put(kl_src, 0, "x: s4 <- @in\nx -> @out\n")
+str_put(ke_path, 0, "/tmp/tk_s4_in.elf")
+s4sz = kc_compile(23, 17)
+if s4sz <= 0
+  print("FAIL tk s4<-@in compile")
+  print(kc_st[25])
+  ok = 0
+end
+
+# 13. Valid f64 math + print
+n = str_put(kl_src, 0, "[cap: @1 64B]\nx: f64 = 1.5\ny: f64 = x * 2.0 + 0.25\ny -> @1\n")
+pn = str_put(ke_path, 0, "/tmp/tk_f64.elf")
+if kc_compile(n, pn) <= 0
+  print("FAIL tk f64 compile")
+  print(kc_st[25])
+  ok = 0
+end
+
+# 14. Reject u8 out of range (256 and -1 -> err_code 2)
+n = str_put(kl_src, 0, "x: u8 = 256\n")
+if kc_compile(n, pn) >= 0
+  print("FAIL tk u8=256 accepted")
+  ok = 0
+elif kc_st[25] != 2
+  print("FAIL tk u8=256 code")
+  ok = 0
+end
+n = str_put(kl_src, 0, "x: u8 = -1\n")
+if kc_compile(n, pn) >= 0
+  print("FAIL tk u8=-1 accepted")
+  ok = 0
+elif kc_st[25] != 2
+  print("FAIL tk u8=-1 code")
+  ok = 0
+end
+
+# 15. Valid sandbox + cpu_sec seccomp-bpf allowlist
+n = str_put(kl_src, 0, "[cap: @1 32B, sandbox, cpu_sec 2]\n\"sb\\n\" -> @1\n")
+pn = str_put(ke_path, 0, "/tmp/tk_sb.elf")
+if kc_compile(n, pn) <= 0
+  print("FAIL tk sandbox compile")
+  print(kc_st[25])
+  ok = 0
+end
+
+# 16. Valid math builtins (sin, cos, sqrt, min, max, clamp, abs)
+n = str_put(kl_src, 0, "[cap: @1 64B]\na: f64 = sin(0.5) + cos(0.5) + sqrt(4.0)\nb: i64 = clamp(abs(-9), 0, 5) + min(3, 7) + max(1, 4)\na -> @1\nb -> @1\n")
+pn = str_put(ke_path, 0, "/tmp/tk_math.elf")
+if kc_compile(n, pn) <= 0
+  print("FAIL tk math compile")
+  print(kc_st[25])
+  ok = 0
+end
+
+# 17. Valid bytes[N] + len(b) + file pread
+n = str_put(kl_src, 0, "[cap: @1 64B, file(\"x.bin\")]\nb: bytes[16]\nb.pread(\"x.bin\", 0, 16)\nlen(b) -> @1\nb[0] -> @1\n")
+pn = str_put(ke_path, 0, "/tmp/tk_pread.elf")
+if kc_compile(n, pn) <= 0
+  print("FAIL tk pread compile")
+  print(kc_st[25])
+  ok = 0
+end
+
+# 18. Valid canvas[W,H] PPM + PNG + line + text + MB arena unit
+n = str_put(kl_src, 0, "[cap: out_file(\"t.png\"), arena 1MB]\nimg: canvas[64, 32]\n(0, 0, 10, 20, 30) -> img\nimg.line(0, 0, 63, 31, 255, 255, 0)\nimg.text(4, 4, \"OK\", 255, 255, 255)\nimg -> @file(\"t.png\")\n")
+pn = str_put(ke_path, 0, "/tmp/tk_png.elf")
+if kc_compile(n, pn) <= 0
+  print("FAIL tk png+line+text compile")
+  print(kc_st[25])
+  ok = 0
+end
+
+# 19. Valid canvas PPM output
+n = str_put(kl_src, 0, "[cap: out_file(\"t.ppm\")]\nimg: canvas[8, 8]\n(1, 2, 100, 150, 200) -> img\nimg -> @file(\"t.ppm\")\n")
+pn = str_put(ke_path, 0, "/tmp/tk_ppm.elf")
+if kc_compile(n, pn) <= 0
+  print("FAIL tk ppm compile")
+  print(kc_st[25])
+  ok = 0
+end
+
+# 20. Valid audio[N] WAV output
+n = str_put(kl_src, 0, "[cap: out_file(\"t.wav\")]\nsnd: audio[64]\n0..64 | i ->\n  (i, 1000) -> snd\nsnd -> @file(\"t.wav\")\n")
+pn = str_put(ke_path, 0, "/tmp/tk_wav.elf")
+if kc_compile(n, pn) <= 0
+  print("FAIL tk wav compile")
+  print(kc_st[25])
+  ok = 0
+end
+
+# 21. Valid [cap: gpu] + WGSL target output
+n = str_put(kl_src, 0, "[cap: gpu]\nimg: canvas[32, 32]\n0..32 | y ->\n  0..32 | x ->\n    (x, y, x * 8, y * 8, 128) -> img\n")
+pn = str_put(ke_path, 0, "/tmp/tk_gpu.wgsl")
+if kc_compile_wgsl(n, pn) <= 0
+  print("FAIL tk wgsl compile")
+  print(kc_st[25])
+  ok = 0
+end
+
+# 22. Valid [cap: cpu, pool_min, file] + s4[N] <- file[a..b] + clock_ns()
+n = str_put(kl_src, 0, "[cap: cpu 4, pool_min 16, file(\"w.s4\"), arena 4096B, @1 64B]\nw: s4[8] <- file[0..4]\nstate acc: i64 = 0\nt0 = clock_ns()\n0..4 | r ->\n  s = (w * w) -> sum\n  na = acc + s\n  na -> acc\nt1 = clock_ns()\nacc -> @1\n(t1 - t0) -> @1\n")
+pn = str_put(ke_path, 0, "/tmp/tk_pool.elf")
+if kc_compile(n, pn) <= 0
+  print("FAIL tk pool_bench compile")
+  print(kc_st[25])
+  ok = 0
+end
+
+# 23. Valid HTTP/1.1 serve + sandbox + html_escape + json_escape
+n = str_put(kl_src, 0, "[cap: net(listen: \"127.0.0.1:18080\", max_reqs: 1), sandbox, arena 8192B]\nserve req -> @net\n  GET \"/\" : \"<h1>ok</h1>\" -> @conn(200, \"text/html\")\n  GET \"/h\" : html_escape(\"<x>\") -> @conn(200, \"text/html\")\n  POST \"/j\" : json_escape(\"a\\nb\") -> @conn(200, \"text/plain\")\n  _ : \"404\" -> @conn(404, \"text/plain\")\n")
+pn = str_put(ke_path, 0, "/tmp/tk_http_srv.elf")
+if kc_compile(n, pn) <= 0
+  print("FAIL tk http serve compile")
+  print(kc_st[25])
+  ok = 0
+end
+
+# 24. Valid HTTP/1.1 client buf.http_get
+n = str_put(kl_src, 0, "[cap: @1 64B, net(listen: \"127.0.0.1:18082\"), arena 4KB]\nbuf: bytes[64]\nbuf.http_get(\"127.0.0.1\", 18082, \"/?q=1\")\nbuf[0] -> @1\n")
+pn = str_put(ke_path, 0, "/tmp/tk_http_cli.elf")
+if kc_compile(n, pn) <= 0
+  print("FAIL tk http client compile")
+  print(kc_st[25])
+  ok = 0
+end
+
+# 25. Reject serve without [cap: net]
+n = str_put(kl_src, 0, "serve req -> @net\n  _ : \"no\" -> @conn(404, \"text/plain\")\n")
+if kc_compile(n, pn) >= 0
+  print("FAIL tk serve without net accepted")
+  ok = 0
+end
+
+# 26. Reject [cap: cpu 0]
+n = str_put(kl_src, 0, "[cap: cpu 0]\n\"x\" -> @1\n")
+if kc_compile(n, pn) >= 0
+  print("FAIL tk cpu 0 accepted")
+  ok = 0
+end
+
+# 27. Unlimited max_reqs=0 and implicit built-in 404 without a wildcard
+n = str_put(kl_src, 0, "[cap: net(listen: \"127.0.0.1:18083\", max_reqs: 0), arena 8192B]\nserve req -> @net\n  GET \"/\" : \"ok\" -> @conn(200, \"text/plain\")\n")
+pn = str_put(ke_path, 0, "/tmp/tk_http_unlimited.elf")
+if kc_compile(n, pn) <= 0
+  print("FAIL tk unlimited http compile")
+  print(kc_st[25])
+  ok = 0
+end
+
+# 28. Reject an invalid HTTP client port
+n = str_put(kl_src, 0, "[cap: net(listen: \"127.0.0.1:18082\")]\nbuf: bytes[64]\nbuf.http_get(\"127.0.0.1\", 0, \"/\")\n")
+if kc_compile(n, pn) >= 0
+  print("FAIL tk http port zero accepted")
+  ok = 0
+end
+
+if ok == 1
+  print("TEST JYTRONC ALL PASSED")
+else
+  print("TEST JYTRONC FAILED")
+end

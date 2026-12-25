@@ -1,0 +1,74 @@
+# selfhost/jytron/jytron_math.jy — Pure-Jytron IEEE-754 transcendental math
+# Replaces jytron/jytron_math.h (zero libm, zero C). Uses exact bit-exact double constants.
+
+fn km_pi()
+  return bits_f64(0x400921fb54442d18)
+end
+
+fn km_half_pi()
+  return bits_f64(0x3ff921fb54442d18)
+end
+
+fn km_two_pi()
+  return bits_f64(0x401921fb54442d18)
+end
+
+fn km_inv_pi()
+  return bits_f64(0x3fd45f306dc9c883)
+end
+
+fn km_inv_2pi()
+  return bits_f64(0x3fc45f306dc9c883)
+end
+
+fn km_sqrt(x)
+  if x <= 0.0
+    return 0.0
+  end
+  g = 1.0
+  if x > 1.0
+    g = x
+  end
+  i = 0
+  while i < 64
+    ng = 0.5 * (g + x / g)
+    if ng == g
+      return g
+    end
+    g = ng
+    i = i + 1
+  end
+  return g
+end
+
+fn km_sin(x)
+  pi = bits_f64(0x400921fb54442d18)
+  hpi = bits_f64(0x3ff921fb54442d18)
+  tpi = bits_f64(0x401921fb54442d18)
+  i2p = bits_f64(0x3fc45f306dc9c883)
+  kd = x * i2p
+  k = 0
+  if kd >= 0.0
+    k = int(kd + 0.5)
+  else
+    k = int(kd - 0.5)
+  end
+  r = x - float(k) * tpi
+  if r > hpi
+    r = pi - r
+  elif r < (0.0 - hpi)
+    r = (0.0 - pi) - r
+  end
+  r2 = r * r
+  p = bits_f64(0x3de5d93a5acf26f2)
+  p = p * r2 + bits_f64(0xbe5ae5e68a2ba09f)
+  p = p * r2 + bits_f64(0x3ec71de357b1fe85)
+  p = p * r2 + bits_f64(0xbf2a01a019c161d5)
+  p = p * r2 + bits_f64(0x3f8111111110f8a6)
+  p = p * r2 + bits_f64(0xbfc5555555555549)
+  return r + r * r2 * p
+end
+
+fn km_cos(x)
+  return km_sin(x + bits_f64(0x3ff921fb54442d18))
+end

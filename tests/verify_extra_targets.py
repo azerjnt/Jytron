@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deep structural verifiers for Kutup non-Linux/GPU targets:
+"""Deep structural verifiers for Jytron non-Linux/GPU targets:
   --target macho (arm64-darwin Mach-O 64-bit + __LINKEDIT + LC_CODE_SIGNATURE SHA-256)
   --target win64 (x86_64 PE32+ console executable + KERNEL32.dll IAT/ILT)
   --target spirv (Khronos SPIR-V 1.0 compute shader word stream)
@@ -17,7 +17,7 @@ import subprocess
 import sys
 import tempfile
 
-# Known valid SPIR-V 1.0 opcodes (subset used by Kutup emitter + standard headers)
+# Known valid SPIR-V 1.0 opcodes (subset used by Jytron emitter + standard headers)
 SPIRV_OPCODES = {
     15: "OpEntryPoint", 16: "OpExecutionMode", 17: "OpCapability",
     11: "OpExtInstImport", 14: "OpMemoryModel", 5: "OpName", 6: "OpMemberName",
@@ -246,22 +246,22 @@ def verify_wgsl_text(text: str) -> dict:
 
 
 def main():
-    kc = sys.argv[1] if len(sys.argv) > 1 else os.path.join("kutup", "kutupc_asan")
+    kc = sys.argv[1] if len(sys.argv) > 1 else os.path.join("jytron", "jytron-jyt")
     with tempfile.TemporaryDirectory() as td:
         mp = os.path.join(td, "hello.macho")
-        subprocess.run([kc, "kutup/examples/hello.ktp", "--target", "macho", "-o", mp], check=True)
+        subprocess.run([kc, "jytron/examples/hello.ktp", "--target", "macho", "-o", mp], check=True)
         print("MACHO_STRUCT_OK", verify_macho_bytes(open(mp, "rb").read()))
 
         wp = os.path.join(td, "hello.exe")
-        subprocess.run([kc, "kutup/examples/hello.ktp", "--target", "win64", "-o", wp], check=True)
+        subprocess.run([kc, "jytron/examples/hello.ktp", "--target", "win64", "-o", wp], check=True)
         print("WIN64_STRUCT_OK", verify_win64_bytes(open(wp, "rb").read()))
 
         sp = os.path.join(td, "gpu.spv")
-        subprocess.run([kc, "kutup/examples/gpu_shader.ktp", "--target", "spirv", "-o", sp], check=True)
+        subprocess.run([kc, "jytron/examples/gpu_shader.ktp", "--target", "spirv", "-o", sp], check=True)
         print("SPIRV_STRUCT_OK", verify_spirv_bytes(open(sp, "rb").read()))
 
         gp = os.path.join(td, "gpu.wgsl")
-        subprocess.run([kc, "kutup/examples/gpu_shader.ktp", "--target", "wgsl", "-o", gp], check=True)
+        subprocess.run([kc, "jytron/examples/gpu_shader.ktp", "--target", "wgsl", "-o", gp], check=True)
         print("WGSL_STRUCT_OK", verify_wgsl_text(open(gp, "r", encoding="utf-8").read()))
 
 

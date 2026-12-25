@@ -1,16 +1,16 @@
-"""Thin launcher package for the standalone pure-C11 Jytron binary (zero Python runtime)."""
+"""Thin launchers for the bundled native Jytron toolchain (zero Python runtime)."""
 from __future__ import annotations
 
 import os
 from pathlib import Path
 
-__version__ = "2.3.0"
+__version__ = "2.4.0"
 
 PKG_ROOT = Path(__file__).resolve().parent
 
 
-def native_binary_path() -> Path | None:
-    exe = PKG_ROOT / "bin" / ("jytron.exe" if os.name == "nt" else "jytron")
+def native_binary_path(name: str = "jytron") -> Path | None:
+    exe = PKG_ROOT / "bin" / (f"{name}.exe" if os.name == "nt" else name)
     if exe.is_file() and os.access(exe, os.X_OK):
         return exe
     return None

@@ -1,0 +1,32 @@
+# selfhost/tests/test_jytron_lex.jy — Tokenizes any .ktp file passed via argv[1] (pure Jytron)
+include "../jytron/jytron_lex.jy"
+
+pack8 klx_arg[4096]
+na = argc()
+if na < 2
+  print("usage: test_jytron_lex <file.ktp>")
+else
+  al = argv(klx_arg, 1)
+  fd = file_open(klx_arg, al)
+  if fd < 0
+    print("FAIL open")
+  else
+    sz = file_size(fd)
+    if sz > 262144
+      file_close(fd)
+      print("FAIL too big")
+    else
+      got = file_read_at(kl_src, fd, 0, sz)
+      file_close(fd)
+      nt = kl_tokenize(got)
+      if nt < 0
+        print("FAIL lex at line:")
+        print(kl_lex_meta[2])
+      else
+        print("LEX OK")
+        print(nt)
+        print(kl_lex_meta[1])
+      end
+    end
+  end
+end

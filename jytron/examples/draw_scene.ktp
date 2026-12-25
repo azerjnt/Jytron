@@ -1,0 +1,16 @@
+// Jytron v0.2: sifir libc, sifir malloc, sifir if/else ile gercek 64x64 P6 PPM cizimi!
+[cap: out_file("scene.ppm")]
+
+img: canvas[64, 64]
+
+0..64 | y ->
+  0..64 | x ->
+    dx = x - 32
+    dy = y - 30
+    d = dx * dx + dy * dy - 324
+    d ?
+      - : (x, y, 255, 195, 55) -> img
+      0 : (x, y, 255, 248, 210) -> img
+      + : (x, y, 24 + x * 2, 30 + y * 2, 110 + y * 2) -> img
+
+img -> @file("scene.ppm")

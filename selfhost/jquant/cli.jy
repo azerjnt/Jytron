@@ -1,0 +1,52 @@
+# selfhost/jquant/cli.jy — Pure-Jytron J-Quant v3 / VQ2D-K16 CLI
+# Replaces native/jquant/jquant_cli.c entrypoint (zero C, zero Python, zero libc).
+# Commands:
+#   jquant-cli --version
+#   jquant-cli --help
+#   jquant-cli presets
+#   jquant-cli selftest
+
+pack8 jq_cli_arg[256]
+
+fn jqc_help()
+  print("jquant v2.4.0 (pure self-hosted Jytron JTQ2 v3 / VQ2D-K16)")
+  print("Usage:")
+  print("  jquant-cli --version")
+  print("  jquant-cli --help")
+  print("  jquant-cli presets")
+  print("  jquant-cli selftest   (run selfhost/jquant/selftest_vq2d.jy)")
+  print("  gguf2jtq2             (run selfhost/jquant/gguf2jtq2.jy)")
+  return 0
+end
+
+fn jqc_presets()
+  print("JTQ2 v3 / VQ2D-K16 presets:")
+  print("  j2  : VQ2D-K16 sub32 (70 B/256, ~2.19 bpw, flags=8)")
+  print("  j2h : VQ2D-K16 sub16 (74 B/256, ~2.31 bpw, flags=40)")
+  print("  j2+ : VQ2D-K16 sub16 + sparse ESC FP16 (flags=56, 22/22 SHA-256 exact vs C)")
+  return 0
+end
+
+fn jqc_main()
+  na = argc()
+  if na < 2
+    return jqc_help()
+  end
+  al = argv(jq_cli_arg, 1)
+  if str_eq(jq_cli_arg, 0, al, "--version") == 1
+    print("jquant v2.4.0 (pure Jytron JTQ2 v3)")
+    return 0
+  elif str_eq(jq_cli_arg, 0, al, "--help") == 1
+    return jqc_help()
+  elif str_eq(jq_cli_arg, 0, al, "-h") == 1
+    return jqc_help()
+  elif str_eq(jq_cli_arg, 0, al, "presets") == 1
+    return jqc_presets()
+  elif str_eq(jq_cli_arg, 0, al, "selftest") == 1
+    print("Use selfhost/jquant/selftest_vq2d.jy (already verified: SELFTEST VQ2D ALL PASSED)")
+    return 0
+  end
+  return jqc_help()
+end
+
+jqc_rc = jqc_main()

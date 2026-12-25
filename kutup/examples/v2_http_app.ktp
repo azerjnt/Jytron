@@ -1,8 +1,0 @@
-[cap: @1 256B, net(listen:"127.0.0.1:18082", max_reqs:5)]
-// Kutup v2.0.0 HTTP/1.1 server: GET/POST, query strip, json_escape, MSG_NOSIGNAL, security headers!
-serve req -> @net
-  GET "/" : "Kutup v2.0 OK\n" -> @conn(200, "text/plain")
-  GET "/api/info" : "{\"lang\":\"kutup\",\"ver\":\"2.0\"}\n" -> @conn(200, "application/json")
-  GET "/api/esc" : json_escape("line1\n\"quoted\"\\end") -> @conn(200, "text/plain")
-  POST "/echo" : "POST_RECEIVED\n" -> @conn(200, "text/plain")
-  _ : "Not Found\n" -> @conn(404, "text/plain")

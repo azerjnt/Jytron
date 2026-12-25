@@ -1,0 +1,104 @@
+# selfhost/tests/test_jytron_opt.jy — Pure-Jytron test for jytron_opt.jy
+include "../jytron/jytron_opt.jy"
+
+ok = 1
+ko_reset()
+
+# 1. --x => x
+vx = ko_var(7)
+r1 = ko_opt(ko_neg(ko_neg(vx)))
+if r1 != vx
+  print("FAIL double neg")
+  ok = 0
+end
+
+# 2. (x + 0) * 1 / 1 - 0 => x
+e2 = ko_bin(45, ko_bin(47, ko_bin(42, ko_bin(43, vx, ko_int(0)), ko_int(1)), ko_int(1)), ko_int(0))
+r2 = ko_opt(e2)
+if r2 != vx
+  print("FAIL algebra")
+  ok = 0
+end
+
+# 3. 0 * 42 => 0
+r3 = ko_opt(ko_bin(42, ko_int(0), ko_int(42)))
+if ko_kind[r3] != 0
+  ok = 0
+elif ko_ival[r3] != 0
+  ok = 0
+end
+
+# 4. x * 8 strength reduction stat
+r4 = ko_opt(ko_bin(42, vx, ko_int(8)))
+if ko_pow2_shift(8) != 3
+  ok = 0
+end
+if ko_pow2_shift(7) != (0 - 1)
+  ok = 0
+end
+if ko_meta[3] < 1
+  print("FAIL strength")
+  ok = 0
+end
+
+# 5. Dead 3-pole match elimination
+mn = ko_int(11)
+mz = ko_int(22)
+mp = ko_int(33)
+if ko_opt(ko_match(ko_int(0 - 5), mn, mz, mp)) != mn
+  print("FAIL dead neg")
+  ok = 0
+end
+if ko_opt(ko_match(ko_int(0), mn, mz, mp)) != mz
+  print("FAIL dead zero")
+  ok = 0
+end
+if ko_opt(ko_match(ko_int(9), mn, mz, mp)) != mp
+  print("FAIL dead pos")
+  ok = 0
+end
+
+# 6. Builtin constant folding: clamp(abs(-15), 2, 10) == 10, sqrt(9.0) == 3.0
+r6 = ko_opt(ko_builtin(7, 3, ko_builtin(4, 1, ko_int(0 - 15), 0, 0), ko_int(2), ko_int(10)))
+if ko_kind[r6] != 0
+  ok = 0
+elif ko_ival[r6] != 10
+  print("FAIL clamp")
+  ok = 0
+end
+r7 = ko_opt(ko_builtin(1, 1, ko_flt(9.0), 0, 0))
+if ko_kind[r7] != 1
+  ok = 0
+elif bits_f64(ko_fbits[r7]) != 3.0
+  print("FAIL sqrt")
+  ok = 0
+end
+r8 = ko_opt(ko_builtin(2, 1, ko_flt(0.0), 0, 0))
+if ko_kind[r8] != 1
+  ok = 0
+elif bits_f64(ko_fbits[r8]) != 0.0
+  print("FAIL sin")
+  ok = 0
+end
+r9 = ko_opt(ko_builtin(3, 1, ko_flt(0.0), 0, 0))
+if ko_kind[r9] != 1
+  ok = 0
+else
+  cd = bits_f64(ko_fbits[r9]) - 1.0
+  if cd < 0.0
+    cd = 0.0 - cd
+  end
+  if cd > bits_f64(0x3e112e0be826d695)
+    print("FAIL cos")
+    ok = 0
+  end
+end
+if ok == 1
+  print("TEST JYTRON OPT ALL PASSED")
+  print(ko_meta[1])
+  print(ko_meta[2])
+  print(ko_meta[3])
+  print(ko_meta[4])
+else
+  print("TEST JYTRON OPT FAILED")
+end

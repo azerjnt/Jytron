@@ -1,0 +1,219 @@
+# Pure-Jytron model manager regression tests (no network or child processes).
+include "../sha256.jy"
+include "../models.jy"
+include "../model_manager.jy"
+
+pack8 tmm_expected[4096]
+pack8 tmm_path[4096]
+pack8 tmm_data[256]
+array tmm_status[1]
+
+tmm_status[0] = 1
+
+fn tmm_check(cond)
+  if cond != 1
+    print("FAIL model manager")
+    tmm_status[0] = 0
+  end
+  return 0
+end
+
+fn tmm_expected_url()
+  el = str_put(tmm_expected, 0, "https://huggingface.co/bartowski/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/Qwen2.5-0.5B-Instruct-Q4_0.gguf")
+  tmm_check(mm_meta[7] == el)
+  tmm_check(buf_eq(mm_url, tmm_expected, 0, 0, el))
+  return 0
+end
+
+# Compare the wanted NUL-separated argv element with tmm_expected.
+fn tmm_arg_is(wanted)
+  pos = 0
+  i = 0
+  while i < wanted
+    while pos < mm_meta[11]
+      if u8_read(mm_argv, pos) == 0
+        pos = pos + 1
+        break
+      end
+      pos = pos + 1
+    end
+    i = i + 1
+  end
+  start = pos
+  while pos < mm_meta[11]
+    if u8_read(mm_argv, pos) == 0
+      break
+    end
+    pos = pos + 1
+  end
+  len = pos - start
+  if len != tmm_expected_len
+    return 0
+  end
+  return buf_eq(mm_argv, tmm_expected, start, 0, len)
+end
+
+# Alias resolution and exact catalog URL.
+sl = str_put(mm_spec, 0, "QWEN:0.5B")
+mm_meta[13] = sl
+tmm_check(mm_alias_index() == 4)
+tmm_check(mm_resolve_spec() == 0)
+tmm_expected_url()
+
+# URL spec: query is retained in the download URL but not in the filename.
+sl = str_put(mm_spec, 0, "https://example.com/models/test.gguf?download=1")
+mm_meta[13] = sl
+tmm_check(mm_resolve_spec() == 0)
+tmm_check(mm_meta[5] == 9)
+tmm_check(str_eq(mm_filename, 0, 9, "test.gguf") == 1)
+tmm_check(str_eq(mm_url, 0, sl, "https://example.com/models/test.gguf?download=1") == 1)
+
+# hf://owner/repo/path/file.gguf shorthand.
+sl = str_put(mm_spec, 0, "hf://owner/repo/path/model.gguf")
+mm_meta[13] = sl
+tmm_check(mm_resolve_spec() == 0)
+tmm_check(str_eq(mm_filename, 0, 10, "model.gguf") == 1)
+tmm_check(str_eq(mm_url, 0, 62, "https://huggingface.co/owner/repo/resolve/main/path/model.gguf") == 1)
+
+# owner/repo:file.gguf shorthand.
+sl = str_put(mm_spec, 0, "owner/repo:file.gguf")
+mm_meta[13] = sl
+tmm_check(mm_resolve_spec() == 0)
+tmm_check(str_eq(mm_filename, 0, 9, "file.gguf") == 1)
+tmm_check(str_eq(mm_url, 0, 56, "https://huggingface.co/owner/repo/resolve/main/file.gguf") == 1)
+
+# Cache and .part path construction.
+cl = str_put(mm_cache, 0, "/tmp/jytron-mm-cache")
+mm_meta[4] = cl
+flen = str_put(mm_filename, 0, "model.gguf")
+mm_meta[5] = flen
+tmm_check(mm_make_path() == 0)
+tmm_check(str_eq(mm_path, 0, mm_meta[8], "/tmp/jytron-mm-cache/model.gguf") == 1)
+tmm_check(mm_make_part() == 0)
+tmm_check(str_eq(mm_part, 0, mm_meta[9], "/tmp/jytron-mm-cache/model.gguf.part") == 1)
+
+# GGUF v2 validation, SHA-256, and explicit hash mismatch rejection.
+pl = str_put(tmm_path, 0, "/tmp/jytron_model_manager_test.gguf")
+buf_copy(mm_path, tmm_path, 0, 0, pl)
+mm_meta[8] = pl
+mm_meta[16] = 0
+u8_write(tmm_data, 0, 71)
+u8_write(tmm_data, 1, 71)
+u8_write(tmm_data, 2, 85)
+u8_write(tmm_data, 3, 70)
+u8_write(tmm_data, 4, 2)
+u8_write(tmm_data, 5, 0)
+u8_write(tmm_data, 6, 0)
+u8_write(tmm_data, 7, 0)
+str_put(tmm_data, 8, "test-model-payload\n")
+tmm_check(write_file(tmm_path, tmm_data, pl, 27) == 27)
+tmm_check(mm_validate_gguf() == 0)
+tmm_check(mm_hash_current() == 0)
+sl = str_put(mm_sha, 0, "fa030572a5cbce1b3839e2815498984f5567dded786f0997e1de9593b6924015")
+mm_meta[14] = 64
+tmm_check(mm_verify_current() == 0)
+u8_write(mm_sha, 0, 48)
+tmm_check(mm_verify_current() != 0)
+
+# Engine argv construction, including prompt and raw/chat selection.
+pl = str_put(mm_engine, 0, "/tmp/fake-engine")
+mm_meta[15] = pl
+pl = str_put(mm_path, 0, "/tmp/model.gguf")
+mm_meta[8] = pl
+pl = str_put(mm_question, 0, "hello world")
+mm_meta[17] = pl
+mm_meta[25] = 0
+mm_meta[26] = 0
+mm_meta[27] = 0
+mm_meta[28] = 0
+mm_meta[29] = 0
+mm_meta[30] = 0
+mm_meta[31] = 0
+mm_meta[32] = 0
+mm_meta[38] = 0
+mm_meta[39] = 0
+mm_meta[40] = 0
+mm_meta[41] = 0
+mm_meta[42] = 0
+mm_meta[33] = 1
+mm_meta[34] = 1
+tmm_check(mm_build_engine_argv() == 0)
+tmm_expected_len = str_put(tmm_expected, 0, "/tmp/fake-engine")
+tmm_check(tmm_arg_is(0) == 1)
+tmm_expected_len = str_put(tmm_expected, 0, "/tmp/model.gguf")
+tmm_check(tmm_arg_is(1) == 1)
+tmm_expected_len = str_put(tmm_expected, 0, "--threads")
+tmm_check(tmm_arg_is(2) == 1)
+tmm_expected_len = str_put(tmm_expected, 0, "1")
+tmm_check(tmm_arg_is(3) == 1)
+tmm_expected_len = str_put(tmm_expected, 0, "--kv-mode")
+tmm_check(tmm_arg_is(4) == 1)
+tmm_expected_len = str_put(tmm_expected, 0, "int8")
+tmm_check(tmm_arg_is(5) == 1)
+tmm_expected_len = str_put(tmm_expected, 0, "--cpu-mode")
+tmm_check(tmm_arg_is(6) == 1)
+tmm_expected_len = str_put(tmm_expected, 0, "0")
+tmm_check(tmm_arg_is(7) == 1)
+tmm_expected_len = str_put(tmm_expected, 0, "--max-tokens")
+tmm_check(tmm_arg_is(8) == 1)
+tmm_expected_len = str_put(tmm_expected, 0, "96")
+tmm_check(tmm_arg_is(9) == 1)
+tmm_expected_len = str_put(tmm_expected, 0, "--text")
+tmm_check(tmm_arg_is(10) == 1)
+tmm_expected_len = str_put(tmm_expected, 0, "--prompt")
+tmm_check(tmm_arg_is(11) == 1)
+tmm_expected_len = str_put(tmm_expected, 0, "hello world")
+tmm_check(tmm_arg_is(12) == 1)
+
+# Native runner parity: the five additional engine options are emitted in the
+# same order as native/jytron_models.h, before the prompt/repl mode.
+pl = str_put(mm_max_tokens, 0, "64")
+mm_meta[28] = pl
+pl = str_put(mm_spec_k, 0, "4")
+mm_meta[38] = pl
+pl = str_put(mm_rep_pen, 0, "1.1")
+mm_meta[39] = pl
+pl = str_put(mm_chat_fmt, 0, "chatml")
+mm_meta[40] = pl
+pl = str_put(mm_kv_save, 0, "/tmp/kv.save")
+mm_meta[41] = pl
+pl = str_put(mm_kv_load, 0, "/tmp/kv.load")
+mm_meta[42] = pl
+tmm_check(mm_build_engine_argv() == 0)
+tmm_check(mm_meta[11] <= 4095)
+tmm_expected_len = str_put(tmm_expected, 0, "--max-tokens")
+tmm_check(tmm_arg_is(8) == 1)
+tmm_expected_len = str_put(tmm_expected, 0, "64")
+tmm_check(tmm_arg_is(9) == 1)
+tmm_expected_len = str_put(tmm_expected, 0, "--spec-k")
+tmm_check(tmm_arg_is(10) == 1)
+tmm_expected_len = str_put(tmm_expected, 0, "4")
+tmm_check(tmm_arg_is(11) == 1)
+tmm_expected_len = str_put(tmm_expected, 0, "--rep-pen")
+tmm_check(tmm_arg_is(12) == 1)
+tmm_expected_len = str_put(tmm_expected, 0, "1.1")
+tmm_check(tmm_arg_is(13) == 1)
+tmm_expected_len = str_put(tmm_expected, 0, "--chat-fmt")
+tmm_check(tmm_arg_is(14) == 1)
+tmm_expected_len = str_put(tmm_expected, 0, "chatml")
+tmm_check(tmm_arg_is(15) == 1)
+tmm_expected_len = str_put(tmm_expected, 0, "--kv-save")
+tmm_check(tmm_arg_is(16) == 1)
+tmm_expected_len = str_put(tmm_expected, 0, "/tmp/kv.save")
+tmm_check(tmm_arg_is(17) == 1)
+tmm_expected_len = str_put(tmm_expected, 0, "--kv-load")
+tmm_check(tmm_arg_is(18) == 1)
+tmm_expected_len = str_put(tmm_expected, 0, "/tmp/kv.load")
+tmm_check(tmm_arg_is(19) == 1)
+tmm_expected_len = str_put(tmm_expected, 0, "--text")
+tmm_check(tmm_arg_is(20) == 1)
+tmm_expected_len = str_put(tmm_expected, 0, "--prompt")
+tmm_check(tmm_arg_is(21) == 1)
+tmm_expected_len = str_put(tmm_expected, 0, "hello world")
+tmm_check(tmm_arg_is(22) == 1)
+
+if tmm_status[0] == 1
+  print("TEST MODEL MANAGER ALL PASSED")
+else
+  print("TEST MODEL MANAGER FAILED")
+end

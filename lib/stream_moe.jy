@@ -6,8 +6,9 @@ pack8 sm_cache_buf[16384]
 pack8 sm_tmp_slot[4096]
 array sm_slot_key[16]
 array sm_slot_stamp[16]
+array sm_slot_freq[16]
 array sm_stats[8]
-# sm_stats: 0:n_slots, 1:slot_bytes, 2:clock, 3:hits, 4:misses, 5:evictions, 6:bytes_read
+# sm_stats: 0:n_slots, 1:slot_bytes, 2:clock, 3:hits, 4:misses, 5:evictions, 6:bytes_read, 7:pinned_saves
 
 fn moe_cache_init(n_slots, slot_bytes)
   if n_slots < 1
@@ -32,16 +33,30 @@ fn moe_cache_init(n_slots, slot_bytes)
   sm_stats[4] = 0
   sm_stats[5] = 0
   sm_stats[6] = 0
+  sm_stats[7] = 0
   i = 0
   while i < n_slots
     sm_slot_key[i] = 0 - 1
     sm_slot_stamp[i] = 0
+    sm_slot_freq[i] = 0
     i = i + 1
   end
   return 0
 end
 
-fn moe_cache_get(fd, key, file_off, read_bytes)
+# Hit-rate helper in permille (0..1000) for telemetry/benchmarking
+fn moe_cache_hit_rate_permille()
+  tot = sm_stats[3] + sm_stats[4]
+  if tot <= 0
+    return 0
+  end
+  return (sm_stats[3] * 1000) / tot
+end
+
+# Hybrid LRU/LFU victim selector:
+#   score = stamp + freq * recency_bonus (protects hot MoE experts from 1-shot scans)
+# When mode == 0, behaves as pure LRU (identical to legacy moe_cache_get).
+fn moe_cache_get_mode(fd, key, file_off, read_bytes, mode, recency_bonus)
   n_slots = sm_stats[0]
   slot_bytes = sm_stats[1]
   if read_bytes < 0
@@ -58,17 +73,23 @@ fn moe_cache_get(fd, key, file_off, read_bytes)
   while i < n_slots
     if sm_slot_key[i] == key
       sm_slot_stamp[i] = clk
+      sm_slot_freq[i] = sm_slot_freq[i] + 1
       sm_stats[3] = sm_stats[3] + 1
       return i * slot_bytes
     end
     i = i + 1
   end
 
-  # 2. Miss: pick empty slot or least-recently-used slot
+  # 2. Miss: pick empty slot or lowest-score victim
   sm_stats[4] = sm_stats[4] + 1
   victim = 0
   found_empty = 0
-  min_stamp = sm_slot_stamp[0]
+  min_score = sm_slot_stamp[0]
+  min_lru = sm_slot_stamp[0]
+  lru_victim = 0
+  if mode != 0
+    min_score = sm_slot_stamp[0] + sm_slot_freq[0] * recency_bonus
+  end
   i = 0
   while i < n_slots
     if found_empty == 0
@@ -76,8 +97,16 @@ fn moe_cache_get(fd, key, file_off, read_bytes)
         victim = i
         found_empty = 1
       else
-        if sm_slot_stamp[i] < min_stamp
-          min_stamp = sm_slot_stamp[i]
+        if sm_slot_stamp[i] < min_lru
+          min_lru = sm_slot_stamp[i]
+          lru_victim = i
+        end
+        sc = sm_slot_stamp[i]
+        if mode != 0
+          sc = sm_slot_stamp[i] + sm_slot_freq[i] * recency_bonus
+        end
+        if sc < min_score
+          min_score = sc
           victim = i
         end
       end
@@ -86,6 +115,11 @@ fn moe_cache_get(fd, key, file_off, read_bytes)
   end
   if found_empty == 0
     sm_stats[5] = sm_stats[5] + 1
+    if mode != 0
+      if victim != lru_victim
+        sm_stats[7] = sm_stats[7] + 1
+      end
+    end
   end
 
   # 3. Stream directly from file offset via SYS_pread64
@@ -96,8 +130,182 @@ fn moe_cache_get(fd, key, file_off, read_bytes)
   buf_copy(sm_cache_buf, sm_tmp_slot, victim * slot_bytes, 0, read_bytes)
   sm_slot_key[victim] = key
   sm_slot_stamp[victim] = clk
+  sm_slot_freq[victim] = 1
   sm_stats[6] = sm_stats[6] + read_bytes
   return victim * slot_bytes
+end
+
+fn moe_cache_get(fd, key, file_off, read_bytes)
+  return moe_cache_get_mode(fd, key, file_off, read_bytes, 0, 0)
+end
+
+# Scan-resistant hybrid LRU/LFU lookup (bonus=4 protects frequently routed experts)
+fn moe_cache_get_hybrid(fd, key, file_off, read_bytes)
+  return moe_cache_get_mode(fd, key, file_off, read_bytes, 1, 4)
+end
+
+# Top-k MoE router scratch arrays (max 64 experts, top-8 active)
+f32 sm_router_logits[64]
+array sm_router_ids[8]
+f32 sm_router_weights[8]
+
+# Safe iterative exp(x) for x <= 0 using range-halving (x/16)^16 (max err < 1e-4, zero libm)
+fn moe_exp_neg(x)
+  if x >= 0.0
+    return 1.0
+  end
+  if x < (0.0 - 20.0)
+    return 0.0
+  end
+  t = x * 0.0625
+  s = 1.0 + t * (1.0 + t * (0.5 + t * (0.166667 + t * 0.041667)))
+  if s < 0.0
+    s = 0.0
+  end
+  s = s * s
+  s = s * s
+  s = s * s
+  s = s * s
+  return s
+end
+
+# Select top-k experts from sm_router_logits[0..n_exp-1] and compute normalized softmax weights
+# in sm_router_ids[0..k-1] and sm_router_weights[0..k-1]. Returns selected k.
+fn moe_topk_route(n_exp, k)
+  if n_exp < 1
+    return 0
+  end
+  if n_exp > 64
+    n_exp = 64
+  end
+  if k < 1
+    return 0
+  end
+  if k > 8
+    k = 8
+  end
+  if k > n_exp
+    k = n_exp
+  end
+  sel = 0
+  while sel < k
+    best_i = 0 - 1
+    best_v = 0.0 - bits_f64(0x47efffffe0000000)
+    i = 0
+    while i < n_exp
+      used = 0
+      j = 0
+      while j < sel
+        if sm_router_ids[j] == i
+          used = 1
+        end
+        j = j + 1
+      end
+      if used == 0
+        lv = sm_router_logits[i]
+        if lv > best_v
+          best_v = lv
+          best_i = i
+        end
+      end
+      i = i + 1
+    end
+    sm_router_ids[sel] = best_i
+    sm_router_weights[sel] = best_v
+    sel = sel + 1
+  end
+  # Max-shifted softmax over selected top-k logits
+  mx = sm_router_weights[0]
+  se = 0.0
+  j = 0
+  while j < k
+    ev = moe_exp_neg(sm_router_weights[j] - mx)
+    sm_router_weights[j] = ev
+    se = se + ev
+    j = j + 1
+  end
+  if se > 0.0
+    inv = 1.0 / se
+    j = 0
+    while j < k
+      sm_router_weights[j] = sm_router_weights[j] * inv
+      j = j + 1
+    end
+  end
+  return k
+end
+
+array sm_expert_load[64]
+array sm_prefetch_ids[8]
+f32 sm_batch_logits[512]
+
+fn moe_prefetch_plan(n_experts, k)
+  # Run top-k routing on sm_router_logits, list experts NOT yet resident in sm_slot_key[0..cap-1]
+  sel_k = moe_topk_route(n_experts, k)
+  if sel_k <= 0
+    return sel_k
+  end
+  cap = sm_stats[0]
+  if cap <= 0
+    return sel_k
+  end
+  n_miss = 0
+  j = 0
+  while j < sel_k
+    eid = sm_router_ids[j]
+    found = 0
+    si = 0
+    while si < cap
+      if sm_slot_key[si] == eid
+        found = 1
+      end
+      si = si + 1
+    end
+    if found == 0
+      if n_miss < 8
+        sm_prefetch_ids[n_miss] = eid
+        n_miss = n_miss + 1
+      end
+    end
+    j = j + 1
+  end
+  return n_miss
+end
+
+fn moe_batched_route(n_tokens, n_experts, k)
+  # Route n_tokens tokens (logits in sm_batch_logits[t*n_experts + e]), accumulate per-expert load
+  if n_tokens <= 0
+    return 0
+  elif n_experts <= 0
+    return 0 - 1
+  elif n_experts > 64
+    return 0 - 1
+  elif n_tokens * n_experts > 512
+    return 0 - 1
+  end
+  e = 0
+  while e < n_experts
+    sm_expert_load[e] = 0
+    e = e + 1
+  end
+  t = 0
+  while t < n_tokens
+    base = t * n_experts
+    e = 0
+    while e < n_experts
+      sm_router_logits[e] = sm_batch_logits[base + e]
+      e = e + 1
+    end
+    sk = moe_topk_route(n_experts, k)
+    j = 0
+    while j < sk
+      eid = sm_router_ids[j]
+      sm_expert_load[eid] = sm_expert_load[eid] + 1
+      j = j + 1
+    end
+    t = t + 1
+  end
+  return n_tokens
 end
 
 fn stream_jq4k_matvec_q8(fd, base_off, rows, cols)

@@ -2579,8 +2579,8 @@ fn ts_row_bytes(ttyp, cols)
     return (cols / 256) * 84
   end
   if ttyp == 100
-    # Approximate ~2 bpw for MADV_WILLNEED prefetch sizing; real offsets live in JTQ2 header
-    return (cols + 3) / 4
+    # Upper-ish prefetch estimate for JTQ2 v3 / VQ2D-K16 (70B/256 sub32, 74B/256 sub16, ~80B/256 w/ ESC)
+    return ((cols + 255) / 256) * 80
   end
   if ttyp == 11
     if (cols % 256) != 0
@@ -5257,6 +5257,10 @@ fn ts_stream_lm_head_batch(vocab, d, m)
   end
   lo = ts_st[4] + ts_g_off[gslot]
   lt = ts_g_typ[gslot]
+  if lt == 100
+    # JTQ2 v3 is a single tensor blob with 40B header; chunked lo+v0*rb_lm is invalid when v0>0
+    return 0
+  end
   rb_lm = ts_row_bytes(lt, d)
   if rb_lm <= 0
     return 0

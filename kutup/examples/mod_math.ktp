@@ -1,3 +1,0 @@
-// Pure zero-capability Kutup library module (cannot open files or sockets!)
-rule sq(x: i64) -> i64
-  x * x

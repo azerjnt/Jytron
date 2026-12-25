@@ -1,0 +1,333 @@
+# selfhost/tests/test_jytron_vm_std.jy — Phase 3 string/file/integer VM parity tests
+include "../jytron_vm.jy"
+
+ok = 1
+
+# 1. Bounded strings, equality, overlap-safe copy, and find hit/miss/empty.
+str_put(vm_mem, 1000, "abcabc")
+u8_write(vm_mem, 1006, 0)
+str_put(vm_mem, 1010, "abc")
+str_put(vm_mem, 1014, "abd")
+str_put(vm_mem, 1020, "bc")
+str_put(vm_mem, 1022, "zz")
+str_put(vm_mem, 1100, "ABCDEF")
+str_put(vm_mem, 1200, "abcabc")
+vm_reset()
+vm_emit(1, 1000)
+vm_emit(1, 32)
+vm_emit(51, 0)
+vm_emit(16, 0)
+vm_emit(1, 1000)
+vm_emit(1, 1010)
+vm_emit(1, 3)
+vm_emit(52, 0)
+vm_emit(16, 0)
+vm_emit(1, 1000)
+vm_emit(1, 1014)
+vm_emit(1, 3)
+vm_emit(52, 0)
+vm_emit(16, 0)
+vm_emit(1, 1200)
+vm_emit(1, 6)
+vm_emit(1, 1020)
+vm_emit(1, 2)
+vm_emit(54, 0)
+vm_emit(16, 0)
+vm_emit(1, 1200)
+vm_emit(1, 6)
+vm_emit(1, 1022)
+vm_emit(1, 2)
+vm_emit(54, 0)
+vm_emit(16, 0)
+vm_emit(1, 1200)
+vm_emit(1, 6)
+vm_emit(1, 1020)
+vm_emit(1, 0)
+vm_emit(54, 0)
+vm_emit(16, 0)
+vm_emit(1, 1102)
+vm_emit(1, 1100)
+vm_emit(1, 4)
+vm_emit(53, 0)
+vm_emit(0, 0)
+std_rc = vm_run(1000)
+if std_rc != 0
+  print("FAIL std string rc")
+  ok = 0
+else
+  if vm_out[0] != 6
+    print("FAIL std str_len")
+    ok = 0
+  end
+  if vm_out[1] != 1
+    print("FAIL std str_eq equal")
+    ok = 0
+  end
+  if vm_out[2] != 0
+    print("FAIL std str_eq different")
+    ok = 0
+  end
+  if vm_out[3] != 1
+    print("FAIL std str_find hit")
+    ok = 0
+  end
+  if vm_out[4] != (0 - 1)
+    print("FAIL std str_find miss")
+    ok = 0
+  end
+  if vm_out[5] != 0
+    print("FAIL std str_find empty")
+    ok = 0
+  end
+  if u8_read(vm_mem, 1102) != 65
+    print("FAIL std str_copy head")
+    ok = 0
+  end
+  if u8_read(vm_mem, 1105) != 68
+    print("FAIL std str_copy overlap tail")
+    ok = 0
+  end
+end
+
+# Invalid string ranges trap rather than wrapping or reading outside vm_mem.
+vm_reset()
+vm_emit(1, 16383)
+vm_emit(1, 2)
+vm_emit(51, 0)
+vm_emit(0, 0)
+if vm_run(100) != 2
+  print("FAIL std string range trap")
+  ok = 0
+end
+
+# 2. file_open_wr/write_at/size/close + file_open/read_at/close round-trip.
+std_path_n = str_put(vm_mem, 2000, "/tmp/jytron_vm_std_test.bin")
+std_src_n = str_put(vm_mem, 3000, "Jytron-VM")
+vm_reset()
+vm_emit(1, 2000)
+vm_emit(1, std_path_n)
+vm_emit(56, 0)
+vm_emit(9, 0)
+vm_emit(8, 0)
+vm_emit(1, 3000)
+vm_emit(1, 0)
+vm_emit(1, std_src_n)
+vm_emit(58, 0)
+vm_emit(16, 0)
+vm_emit(8, 0)
+vm_emit(59, 0)
+vm_emit(16, 0)
+vm_emit(8, 0)
+vm_emit(60, 0)
+vm_emit(16, 0)
+vm_emit(1, 2000)
+vm_emit(1, std_path_n)
+vm_emit(55, 0)
+vm_emit(9, 1)
+vm_emit(8, 1)
+vm_emit(1, 3100)
+vm_emit(1, 0)
+vm_emit(1, std_src_n)
+vm_emit(57, 0)
+vm_emit(16, 0)
+vm_emit(8, 1)
+vm_emit(60, 0)
+vm_emit(16, 0)
+vm_emit(0, 0)
+std_rc = vm_run(2000)
+if std_rc != 0
+  print("FAIL std file rc")
+  ok = 0
+else
+  if vm_out[0] != std_src_n
+    print("FAIL std file write count")
+    ok = 0
+  end
+  if vm_out[1] != std_src_n
+    print("FAIL std file size")
+    ok = 0
+  end
+  if vm_out[2] != 0
+    print("FAIL std file close write")
+    ok = 0
+  end
+  if vm_out[3] != std_src_n
+    print("FAIL std file read count")
+    ok = 0
+  end
+  if vm_out[4] != 0
+    print("FAIL std file close read")
+    ok = 0
+  end
+  std_i = 0
+  while std_i < std_src_n
+    if u8_read(vm_mem, 3100 + std_i) != u8_read(vm_mem, 3000 + std_i)
+      print("FAIL std file roundtrip byte")
+      ok = 0
+    end
+    std_i = std_i + 1
+  end
+end
+
+# 3. Whole-file read_file/write_file opcodes use the same native ABI.
+std_path2_n = str_put(vm_mem, 2100, "/tmp/jytron_vm_std_whole.bin")
+vm_reset()
+vm_emit(1, 2100)
+vm_emit(1, std_path2_n)
+vm_emit(1, 3000)
+vm_emit(1, std_src_n)
+vm_emit(62, 0)
+vm_emit(16, 0)
+vm_emit(1, 2100)
+vm_emit(1, std_path2_n)
+vm_emit(1, 3200)
+vm_emit(1, std_src_n)
+vm_emit(61, 0)
+vm_emit(16, 0)
+vm_emit(0, 0)
+std_rc = vm_run(2000)
+if std_rc != 0
+  print("FAIL std whole-file rc")
+  ok = 0
+else
+  if vm_out[0] != std_src_n
+    print("FAIL std write_file count")
+    ok = 0
+  end
+  if vm_out[1] != std_src_n
+    print("FAIL std read_file count")
+    ok = 0
+  end
+  std_i = 0
+  while std_i < std_src_n
+    if u8_read(vm_mem, 3200 + std_i) != u8_read(vm_mem, 3000 + std_i)
+      print("FAIL std whole-file byte")
+      ok = 0
+    end
+    std_i = std_i + 1
+  end
+end
+
+# Missing files are ordinary -1 results, not VM traps.
+std_missing_n = str_put(vm_mem, 2200, "/tmp/jytron_vm_std_missing_9f27.bin")
+vm_reset()
+vm_emit(1, 2200)
+vm_emit(1, std_missing_n)
+vm_emit(55, 0)
+vm_emit(16, 0)
+vm_emit(0, 0)
+std_rc = vm_run(100)
+if std_rc != 0
+  print("FAIL std missing-file rc")
+  ok = 0
+elif vm_out[0] != (0 - 1)
+  print("FAIL std missing-file result")
+  ok = 0
+end
+
+# 4. Integer sum/dot builtins over the bytecode heap.
+vm_heap[0] = 2
+vm_heap[1] = 3
+vm_heap[2] = 4
+vm_heap[16] = 5
+vm_heap[17] = 6
+vm_heap[18] = 7
+vm_reset()
+vm_emit(1, 0)
+vm_emit(1, 3)
+vm_emit(63, 0)
+vm_emit(16, 0)
+vm_emit(1, 0)
+vm_emit(1, 16)
+vm_emit(1, 3)
+vm_emit(64, 0)
+vm_emit(16, 0)
+vm_emit(1, 0)
+vm_emit(1, 0)
+vm_emit(63, 0)
+vm_emit(16, 0)
+vm_emit(0, 0)
+std_rc = vm_run(200)
+if std_rc != 0
+  print("FAIL std integer builtin rc")
+  ok = 0
+else
+  if vm_out[0] != 9
+    print("FAIL std sum_i64")
+    ok = 0
+  end
+  if vm_out[1] != 56
+    print("FAIL std dot_i64")
+    ok = 0
+  end
+  if vm_out[2] != 0
+    print("FAIL std empty sum_i64")
+    ok = 0
+  end
+end
+
+# A dot range that crosses the heap boundary must trap with status 2.
+vm_reset()
+vm_emit(1, 16380)
+vm_emit(1, 0)
+vm_emit(1, 10)
+vm_emit(64, 0)
+vm_emit(0, 0)
+if vm_run(100) != 2
+  print("FAIL std dot range trap")
+  ok = 0
+end
+
+# 5. F64_TO_I64 keeps exact i64 limits under the self-host lexer.  Hex
+# bit patterns avoid the large-decimal-literal signed-i64 overflow.
+vm_reset()
+vm_emit(1, f64_bits(9.9))
+vm_emit(41, 0)
+vm_emit(16, 0)
+vm_emit(1, f64_bits(42.0))
+vm_emit(41, 0)
+vm_emit(16, 0)
+vm_emit(0, 0)
+std_rc = vm_run(200)
+if std_rc != 0
+  print("FAIL std f64_to_i64 rc")
+  ok = 0
+else
+  if vm_out[0] != 9
+    print("FAIL std f64_to_i64 9.9")
+    ok = 0
+  end
+  if vm_out[1] != 42
+    print("FAIL std f64_to_i64 42")
+    ok = 0
+  end
+end
+
+vm_reset()
+vm_emit(1, 0x43E0000000000000)
+vm_emit(41, 0)
+vm_emit(0, 0)
+if vm_run(100) != 1
+  print("FAIL std f64_to_i64 upper trap")
+  ok = 0
+end
+
+vm_reset()
+vm_emit(1, 0xC3E0000000000000)
+vm_emit(41, 0)
+vm_emit(16, 0)
+vm_emit(0, 0)
+std_rc = vm_run(100)
+if std_rc != 0
+  print("FAIL std f64_to_i64 lower rc")
+  ok = 0
+elif vm_out[0] != 0x8000000000000000
+  print("FAIL std f64_to_i64 lower value")
+  ok = 0
+end
+
+if ok == 1
+  print("TEST JYTRON VM STD ALL PASSED")
+else
+  print("TEST JYTRON VM STD FAILED")
+end

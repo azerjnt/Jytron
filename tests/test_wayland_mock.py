@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Headless mock Wayland compositor verifier for kutup/kutup_wayland.c.
+"""Headless mock Wayland compositor verifier for jytron/jytron_wayland.c.
 
 Validates the real Wayland AF_UNIX binary wire protocol, global registry binding,
 SCM_RIGHTS shared-memory fd transfer, ARGB8888 pixel contents, wl_surface.attach,
@@ -62,9 +62,9 @@ def recv_msg_with_fds(conn: socket.socket):
 def main():
     with tempfile.TemporaryDirectory() as td:
         sock_path = os.path.join(td, "wayland-test")
-        client_bin = os.path.join(td, "kutup_wayland")
+        client_bin = os.path.join(td, "jytron_wayland")
         subprocess.run(
-            ["gcc", "-O2", "-Wall", "-Wextra", "-Werror", "kutup/kutup_wayland.c", "-o", client_bin],
+            ["gcc", "-O2", "-Wall", "-Wextra", "-Werror", "jytron/jytron_wayland.c", "-o", client_bin],
             check=True,
         )
 

@@ -12,7 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 JY = str(ROOT / "native" / "jytron")
 JYC = str(ROOT / "native" / "jytronc")
-KUTUPC = str(ROOT / "kutup" / "kutupc")
+JYTRONC = str(ROOT / "jytron" / "jytron-jyt")
 EMU_SCRIPT = str(ROOT / "tests" / "run_arm64_emu.py")
 ASAN_JY = "/tmp/jy_asan_bin/jytron_w6"
 
@@ -306,8 +306,8 @@ print(t_failed())
             self.assertEqual(rc, 0, aerr)
             self.assertEqual(aout.strip().splitlines(), ["22", "0"], aout)
 
-    def test_kutup_targets_and_selfhost_stage1(self) -> None:
-        r = subprocess.run([KUTUPC, "--targets"], capture_output=True, text=True, check=True)
+    def test_jytron_targets_and_selfhost_stage1(self) -> None:
+        r = subprocess.run([JYTRONC, "--targets"], capture_output=True, text=True, check=True)
         items = json.loads(r.stdout)
         by_name = {d["target"]: d for d in items}
         self.assertEqual(set(by_name.keys()), {"aarch64", "x86_64", "wasm32", "web", "wgsl", "spirv", "macho", "win64"})

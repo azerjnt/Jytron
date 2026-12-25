@@ -1,0 +1,25 @@
+include "../sha256.jy"
+include "../models.jy"
+include "../model_manager.jy"
+pos = str_put(mm_argv, 0, "/usr/bin/curl")
+print(pos)
+pos = mm_nul(pos)
+print(pos)
+pos = str_put(mm_argv, pos, "-fSL")
+print(pos)
+pos = mm_nul(pos)
+print(pos)
+i = 0
+while i < pos
+  print(u8_read(mm_argv, i))
+  i = i + 1
+end
+buf_copy(mm_argv, mm_cache, pos, 0, 3)
+pos = pos + 3
+pos = mm_nul(pos)
+print(pos)
+i = 0
+while i < pos
+  print(u8_read(mm_argv, i))
+  i = i + 1
+end

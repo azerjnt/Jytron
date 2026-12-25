@@ -1,0 +1,7 @@
+// Jytron v0.2: acik durum (state) + sinirli dongu (0..N | i ->) + tek ok guncelleme.
+state toplam: i64 = 0
+
+0..101 | i ->
+  toplam + i -> toplam
+
+toplam -> @1

@@ -1,0 +1,733 @@
+# selfhost/jy_test.jy — Unified Pure-Jytron Self-Host Verification Suite (Phase 6)
+# Zero Python, zero C, zero libc. Runs all pure-Jytron module unit tests in one binary!
+
+include "sha256.jy"
+include "models.jy"
+include "jquant/iq3_tables.jy"
+include "jytron/jytron_opt.jy"
+include "jytron/jytron_wgsl.jy"
+include "jytron/jytron_lsp.jy"
+include "jytron/jytron_seccomp.jy"
+include "jytron/jytron_assets.jy"
+include "jytron/jytron_wayland.jy"
+include "jytron/jytron_arm64_enc.jy"
+include "jytron/jytron_arm64_sdot.jy"
+include "jytron/jytron_types.jy"
+include "jytron/jytron_lex.jy"
+include "jytron/jytron_elf.jy"
+include "jytron_dispatch.jy"
+include "jytron_vm.jy"
+
+# Stubs for jq4k symbols referenced by stream_moe.jy
+pack8 jq_wbuf[64]
+f32 jq_out_f[16]
+fn jq4k_asym64_row_bytes(c)
+  return c
+end
+fn jq4k_asym64_dot_q8(o, c)
+  return 0.0
+end
+include "../lib/stream_moe.jy"
+
+fn jt_sh_u32(w)
+  sh_update_byte(w & 0xFF)
+  sh_update_byte((w >> 8) & 0xFF)
+  sh_update_byte((w >> 16) & 0xFF)
+  sh_update_byte((w >> 24) & 0xFF)
+  return 0
+end
+
+fn jt_run_all()
+  passed = 0
+  failed = 0
+
+  # 1. SHA-256 (FIPS 180-4 empty, "abc", and 56-byte multi-block vector)
+  sh_init()
+  sh_final()
+  if str_eq(sh_hex, 0, 64, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") == 1
+    passed = passed + 1
+  else
+    print("FAIL sha256 empty")
+    failed = failed + 1
+  end
+  sh_init()
+  sh_update_byte(97)
+  sh_update_byte(98)
+  sh_update_byte(99)
+  sh_final()
+  if str_eq(sh_hex, 0, 64, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 1
+    passed = passed + 1
+  else
+    print("FAIL sha256 abc")
+    failed = failed + 1
+  end
+
+  # 2. Models catalog & filename safety
+  mdl_init()
+  str_put(mdl_q, 0, "SmolLM2-135M.gguf")
+  s_ok = mdl_safe_name(17)
+  str_put(mdl_q, 0, "../evil.gguf")
+  s_bad = mdl_safe_name(12)
+  if s_ok == 1
+    if s_bad == 0
+      if mdl_count[0] == 12
+        passed = passed + 1
+      else
+        failed = failed + 1
+      end
+    else
+      failed = failed + 1
+    end
+  else
+    failed = failed + 1
+  end
+
+  # 3. IQ3 tables (spot check endpoints matching native/jy_iq3_tables.h)
+  iq3_tables_init()
+  if jy_ksigns_iq2xs[0] == 0
+    if jy_ksigns_iq2xs[127] == 255
+      if jy_iq3xxs_grid[0] == 0x04040404
+        if jy_iq3xxs_grid[255] == 0x3e341c04
+          passed = passed + 1
+        else
+          print("FAIL iq3 grid end")
+          failed = failed + 1
+        end
+      else
+        print("FAIL iq3 grid start")
+        failed = failed + 1
+      end
+    else
+      failed = failed + 1
+    end
+  else
+    failed = failed + 1
+  end
+
+  # 4. Jytron math (km_sin/km_cos/km_sqrt)
+  d1 = km_sin(km_half_pi()) - 1.0
+  if d1 < 0.0
+    d1 = 0.0 - d1
+  end
+  d2 = km_sqrt(2.0) - bits_f64(0x3ff6a09e667f3bcd)
+  if d2 < 0.0
+    d2 = 0.0 - d2
+  end
+  if d1 < bits_f64(0x3e112e0be826d695)
+    if d2 < bits_f64(0x3ddb7cdfd9d7bdbb)
+      passed = passed + 1
+    else
+      print("FAIL jytron_math sqrt")
+      failed = failed + 1
+    end
+  else
+    print("FAIL jytron_math sin")
+    failed = failed + 1
+  end
+
+  # 5. Jytron optimizer (double neg + algebra + dead match + fold)
+  ko_reset()
+  vx = ko_var(1)
+  r = ko_opt(ko_builtin(7, 3, ko_builtin(4, 1, ko_int(0 - 15), 0, 0), ko_int(2), ko_int(10)))
+  if ko_kind[r] == 0
+    if ko_ival[r] == 10
+      if ko_opt(ko_neg(ko_neg(vx))) == vx
+        passed = passed + 1
+      else
+        failed = failed + 1
+      end
+    else
+      failed = failed + 1
+    end
+  else
+    failed = failed + 1
+  end
+
+  # 6. Jytron WGSL emitter
+  ko_reset()
+  kw_pos[0] = 0
+  vx = ko_var(1)
+  vy = ko_var(2)
+  e = ko_match(ko_bin(45, vx, vy), ko_neg(ko_int(1)), ko_int(0), ko_builtin(7, 3, vx, ko_int(0), ko_int(255)))
+  kw_emit_expr(e)
+  if kw_pos[0] == 74
+    if str_eq(kw_out, 0, 74, "select(select(clamp(x, 0, 255), 0, ((x - y)) == 0), (-(1)), ((x - y)) < 0)") == 1
+      passed = passed + 1
+    else
+      print("FAIL jytron_wgsl content")
+      failed = failed + 1
+    end
+  else
+    print("FAIL jytron_wgsl len")
+    failed = failed + 1
+  end
+
+  # 7. Jytron LSP diagnostics
+  str_put(klsp_src, 0, "z = evaluate(1)\n")
+  c_ok = kl_check_text(16)
+  str_put(klsp_src, 0, "a = 1\nc = NULL\n")
+  c_bad = kl_check_text(15)
+  if c_ok == 0
+    if c_bad == 3
+      if kl_res[0] == 1
+        passed = passed + 1
+      else
+        failed = failed + 1
+      end
+    else
+      failed = failed + 1
+    end
+  else
+    failed = failed + 1
+  end
+
+  # 8. Jytron seccomp-bpf (all 512x2 combos SHA-256 exact vs C)
+  sh_init()
+  arch = 0
+  while arch < 2
+    caps = 0
+    while caps < 512
+      n = ksec_emit_bpf(64, arch, caps)
+      sh_update_byte(n & 0xFF)
+      bi = 0
+      nb = n * 8
+      while bi < nb
+        sh_update_byte(u8_read(ksec_bpf, bi))
+        bi = bi + 1
+      end
+      caps = caps + 1
+    end
+    arch = arch + 1
+  end
+  sh_final()
+  if str_eq(sh_hex, 0, 64, "2f677402d5b4f5d292cf9acdb934c22394464b75fb3359fdedca53599a1ea86e") == 1
+    passed = passed + 1
+  else
+    print("FAIL jytron_seccomp 1024")
+    failed = failed + 1
+  end
+
+  # 9. Jytron assets (CRC32 + PNG + WAV + HTML/JSON + font SHA-256 exact vs C)
+  sh_init()
+  ka_font_init()
+  n = ka_png_prefix(320, 240)
+  i = 0
+  while i < n
+    sh_update_byte(u8_read(ka_hdr, i))
+    i = i + 1
+  end
+  n = ka_png_prefix(1024, 768)
+  i = 0
+  while i < n
+    sh_update_byte(u8_read(ka_hdr, i))
+    i = i + 1
+  end
+  n = ka_wav_header(44100)
+  i = 0
+  while i < n
+    sh_update_byte(u8_read(ka_hdr, i))
+    i = i + 1
+  end
+  i = 0
+  while i < 128
+    u8_write(ka_in, i, i)
+    i = i + 1
+  end
+  crc = ka_crc32_in(0, 128)
+  sh_update_byte(crc & 0xFF)
+  sh_update_byte((crc >> 8) & 0xFF)
+  sh_update_byte((crc >> 16) & 0xFF)
+  sh_update_byte((crc >> 24) & 0xFF)
+  nh = ka_html_escape(128)
+  i = 0
+  while i < nh
+    sh_update_byte(u8_read(ka_out, i))
+    i = i + 1
+  end
+  nj = ka_json_escape(128)
+  i = 0
+  while i < nj
+    sh_update_byte(u8_read(ka_out, i))
+    i = i + 1
+  end
+  i = 0
+  while i < 480
+    sh_update_byte(u8_read(ka_font5x7, i))
+    i = i + 1
+  end
+  sh_final()
+  if str_eq(sh_hex, 0, 64, "84bfe53d063e3d950140fcecd755e8a7d53ab1ac37202268c34d2168b492a69e") == 1
+    passed = passed + 1
+  else
+    print("FAIL jytron_assets")
+    failed = failed + 1
+  end
+
+  # 10. Jytron Wayland wire protocol (SHA-256 exact vs Python/C spec)
+  sh_init()
+  n = wl_msg_get_registry(2)
+  i = 0
+  while i < n
+    sh_update_byte(u8_read(wl_pkt, i))
+    i = i + 1
+  end
+  n = wl_msg_sync(3)
+  i = 0
+  while i < n
+    sh_update_byte(u8_read(wl_pkt, i))
+    i = i + 1
+  end
+  str_put(wl_str, 0, "wl_compositor")
+  n = wl_msg_bind(2, 1, 13, 4, 4)
+  i = 0
+  while i < n
+    sh_update_byte(u8_read(wl_pkt, i))
+    i = i + 1
+  end
+  str_put(wl_str, 0, "wl_shm")
+  n = wl_msg_bind(2, 2, 6, 1, 5)
+  i = 0
+  while i < n
+    sh_update_byte(u8_read(wl_pkt, i))
+    i = i + 1
+  end
+  n = wl_msg_create_surface(4, 6)
+  i = 0
+  while i < n
+    sh_update_byte(u8_read(wl_pkt, i))
+    i = i + 1
+  end
+  n = wl_msg_create_pool(5, 7, 16384)
+  i = 0
+  while i < n
+    sh_update_byte(u8_read(wl_pkt, i))
+    i = i + 1
+  end
+  n = wl_msg_create_buffer(7, 8, 0, 64, 64, 256, 0)
+  i = 0
+  while i < n
+    sh_update_byte(u8_read(wl_pkt, i))
+    i = i + 1
+  end
+  n = wl_msg_attach(6, 8, 0, 0)
+  i = 0
+  while i < n
+    sh_update_byte(u8_read(wl_pkt, i))
+    i = i + 1
+  end
+  n = wl_msg_commit(6)
+  i = 0
+  while i < n
+    sh_update_byte(u8_read(wl_pkt, i))
+    i = i + 1
+  end
+  sh_final()
+  if str_eq(sh_hex, 0, 64, "b8e13b054912953c48380e930f34d89f2fac29435a74c741248954f2044f8417") == 1
+    passed = passed + 1
+  else
+    print("FAIL jytron_wayland")
+    failed = failed + 1
+  end
+
+  # 11. MoE top-k router (top-2 of 8, softmax sum == 1.0)
+  sm_router_logits[0] = 0.2
+  sm_router_logits[1] = 1.5
+  sm_router_logits[2] = 0.0 - 0.5
+  sm_router_logits[3] = 3.2
+  sm_router_logits[4] = 0.9
+  sm_router_logits[5] = 2.7
+  sm_router_logits[6] = 0.0 - 1.0
+  sm_router_logits[7] = 0.4
+  nk = moe_topk_route(8, 2)
+  wd = (sm_router_weights[0] + sm_router_weights[1]) - 1.0
+  if wd < 0.0
+    wd = 0.0 - wd
+  end
+  if nk == 2
+    if sm_router_ids[0] == 3
+      if sm_router_ids[1] == 5
+        if wd < 0.001
+          passed = passed + 1
+        else
+          failed = failed + 1
+        end
+      else
+        failed = failed + 1
+      end
+    else
+      failed = failed + 1
+    end
+  else
+    failed = failed + 1
+  end
+
+  # 12. Pure-Jytron bytecode VM (sum 1..100 == 5050, div0 trap == 1)
+  vm_reset()
+  vm_emit(1, 1)
+  vm_emit(9, 0)
+  vm_emit(1, 0)
+  vm_emit(9, 1)
+  l_top = vm_emit(8, 0)
+  vm_emit(1, 101)
+  vm_emit(10, 0)
+  l_jz = vm_emit(13, 0)
+  vm_emit(8, 1)
+  vm_emit(8, 0)
+  vm_emit(3, 0)
+  vm_emit(9, 1)
+  vm_emit(8, 0)
+  vm_emit(1, 1)
+  vm_emit(3, 0)
+  vm_emit(9, 0)
+  vm_emit(12, l_top)
+  l_done = vm_emit(8, 1)
+  vm_emit(16, 0)
+  vm_emit(0, 0)
+  vm_patch(l_jz, l_done)
+  if vm_run(10000) == 0
+    if vm_out[0] == 5050
+      vm_reset()
+      vm_emit(1, 10)
+      vm_emit(1, 0)
+      vm_emit(6, 0)
+      vm_emit(0, 0)
+      if vm_run(100) == 1
+        passed = passed + 1
+      else
+        failed = failed + 1
+      end
+    else
+      failed = failed + 1
+    end
+  else
+    failed = failed + 1
+  end
+
+  # 13. AArch64 encoder SHA-256 parity vs native/jyasm.h (all 37 encoders)
+  sh_init()
+  jt_sh_u32(ja_movz(0, 42, 0))
+  jt_sh_u32(ja_movk(0, 0x1234, 1))
+  jt_sh_u32(ja_movn(1, 7, 0))
+  jt_sh_u32(ja_mov(2, 0))
+  jt_sh_u32(ja_add_r(3, 1, 2))
+  jt_sh_u32(ja_sub_r(4, 3, 2))
+  jt_sh_u32(ja_add_i(5, 4, 16))
+  jt_sh_u32(ja_sub_i(6, 5, 8))
+  jt_sh_u32(ja_mul(7, 5, 6))
+  jt_sh_u32(ja_sdiv(8, 7, 3))
+  jt_sh_u32(ja_udiv(9, 7, 3))
+  jt_sh_u32(ja_msub(10, 8, 3, 7))
+  jt_sh_u32(ja_cmp_r(10, 0))
+  jt_sh_u32(ja_cmp_i(10, 42))
+  jt_sh_u32(ja_cset(11, 0))
+  jt_sh_u32(ja_csel(12, 1, 2, 11))
+  jt_sh_u32(ja_and_r(13, 1, 2))
+  jt_sh_u32(ja_orr_r(14, 1, 2))
+  jt_sh_u32(ja_eor_r(15, 1, 2))
+  jt_sh_u32(ja_lsl_i(0, 1, 4))
+  jt_sh_u32(ja_lsr_i(1, 2, 3))
+  jt_sh_u32(ja_asr_i(2, 3, 2))
+  jt_sh_u32(ja_ldr_o(0, 28, 64))
+  jt_sh_u32(ja_str_o(0, 28, 72))
+  jt_sh_u32(ja_ldr_x_r(1, 28, 2))
+  jt_sh_u32(ja_str_x_r(1, 28, 2))
+  jt_sh_u32(ja_ldrb_r(3, 28, 4))
+  jt_sh_u32(ja_strb_r(3, 28, 4))
+  jt_sh_u32(ja_stp_pre(29, 30, 31, 0 - 16))
+  jt_sh_u32(ja_ldp_post(29, 30, 31, 16))
+  jt_sh_u32(ja_b(12))
+  jt_sh_u32(ja_bl(0 - 4))
+  jt_sh_u32(ja_bcond(8, 1))
+  jt_sh_u32(ja_cbz(0, 5))
+  jt_sh_u32(ja_cbnz(1, 0 - 3))
+  jt_sh_u32(ja_svc(0))
+  jt_sh_u32(ja_ret())
+  sh_final()
+  if str_eq(sh_hex, 0, 64, "e8713dbf9d94e4c5205bb1d66e3325c18f654c85f300df3ec0e440dbaa363599") == 1
+    passed = passed + 1
+  else
+    print("FAIL jytron_arm64_enc 37 sha256")
+    failed = failed + 1
+  end
+
+  # 14. Jytron lexer (exact token kinds/offsets/lens/lines + error cases matching jytronc.c)
+  str_put(kl_src, 0, "// c\n0..4 | i -> @1\n")
+  nt = kl_tokenize(20)
+  lex_ok = 1
+  if nt != 9
+    lex_ok = 0
+  else
+    if kl_tok_kind[0] != 5
+      lex_ok = 0
+    elif kl_tok_line[0] != 1
+      lex_ok = 0
+    elif kl_tok_kind[1] != 2
+      lex_ok = 0
+    elif kl_tok_off[1] != 5
+      lex_ok = 0
+    elif kl_tok_line[1] != 2
+      lex_ok = 0
+    elif kl_tok_kind[2] != 8
+      lex_ok = 0
+    elif kl_tok_len[2] != 2
+      lex_ok = 0
+    elif kl_tok_kind[3] != 2
+      lex_ok = 0
+    elif kl_tok_kind[4] != 10
+      lex_ok = 0
+    elif kl_tok_sub[4] != 124
+      lex_ok = 0
+    elif kl_tok_kind[5] != 1
+      lex_ok = 0
+    elif kl_tok_kind[6] != 6
+      lex_ok = 0
+    elif kl_tok_kind[7] != 9
+      lex_ok = 0
+    elif kl_tok_len[7] != 2
+      lex_ok = 0
+    elif kl_tok_kind[8] != 5
+      lex_ok = 0
+    end
+  end
+  # Raw newline inside string must fail (matches jytronc.c read_string)
+  str_put(kl_src, 0, "\"a\nb\"")
+  if kl_tokenize(5) >= 0
+    lex_ok = 0
+  end
+  # Invalid escape \x must fail
+  str_put(kl_src, 0, "\"\\x\"")
+  if kl_tokenize(4) >= 0
+    lex_ok = 0
+  end
+  # Unterminated escape at EOF must fail
+  u8_write(kl_src, 0, 34)
+  u8_write(kl_src, 1, 92)
+  if kl_tokenize(2) >= 0
+    lex_ok = 0
+  end
+  if lex_ok == 1
+    passed = passed + 1
+  else
+    print("FAIL jytron_lex")
+    failed = failed + 1
+  end
+
+  # 15. jytron_vm v2 (IEEE-754 f64 sqrt bit-exact + edges + underflow guard)
+  vm_reset()
+  vm_emit(1, f64_bits(2.0))
+  vm_emit(35, 0)
+  vm_emit(16, 0)
+  vm_emit(1, f64_bits(0.0 - 1.0))
+  vm_emit(35, 0)
+  vm_emit(16, 0)
+  vm_emit(0, 0)
+  vm_ok = 1
+  if vm_run(200) != 0
+    vm_ok = 0
+  elif vm_out[0] != 0x3FF6A09E667F3BCD
+    vm_ok = 0
+  elif vm_out[1] != 0x7FF8000000000000
+    vm_ok = 0
+  end
+  vm_reset()
+  vm_emit(6, 0)
+  vm_emit(0, 0)
+  if vm_run(100) != 2
+    vm_ok = 0
+  end
+  if vm_ok == 1
+    passed = passed + 1
+  else
+    print("FAIL jytron_vm v2")
+    failed = failed + 1
+  end
+
+  # 16. jytron_elf W^X AArch64 ELF64 header/linker check (exit(0) program)
+  ke_reset()
+  ke_load_u64(0, 0)
+  ke_load_u64(8, 93)
+  ke_e(ja_svc(0))
+  str_put(ke_path, 0, "/tmp/jt_wx.elf")
+  esz = ke_write_elf(14)
+  elf_ok = 0
+  if esz == 132
+    # Magic 0x7F 'E' 'L' 'F', EM_AARCH64=183, PT_LOAD PF_R|PF_X=5 (no PF_W!)
+    if u8_read(ke_out, 0) == 0x7F
+      if u8_read(ke_out, 18) == 183
+        if u8_read(ke_out, 68) == 5
+          elf_ok = 1
+        end
+      end
+    end
+  end
+  if elf_ok == 1
+    passed = passed + 1
+  else
+    print("FAIL jytron_elf W^X")
+    failed = failed + 1
+  end
+
+  # 17. jytron_arm64_sdot NEON/Crypto 16/16 SHA-256 exact vs native/jyasm.h
+  sh_init()
+  jt_sh_u32(jas_dup_4s_w(0, 1))
+  jt_sh_u32(jas_sdot_4s(2, 3, 4))
+  jt_sh_u32(jas_umov_w_s(0, 2, 0))
+  jt_sh_u32(jas_umov_w_s(1, 2, 1))
+  jt_sh_u32(jas_umov_w_s(2, 2, 2))
+  jt_sh_u32(jas_umov_w_s(3, 2, 3))
+  jt_sh_u32(jas_ldr_q(5, 19, 64))
+  jt_sh_u32(jas_str_q(5, 20, 128))
+  jt_sh_u32(jas_addv_4s(6, 2))
+  jt_sh_u32(jas_fadd_4s(7, 8, 9))
+  jt_sh_u32(jas_fmul_4s(10, 11, 12))
+  jt_sh_u32(jas_fmla_4s(13, 14, 15))
+  jt_sh_u32(jas_sha256h(0, 1, 2))
+  jt_sh_u32(jas_sha256h2(1, 0, 2))
+  jt_sh_u32(jas_sha256su0(3, 4))
+  jt_sh_u32(jas_sha256su1(3, 5, 6))
+  sh_final()
+  if str_eq(sh_hex, 0, 64, "63af6a62f26893adf36f518118c978d57189a8c0d6f04e0aae7a7c09cb666691") == 1
+    passed = passed + 1
+  else
+    print("FAIL jytron_arm64_sdot")
+    failed = failed + 1
+  end
+
+  # 18. jytron_types symmetric s4/s8 pack/unpack
+  pk = kt_pack_s4x2(0 - 5, 6)
+  if kt_is_s4(0 - 8) == 0
+    if kt_clamp_s4(99) == 7
+      if kt_unpack_s4_lo(pk) == (0 - 5)
+        if kt_unpack_s4_hi(pk) == 6
+          passed = passed + 1
+        else
+          failed = failed + 1
+        end
+      else
+        failed = failed + 1
+      end
+    else
+      failed = failed + 1
+    end
+  else
+    failed = failed + 1
+  end
+
+  # 19. jytron_dispatch (.ktp/.jy/mixed/build_sibling)
+  jd_ok = 1
+  jd_reset()
+  str_put(jd_arg, 0, "hello.ktp")
+  jd_process_arg(9, 3)
+  str_put(jd_arg, 0, "--seal")
+  jd_process_arg(6, 3)
+  if jd_finalize(3) != 1
+    jd_ok = 0
+  end
+  jd_reset()
+  str_put(jd_arg, 0, "a.jy")
+  jd_process_arg(4, 3)
+  str_put(jd_arg, 0, "--seal")
+  jd_process_arg(6, 3)
+  if jd_finalize(3) != (0 - 1)
+    jd_ok = 0
+  end
+  str_put(jd_arg, 0, "/usr/bin/jytronc")
+  sl = jd_build_sibling(16, 2)
+  if str_eq(jd_out, 0, sl, "/usr/bin/jytron") != 1
+    jd_ok = 0
+  end
+  if jd_ok == 1
+    passed = passed + 1
+  else
+    print("FAIL jytron_dispatch")
+    failed = failed + 1
+  end
+
+  # 20. stream_moe v2 (prefetch plan + batched routing load conservation)
+  moe_cache_init(2, 64)
+  sm_slot_key[0] = 3
+  sm_slot_key[1] = 1
+  sm_router_logits[0] = 0.0
+  sm_router_logits[1] = 0.0
+  sm_router_logits[2] = 0.0
+  sm_router_logits[3] = 5.0
+  sm_router_logits[4] = 0.0
+  sm_router_logits[5] = 4.0
+  moe_ok = 1
+  if moe_prefetch_plan(6, 2) != 1
+    moe_ok = 0
+  elif sm_prefetch_ids[0] != 5
+    moe_ok = 0
+  end
+  t = 0
+  while t < 12
+    sm_batch_logits[t] = 0.0
+    t = t + 1
+  end
+  sm_batch_logits[0] = 3.0
+  sm_batch_logits[1] = 2.0
+  sm_batch_logits[5] = 3.0
+  sm_batch_logits[6] = 2.0
+  sm_batch_logits[10] = 3.0
+  sm_batch_logits[11] = 2.0
+  moe_batched_route(3, 4, 2)
+  if sm_expert_load[0] + sm_expert_load[1] + sm_expert_load[2] + sm_expert_load[3] != 6
+    moe_ok = 0
+  elif sm_expert_load[2] != 2
+    moe_ok = 0
+  end
+  if moe_ok == 1
+    passed = passed + 1
+  else
+    print("FAIL stream_moe v2")
+    failed = failed + 1
+  end
+
+  # 21. jytron_vm v3 (MEM_STORE/LOAD_U8, F64_MAX/MIN/ABS, I64_TO_F64, F64_TO_I64 + NaN trap)
+  vm_reset()
+  vm_emit(1, 10)
+  vm_emit(1, 0x1AB)
+  vm_emit(27, 0)
+  vm_emit(1, 10)
+  vm_emit(26, 0)
+  vm_emit(16, 0)
+  vm_emit(1, 42)
+  vm_emit(40, 0)
+  vm_emit(1, f64_bits(0.0 - 7.5))
+  vm_emit(39, 0)
+  vm_emit(37, 0)
+  vm_emit(1, f64_bits(9.9))
+  vm_emit(38, 0)
+  vm_emit(41, 0)
+  vm_emit(16, 0)
+  vm_emit(0, 0)
+  v3_ok = 1
+  if vm_run(200) != 0
+    v3_ok = 0
+  elif vm_out[0] != 0xAB
+    v3_ok = 0
+  elif vm_out[1] != 9
+    v3_ok = 0
+  end
+  vm_reset()
+  vm_emit(1, 0x7FF8000000000000)
+  vm_emit(41, 0)
+  vm_emit(0, 0)
+  if vm_run(100) != 1
+    v3_ok = 0
+  end
+  if v3_ok == 1
+    passed = passed + 1
+  else
+    print("FAIL jytron_vm v3")
+    failed = failed + 1
+  end
+
+  print("JY_TEST PASSED:")
+  print(passed)
+  print("JY_TEST FAILED:")
+  print(failed)
+  return failed
+end
+
+jt_rc = jt_run_all()

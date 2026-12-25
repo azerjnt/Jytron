@@ -2,10 +2,9 @@
 # Jytron v20 Unified Standalone Installer (ZERO Python required)
 # Builds and installs:
 #   - jytron      : legacy Jytron (.jy) C11 runtime + VM + embedded AOT compiler
-#   - jytron-jyt  : unified Jytron v20 (.jyt / .ktp) streaming W^X compiler
+#   - jytron-jyt  : unified Jytron v20 streaming W^X compiler (.jyt; .ktp legacy alias)
 #   - jytronc     : unified dispatcher (.jyt/.ktp -> jytron-jyt, .jy -> jytron)
-#   - kutupc      : compatibility symlink -> jytron-jyt
-#   - kutup-fmt, kutup-lsp, kutup-pkg : companion zero-libc C11 tools (core 2.2.0)
+#   - jytron-fmt, jytron-lsp, jytron-pkg : companion zero-libc C11 tools (core 2.2.0)
 set -eu
 
 HERE="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
@@ -35,11 +34,10 @@ mkdir -p "$BINDIR"
   -o "$BINDIR/jytron" "$HERE/native/jytron.c" -lm -pthread
 chmod 755 "$BINDIR/jytron"
 
-# 2. Unified v20 .jyt/.ktp streaming compiler (default-OFF file/net, -> ekran, v19 SDOT)
+# 2. Unified v20 streaming compiler (default-OFF file/net, -> ekran, v19 SDOT)
 "$CC" -O2 -std=c11 -Wall -Wextra -Wshadow -Werror -Wno-unused-function \
-  -I"$HERE/native" -o "$BINDIR/jytron-jyt" "$HERE/kutup/kutupc.c"
+  -I"$HERE/native" -o "$BINDIR/jytron-jyt" "$HERE/jytron/jytron_jyt.c"
 chmod 755 "$BINDIR/jytron-jyt"
-ln -sf jytron-jyt "$BINDIR/kutupc"
 
 # 3. Unified jytronc dispatcher (.jyt -> jytron-jyt, .jy -> jytron)
 "$CC" -O2 -std=c11 -Wall -Wextra -Wshadow -Werror \
@@ -49,8 +47,8 @@ chmod 755 "$BINDIR/jytronc"
 # 4. Companion zero-libc tools (fmt, lsp, pkg)
 for tool in fmt lsp pkg; do
   "$CC" -O2 -std=c11 -Wall -Wextra -Wshadow -Werror -Wno-unused-function \
-    -I"$HERE/native" -o "$BINDIR/kutup-$tool" "$HERE/kutup/kutup_${tool}.c"
-  chmod 755 "$BINDIR/kutup-$tool"
+    -I"$HERE/native" -o "$BINDIR/jytron-$tool" "$HERE/jytron/jytron_${tool}.c"
+  chmod 755 "$BINDIR/jytron-$tool"
 done
 
 # 5. Built-in LLM engine sources (so `jytron run/ask` works from any directory)
@@ -69,12 +67,14 @@ if [ "$RES" != "42" ]; then
 fi
 echo "Legacy .jy self-test: OK (40 + 2 = $RES)"
 
-TMPJ="$(mktemp "${TMPDIR:-/tmp}/jyt_smoke.XXXXXX")"
+TMPD="$(mktemp -d "${TMPDIR:-/tmp}/jyt_smoke.XXXXXX")"
+trap 'rm -rf "$TMPD"' EXIT HUP INT TERM
+TMPJ="$TMPD/smoke.jyt"
 cat > "$TMPJ" <<'EOF'
 [cap: ekran 32B]
 "jytron-v20-ok\n" -> ekran
 EOF
-TMPE="${TMPJ}.elf"
+TMPE="$TMPD/smoke.elf"
 "$BINDIR/jytronc" "$TMPJ" -o "$TMPE" --target arm64
 [ -s "$TMPE" ] || { echo "ERROR: .jyt arm64 compile failed" >&2; exit 1; }
 echo "Unified .jyt AArch64 compile self-test: OK ($(wc -c < "$TMPE") B ELF64)"

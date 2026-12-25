@@ -4,7 +4,7 @@
         (verified identically across C11 VM, native/jytronc ELF, and Stage-1 ELF)
   - 5B: lib/transformer_stream.jy streaming GGUF v3 Q5_0 + Q6_K parity + 1-layer GQA
         (VM vs Python float32 reference + compiled AOT ELF generation check)
-  - 5D: Kutup --target macho (LC_CODE_SIGNATURE SHA-256), --target win64 (PE32+),
+  - 5D: Jytron --target macho (LC_CODE_SIGNATURE SHA-256), --target win64 (PE32+),
         --target spirv, --target wgsl, and zero-lib Linux Wayland AF_UNIX wire client
 """
 import math
@@ -18,7 +18,7 @@ import unittest
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 JYTRON = os.path.join(REPO, "native", "jytron")
 JYTRONC = os.path.join(REPO, "native", "jytronc")
-KUTUPC = os.path.join(REPO, "kutup", "kutupc")
+JYTRON_JYT = os.path.join(REPO, "jytron", "jytron-jyt")
 TS_PATH = os.path.join(REPO, "lib", "transformer_stream.jy")
 
 
@@ -281,7 +281,7 @@ tmp = ts_close()
             self.assertEqual((v0, v1), (a0, a1))
 
     def test_w5d_extra_targets_and_wayland_mock(self):
-        r1 = subprocess.run([sys.executable, os.path.join(REPO, "tests", "verify_extra_targets.py"), KUTUPC],
+        r1 = subprocess.run([sys.executable, os.path.join(REPO, "tests", "verify_extra_targets.py"), JYTRON_JYT],
                             capture_output=True, text=True, check=True)
         self.assertIn("MACHO_STRUCT_OK", r1.stdout)
         self.assertIn("WIN64_STRUCT_OK", r1.stdout)

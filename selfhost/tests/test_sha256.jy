@@ -1,0 +1,43 @@
+# selfhost/tests/test_sha256.jy — Pure-Jytron FIPS 180-4 SHA-256 test vectors
+include "../sha256.jy"
+
+fn tsha_main()
+  fails = 0
+  # ""
+  sh_init()
+  sh_final()
+  if str_eq(sh_hex, 0, 64, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") != 1
+    print("FAIL empty")
+    fails = fails + 1
+  end
+  # "abc"
+  sh_init()
+  sh_update_byte(97)
+  sh_update_byte(98)
+  sh_update_byte(99)
+  sh_final()
+  if str_eq(sh_hex, 0, 64, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") != 1
+    print("FAIL abc")
+    fails = fails + 1
+  end
+  # 56-byte boundary vector: "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+  sh_init()
+  i = 0
+  while i < 56
+    # Deterministic ASCII build matching the 56-byte FIPS vector
+    sh_update_byte(97 + (i / 4) + (i % 4))
+    i = i + 1
+  end
+  sh_final()
+  if str_eq(sh_hex, 0, 64, "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1") != 1
+    print("FAIL 56B")
+    fails = fails + 1
+  end
+  if fails == 0
+    print("TEST SHA256 ALL PASSED (3/3 FIPS 180-4 vectors)")
+    return 0
+  end
+  return 1
+end
+
+tsha_rc = tsha_main()
