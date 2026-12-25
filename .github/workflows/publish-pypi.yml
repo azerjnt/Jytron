@@ -57,7 +57,7 @@ jobs:
           /tmp/jy-venv/bin/pip install --no-deps dist/jytron-*.tar.gz
           test ! -e /tmp/jy-venv/bin/jytron-py
           /tmp/jy-venv/bin/jytron --version | grep -q "standalone C11 runtime"
-          /tmp/jy-venv/bin/jytronc --version | grep -q "standalone C11 ARM64 AOT"
+          /tmp/jy-venv/bin/jytronc --version | grep -q "unified Jytron"
           test "$(/tmp/jy-venv/bin/jytron -c 'print(40 + 2)')" = "42"
           test "$(printf 'x = 6\nfn cube(n)\n  return n * n * n\nend\nprint(cube(x))\n' | /tmp/jy-venv/bin/jytron)" = "216"
           printf 'print("Hello")\nprint(6 * 7)\n' > /tmp/hi.jy
@@ -100,7 +100,7 @@ jobs:
               ldd "$BIN"
               if ldd "$BIN" | grep -qi python; then echo "ERROR: links libpython!" >&2; exit 1; fi
               /tmp/jy-venv/bin/jytron --version | grep -q "standalone C11 runtime"
-              /tmp/jy-venv/bin/jytronc --version | grep -q "standalone C11 ARM64 AOT"
+              /tmp/jy-venv/bin/jytronc --version | grep -q "unified Jytron"
               test "$(/tmp/jy-venv/bin/jytron -c "print(40 + 2)")" = "42"
               test "$(printf "x = 6\nfn cube(n)\n  return n * n * n\nend\nprint(cube(x))\n" | /tmp/jy-venv/bin/jytron)" = "216"
               rm -rf build *.egg-info
@@ -144,7 +144,7 @@ jobs:
               ldd "$BIN"
               if ldd "$BIN" | grep -qi python; then echo "ERROR: links libpython!" >&2; exit 1; fi
               /tmp/jy-venv/bin/jytron --version | grep -q "standalone C11 runtime"
-              /tmp/jy-venv/bin/jytronc --version | grep -q "standalone C11 ARM64 AOT"
+              /tmp/jy-venv/bin/jytronc --version | grep -q "unified Jytron"
               test "$(/tmp/jy-venv/bin/jytron -c "print(40 + 2)")" = "42"
               test "$(printf "x = 6\nfn cube(n)\n  return n * n * n\nend\nprint(cube(x))\n" | /tmp/jy-venv/bin/jytron)" = "216"
               printf "print(\"Hello from ARM64\")\nprint(6 * 7)\n" > /tmp/hi.jy
@@ -186,7 +186,7 @@ jobs:
           otool -L "$BIN"
           if otool -L "$BIN" | tail -n +2 | grep -qi python; then echo "ERROR: links Python!" >&2; exit 1; fi
           /tmp/jy-venv/bin/jytron --version | grep -q "standalone C11 runtime"
-          /tmp/jy-venv/bin/jytronc --version | grep -q "standalone C11 ARM64 AOT"
+          /tmp/jy-venv/bin/jytronc --version | grep -q "unified Jytron"
           test "$(/tmp/jy-venv/bin/jytron -c 'print(40 + 2)')" = "42"
           test "$(printf 'x = 6\nfn cube(n)\n  return n * n * n\nend\nprint(cube(x))\n' | /tmp/jy-venv/bin/jytron)" = "216"
 
