@@ -6,13 +6,13 @@ array sh_state[8]
 array sh_m[64]
 pack8 sh_data[64]
 pack8 sh_state_buf[32]
-pack8 sh_block[64]
+pack8 sh_block[65536]
 pack8 sh_dig[64]
 pack8 sh_hex[128]
 pack8 sh_path[4096]
 pack8 sh_io[65536]
-array sh_meta[2]
-# sh_meta[0] = datalen, sh_meta[1] = bitlen
+array sh_meta[3]
+# sh_meta[0] = datalen, sh_meta[1] = bitlen, sh_meta[2] = batch block count
 
 fn sh_init_k()
   sh_k[0] = 0x428a2f98
@@ -88,9 +88,26 @@ fn sh_rotr32(x, n)
 end
 
 fn sha256_block()
+  # Native VMs replace this wrapper with a single batch transform.  The
+  # scalar fallback keeps the original one-block kernel and copies each
+  # source block into the small scratch buffer.
+  count = sh_meta[2]
+  if count <= 0
+    count = 1
+  end
+  bi = 0
+  while bi < count
+    buf_copy(sh_data, sh_block, 0, bi * 64, 64)
+    sha256_block_one()
+    bi = bi + 1
+  end
+  return 0
+end
+
+fn sha256_block_one()
   i = 0
   while i < 16
-    w = u32_read(sh_block, i * 4)
+    w = u32_read(sh_data, i * 4)
     sh_m[i] = (((w & 255) << 24) | ((w & 65280) << 8) | ((w >> 8) & 65280) | ((w >> 24) & 255)) & 0xFFFFFFFF
     i = i + 1
   end
@@ -140,13 +157,13 @@ fn sha256_block()
   return 0
 end
 
-fn sh_transform()
+fn sh_transform_batch(count)
   i = 0
   while i < 8
     u32_write(sh_state_buf, i * 4, sh_state[i])
     i = i + 1
   end
-  buf_copy(sh_block, sh_data, 0, 0, 64)
+  sh_meta[2] = count
   sha256_block()
   i = 0
   while i < 8
@@ -156,10 +173,17 @@ fn sh_transform()
   return 0
 end
 
+fn sh_transform()
+  buf_copy(sh_block, sh_data, 0, 0, 64)
+  sh_transform_batch(1)
+  return 0
+end
+
 fn sh_init()
   sh_init_k()
   sh_meta[0] = 0
   sh_meta[1] = 0
+  sh_meta[2] = 1
   sh_state[0] = 0x6a09e667
   sh_state[1] = 0xbb67ae85
   sh_state[2] = 0x3c6ef372
@@ -245,7 +269,7 @@ end
 
 # Buffer update using bounded block copies instead of a Jytron call per byte.
 # The input is the global sh_io buffer; off/n are checked with subtraction to
-# prevent wraparound.  Full 64-byte blocks go directly to sh_transform.
+# prevent wraparound.  Full blocks are batched through sh_transform_batch.
 fn sh_update_buffer(off, n)
   if off < 0
     return 0 - 1
@@ -266,7 +290,10 @@ fn sh_update_buffer(off, n)
   if dl >= 64
     return 0 - 1
   end
-  while n > 0
+
+  # Complete a previously partial block first.  If the input ends before
+  # that block is full, preserve its byte count for the next update.
+  if dl > 0
     take = 64 - dl
     if take > n
       take = n
@@ -280,6 +307,28 @@ fn sh_update_buffer(off, n)
       sh_meta[1] = sh_meta[1] + 512
       dl = 0
     end
+  end
+  if n == 0
+    sh_meta[0] = dl
+    return 0
+  end
+
+  # Full blocks are contiguous in sh_block.  The native hook consumes the
+  # whole batch in one call; the scalar implementation loops over the same
+  # buffer, so both paths have identical state and padding behavior.
+  if n >= 64
+    full = (n / 64) * 64
+    buf_copy(sh_block, sh_io, 0, off, full)
+    sh_transform_batch(full / 64)
+    sh_meta[1] = sh_meta[1] + full * 8
+    off = off + full
+    n = n - full
+  end
+  if n > 0
+    buf_copy(sh_data, sh_io, 0, off, n)
+    dl = n
+  else
+    dl = 0
   end
   sh_meta[0] = dl
   return 0

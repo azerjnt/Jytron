@@ -3240,17 +3240,26 @@ static void vm_run_from(VM *vm, size_t start_pc) {
                 int n = (int)ins->n_arg;
                 /* Internal SHA module hook.  The parser marks only calls
                    from selfhost/sha256.jy; same-named user functions use
-                   the ordinary fallback below. */
+                   the ordinary fallback below.  sh_meta[2] is the number
+                   of contiguous 64-byte blocks in sh_block. */
                 if ((ins->flags & 1) && n == 0 && strcmp(ins->s0, "sha256_block") == 0) {
                     ArrayBuf *state = vm_find_arr(vm, "sh_state_buf");
                     ArrayBuf *block = vm_find_arr(vm, "sh_block");
+                    ArrayBuf *meta = vm_find_arr(vm, "sh_meta");
+                    int64_t count = 1;
+                    if (meta && meta->kind == ARR_I64 && meta->len >= 3) {
+                        count = ((const int64_t *)meta->data)[2];
+                        if (count <= 0) count = 1;
+                    }
                     if (state && block && state->kind == ARR_PAK8 && block->kind == ARR_PAK8 &&
-                        state->nbytes >= 32 && block->nbytes >= 64) {
+                        state->nbytes >= 32 && block->nbytes >= 64 && count > 0 &&
+                        (uint64_t)count <= (uint64_t)(block->nbytes / 64)) {
                         JySha256 ctx;
                         memset(&ctx, 0, sizeof(ctx));
                         for (int i = 0; i < 8; i++)
                             ctx.state[i] = read_u32_le((const uint8_t *)state->data + i * 4);
-                        jy_sha256_transform(&ctx, (const uint8_t *)block->data);
+                        for (int64_t bi = 0; bi < count; bi++)
+                            jy_sha256_transform(&ctx, (const uint8_t *)block->data + bi * 64);
                         for (int i = 0; i < 8; i++)
                             write_u32_le((uint8_t *)state->data + i * 4, ctx.state[i]);
                         vm_push(vm, val_int(0));

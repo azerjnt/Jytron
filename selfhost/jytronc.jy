@@ -3376,8 +3376,12 @@ fn emit_sh_sha_helpers()
   emit(ja_movz(8, 94, 0))
   emit(0xD4000001)
 
-  # jc_sha_block(state=x0, block=x1, K=x2)
+  # jc_sha_block(state=x0, block=x1, K=x2, count=x3)
+  l_sha_loop = lbl_new()
+  l_sha_done = lbl_new()
   lbl_bind(tr_lbl[0])
+  emit_cbz(3, l_sha_done)
+  lbl_bind(l_sha_loop)
   emit(ja_ldr_q(16, 0, 0))
   emit(ja_ldr_q(17, 0, 16))
   emit(ja_mov16b(18, 16))
@@ -3406,6 +3410,11 @@ fn emit_sh_sha_helpers()
   emit(ja_add4s(17, 17, 19))
   emit(ja_str_q(16, 0, 0))
   emit(ja_str_q(17, 0, 16))
+  emit(ja_add_i(1, 1, 64))
+  emit(ja_sub_i(3, 3, 1))
+  emit_cbnz(3, l_sha_loop)
+  lbl_bind(l_sha_done)
+  emit(ja_movz(0, 0, 0))
   emit(0xD65F03C0)
 
   # jc_read_sha(path=x0, exp_dig=x1, dst=x2, n=x3, off=x4, k_ptr=x5) -> exits 4/5/6
@@ -3481,6 +3490,7 @@ fn emit_sh_sha_helpers()
   emit(ja_mov(0, 26))
   emit(ja_mov(1, 24))
   emit(ja_mov(2, 22))
+  emit(ja_movz(3, 1, 0))
   emit_bl(tr_lbl[0])
   emit(ja_add_i(24, 24, 64))
   emit(ja_sub_i(25, 25, 1))
@@ -3512,6 +3522,7 @@ fn emit_sh_sha_helpers()
   emit(ja_mov(0, 26))
   emit(ja_mov(1, 27))
   emit(ja_mov(2, 22))
+  emit(ja_movz(3, 1, 0))
   emit_bl(tr_lbl[0])
   emit_b(l_cmp)
   lbl_bind(l_two)
@@ -3521,10 +3532,12 @@ fn emit_sh_sha_helpers()
   emit(ja_mov(0, 26))
   emit(ja_mov(1, 27))
   emit(ja_mov(2, 22))
+  emit(ja_movz(3, 1, 0))
   emit_bl(tr_lbl[0])
   emit(ja_add_i(1, 27, 64))
   emit(ja_mov(0, 26))
   emit(ja_mov(2, 22))
+  emit(ja_movz(3, 1, 0))
   emit_bl(tr_lbl[0])
   lbl_bind(l_cmp)
   j = 0
@@ -7459,6 +7472,7 @@ fn emit_sha256_block_call()
   end
   si = 0 - 1
   bi = 0 - 1
+  mi = 0 - 1
   ai = 0
   while ai < st[9]
     if str_eq(pool, arr_off[ai], arr_len[ai], "sh_state_buf") == 1
@@ -7467,12 +7481,18 @@ fn emit_sha256_block_call()
     if str_eq(pool, arr_off[ai], arr_len[ai], "sh_block") == 1
       bi = ai
     end
+    if str_eq(pool, arr_off[ai], arr_len[ai], "sh_meta") == 1
+      mi = ai
+    end
     ai = ai + 1
   end
   if si < 0
     return 0
   end
   if bi < 0
+    return 0
+  end
+  if mi < 0
     return 0
   end
   if arr_kind[si] != 5
@@ -7487,12 +7507,20 @@ fn emit_sha256_block_call()
   if arr_bytes[bi] < 64
     return 0
   end
+  if arr_kind[mi] != 0
+    return 0
+  end
+  if arr_elem[mi] < 3
+    return 0
+  end
   expect_sym1(')')
   st[87] = 1
   k_off = init_sha_k_ro()
   emit_arr_base(0, arr_aoff[si])
   emit_arr_base(1, arr_aoff[bi])
   emit_ro_addr(2, k_off)
+  emit_arr_base(4, arr_aoff[mi])
+  emit(ja_ldr_o(3, 4, 16))
   emit_bl(tr_lbl[0])
   emit_push_i64(0)
   return 1
