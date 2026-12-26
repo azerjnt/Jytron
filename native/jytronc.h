@@ -527,8 +527,11 @@ static inline void jc_emit_print_flt(JyAsm *a) {
 }
 
 static inline void jc_emit_sha_block(JyAsm *a) {
-    /* x0 = state (32B), x1 = block (64B), x2 = K (256B). Clobbers v0-v7, v16-v19. */
+    /* x0 = state (32B), x1 = block (64B), x2 = K (256B), x3 = block count.
+       Clobbers v0-v7, v16-v19.  The count is one for legacy read_sha calls. */
     ja_label(a, "jc_sha_block");
+    ja_cbz(a, 3, "jc_sha_block_done");
+    ja_label(a, "jc_sha_block_loop");
     ja_e(a, ja_ldr_q(16, 0, 0));
     ja_e(a, ja_ldr_q(17, 0, 16));
     ja_e(a, ja_mov16b(18, 16));
@@ -553,6 +556,11 @@ static inline void jc_emit_sha_block(JyAsm *a) {
     ja_e(a, ja_add4s(17, 17, 19));
     ja_e(a, ja_str_q(16, 0, 0));
     ja_e(a, ja_str_q(17, 0, 16));
+    ja_e(a, ja_add_i(1, 1, 64));
+    ja_e(a, ja_sub_i(3, 3, 1));
+    ja_cbnz(a, 3, "jc_sha_block_loop");
+    ja_label(a, "jc_sha_block_done");
+    ja_e(a, ja_movz(0, 0, 0));
     ja_e(a, JA_RET);
 }
 
@@ -719,6 +727,7 @@ static inline void jc_emit_io_helpers(JyAsm *a, int with_sha) {
     ja_e(a, ja_mov(0, 26));
     ja_e(a, ja_mov(1, 24));
     ja_e(a, ja_mov(2, 22));
+    ja_e(a, ja_movz(3, 1, 0));
     ja_bl(a, "jc_sha_block");
     ja_e(a, ja_add_i(24, 24, 64));
     ja_e(a, ja_sub_i(25, 25, 1));
@@ -747,6 +756,7 @@ static inline void jc_emit_io_helpers(JyAsm *a, int with_sha) {
     ja_e(a, ja_mov(0, 26));
     ja_e(a, ja_mov(1, 27));
     ja_e(a, ja_mov(2, 22));
+    ja_e(a, ja_movz(3, 1, 0));
     ja_bl(a, "jc_sha_block");
     ja_b(a, "jrs_cmp");
     ja_label(a, "jrs_two");
@@ -756,10 +766,12 @@ static inline void jc_emit_io_helpers(JyAsm *a, int with_sha) {
     ja_e(a, ja_mov(0, 26));
     ja_e(a, ja_mov(1, 27));
     ja_e(a, ja_mov(2, 22));
+    ja_e(a, ja_movz(3, 1, 0));
     ja_bl(a, "jc_sha_block");
     ja_e(a, ja_add_i(1, 27, 64));
     ja_e(a, ja_mov(0, 26));
     ja_e(a, ja_mov(2, 22));
+    ja_e(a, ja_movz(3, 1, 0));
     ja_bl(a, "jc_sha_block");
     ja_label(a, "jrs_cmp");
     for (int j = 0; j < 4; j++) {
@@ -2024,6 +2036,7 @@ static inline void jc_prescan(JcCtx *c) {
             case OP_PDIM:  jc_add_arr(c, ins->s0, JC_PAK,  ins->ival); break;
             case OP_PRINT: c->need_print_int = 1; c->need_print_flt = 1; break;
             case OP_CALL:
+                if ((ins->flags & 1) && strcmp(ins->s0, "sha256_block") == 0) c->need_sha = 1;
                 if (strcmp(ins->s0, "sum") == 0 || strcmp(ins->s0, "dot") == 0 ||
                     strcmp(ins->s0, "len") == 0) {
                     c->need_vec = 1;
@@ -2739,6 +2752,24 @@ static inline void jc_emit_instr(JcCtx *c, size_t pc, const Instr *ins) {
 
         case OP_CALL: {
             int nargs = (int)ins->n_arg;
+            if ((ins->flags & 1) && strcmp(ins->s0, "sha256_block") == 0 && nargs == 0) {
+                int si = jc_find_arr(c, "sh_state_buf");
+                int bi = jc_find_arr(c, "sh_block");
+                int mi = jc_find_arr(c, "sh_meta");
+                if (si >= 0 && bi >= 0 && mi >= 0 && c->arrs[si].kind == JC_PAK8 &&
+                    c->arrs[bi].kind == JC_PAK8 && c->arrs[mi].kind == JC_I64 &&
+                    c->arrs[si].nbytes >= 32 && c->arrs[bi].nbytes >= 64 &&
+                    c->arrs[mi].len >= 3) {
+                    jc_arr_base(a, 0, c->arrs[si].off);
+                    jc_arr_base(a, 1, c->arrs[bi].off);
+                    jc_ro_addr(a, 2, c->sha_k_ro_off);
+                    jc_arr_base(a, 4, c->arrs[mi].off);
+                    ja_e(a, ja_ldr_o(3, 4, 16)); /* sh_meta[2] */
+                    ja_bl(a, "jc_sha_block");
+                    jc_push_i64_reg(a, 0);
+                    break;
+                }
+            }
             if (strcmp(ins->s0, "sum") == 0 && nargs == 1) {
                 jc_pop_tagged(a, 0, 1);
                 ja_e(a, ja_cmp_i(0, 2));

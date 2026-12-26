@@ -9,34 +9,20 @@ array ji_meta[4]
 # ji_meta: [0]=checked, [1]=missing, [2]=total_bytes
 
 fn ji_hash_file(plen)
-  fd = file_open(ji_path, plen)
-  if fd < 0
+  if plen <= 0
     ji_meta[1] = ji_meta[1] + 1
     return 0 - 1
   end
-  sz = file_size(fd)
-  sh_init()
-  off = 0
-  while off < sz
-    chunk = sz - off
-    if chunk > 65536
-      chunk = 65536
-    end
-    got = file_read_at(ji_buf, fd, off, chunk)
-    if got <= 0
-      file_close(fd)
-      ji_meta[1] = ji_meta[1] + 1
-      return 0 - 1
-    end
-    i = 0
-    while i < got
-      sh_update_byte(u8_read(ji_buf, i))
-      i = i + 1
-    end
-    off = off + got
+  if plen >= 4096
+    ji_meta[1] = ji_meta[1] + 1
+    return 0 - 1
   end
-  file_close(fd)
-  sh_final()
+  buf_copy(sh_path, ji_path, 0, 0, plen)
+  sz = sh_hash_file(plen)
+  if sz < 0
+    ji_meta[1] = ji_meta[1] + 1
+    return 0 - 1
+  end
   ji_meta[0] = ji_meta[0] + 1
   ji_meta[2] = ji_meta[2] + sz
   return sz

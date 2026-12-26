@@ -17,6 +17,8 @@
 
 # ---------------- Static mmap arenas (zero GC) ----------------
 pack8 src[1048576]
+# Parallel source-provenance map for the internal SHA module only.
+pack8 src_sha[1048576]
 pack8 code[1048576]
 pack8 ro[1048576]
 pack8 elf[2621440]
@@ -35,6 +37,7 @@ array seg_l[128]
 
 # Token stream: tag 0=END, 1=INT, 2=FLT(f64 bits), 3=ID, 4=STR, 5=SYM, 6=NL
 array tok_tag[131072]
+pack8 tok_sha[131072]
 array tok_off[131072]
 array tok_len[131072]
 array tok_val[131072]
@@ -3373,8 +3376,12 @@ fn emit_sh_sha_helpers()
   emit(ja_movz(8, 94, 0))
   emit(0xD4000001)
 
-  # jc_sha_block(state=x0, block=x1, K=x2)
+  # jc_sha_block(state=x0, block=x1, K=x2, count=x3)
+  l_sha_loop = lbl_new()
+  l_sha_done = lbl_new()
   lbl_bind(tr_lbl[0])
+  emit_cbz(3, l_sha_done)
+  lbl_bind(l_sha_loop)
   emit(ja_ldr_q(16, 0, 0))
   emit(ja_ldr_q(17, 0, 16))
   emit(ja_mov16b(18, 16))
@@ -3403,6 +3410,11 @@ fn emit_sh_sha_helpers()
   emit(ja_add4s(17, 17, 19))
   emit(ja_str_q(16, 0, 0))
   emit(ja_str_q(17, 0, 16))
+  emit(ja_add_i(1, 1, 64))
+  emit(ja_sub_i(3, 3, 1))
+  emit_cbnz(3, l_sha_loop)
+  lbl_bind(l_sha_done)
+  emit(ja_movz(0, 0, 0))
   emit(0xD65F03C0)
 
   # jc_read_sha(path=x0, exp_dig=x1, dst=x2, n=x3, off=x4, k_ptr=x5) -> exits 4/5/6
@@ -3478,6 +3490,7 @@ fn emit_sh_sha_helpers()
   emit(ja_mov(0, 26))
   emit(ja_mov(1, 24))
   emit(ja_mov(2, 22))
+  emit(ja_movz(3, 1, 0))
   emit_bl(tr_lbl[0])
   emit(ja_add_i(24, 24, 64))
   emit(ja_sub_i(25, 25, 1))
@@ -3509,6 +3522,7 @@ fn emit_sh_sha_helpers()
   emit(ja_mov(0, 26))
   emit(ja_mov(1, 27))
   emit(ja_mov(2, 22))
+  emit(ja_movz(3, 1, 0))
   emit_bl(tr_lbl[0])
   emit_b(l_cmp)
   lbl_bind(l_two)
@@ -3518,10 +3532,12 @@ fn emit_sh_sha_helpers()
   emit(ja_mov(0, 26))
   emit(ja_mov(1, 27))
   emit(ja_mov(2, 22))
+  emit(ja_movz(3, 1, 0))
   emit_bl(tr_lbl[0])
   emit(ja_add_i(1, 27, 64))
   emit(ja_mov(0, 26))
   emit(ja_mov(2, 22))
+  emit(ja_movz(3, 1, 0))
   emit_bl(tr_lbl[0])
   lbl_bind(l_cmp)
   j = 0
@@ -5893,6 +5909,7 @@ fn push_tok(tag, off, ln, val, line_no)
     return 0
   end
   tok_tag[n] = tag
+  tok_sha[n] = 0
   tok_off[n] = off
   tok_len[n] = ln
   tok_val[n] = val
@@ -6473,6 +6490,7 @@ fn lex_all()
                   end
                   poff = pool_put_src(start, i - start)
                   push_tok(3, poff, i - start, 0, line)
+                  tok_sha[st[4] - 1] = u8_read(src_sha, start)
                 else
                   if c == '"'
                     i = i + 1
@@ -7442,6 +7460,70 @@ fn emit_mm_check(mt)
     return 0 - 1
   end
   return im
+end
+
+# Optional native SHA-block dispatch for the self-hosted SHA module.
+# The scalar function with the same name remains the fallback for older
+# compilers/VMs.  Array parameters are not part of the Jytron ABI, so the
+# internal contract uses the module's global pack8 buffers.
+fn emit_sha256_block_call()
+  if tk_is_sym1(st[5], ')') == 0
+    return 0
+  end
+  si = 0 - 1
+  bi = 0 - 1
+  mi = 0 - 1
+  ai = 0
+  while ai < st[9]
+    if str_eq(pool, arr_off[ai], arr_len[ai], "sh_state_buf") == 1
+      si = ai
+    end
+    if str_eq(pool, arr_off[ai], arr_len[ai], "sh_block") == 1
+      bi = ai
+    end
+    if str_eq(pool, arr_off[ai], arr_len[ai], "sh_meta") == 1
+      mi = ai
+    end
+    ai = ai + 1
+  end
+  if si < 0
+    return 0
+  end
+  if bi < 0
+    return 0
+  end
+  if mi < 0
+    return 0
+  end
+  if arr_kind[si] != 5
+    return 0
+  end
+  if arr_kind[bi] != 5
+    return 0
+  end
+  if arr_bytes[si] < 32
+    return 0
+  end
+  if arr_bytes[bi] < 64
+    return 0
+  end
+  if arr_kind[mi] != 0
+    return 0
+  end
+  if arr_elem[mi] < 3
+    return 0
+  end
+  expect_sym1(')')
+  st[87] = 1
+  k_off = init_sha_k_ro()
+  emit_arr_base(0, arr_aoff[si])
+  emit_arr_base(1, arr_aoff[bi])
+  emit_ro_addr(2, k_off)
+  emit_arr_base(4, arr_aoff[mi])
+  emit(ja_ldr_o(3, 4, 16))
+  emit_bl(tr_lbl[0])
+  emit_push_i64(0)
+  return 1
 end
 
 fn parse_atom()
@@ -11107,6 +11189,15 @@ fn parse_atom()
         end
         return 0
       end
+      # Native SHA block hook; otherwise use the ordinary user-function call.
+      # tok_sha records source provenance, not just the function name.
+      if tok_sha[p] == 1
+        if str_eq(pool, off, ln, "sha256_block") == 1
+          if emit_sha256_block_call() == 1
+            return 0
+          end
+        end
+      end
       # User function call
       fid = find_fn(off, ln)
       if fid < 0
@@ -14153,6 +14244,22 @@ fn inc_eq(id, cur_len)
   return buf_eq(inc_paths, inc_cur, inc_off[id], 0, cur_len)
 end
 
+# Only the internal selfhost/sha256.jy source is eligible for the native
+# SHA-block hook.  Keep this provenance separate from user function names.
+fn is_sha_module_path(poff, plen)
+  str_put(tmp, 0, "selfhost/sha256.jy")
+  if plen == 18
+    return buf_eq(inc_paths, tmp, poff, 0, 18)
+  end
+  if plen <= 18
+    return 0
+  end
+  if u8_read(inc_paths, poff + plen - 19) != '/'
+    return 0
+  end
+  return buf_eq(inc_paths, tmp, poff + plen - 18, 0, 18)
+end
+
 fn load_src_inc(plen, depth)
   if st[46] != 0
     return 0
@@ -14192,6 +14299,7 @@ fn load_src_inc(plen, depth)
   inc_state[my_id] = 1
   st[44] = my_id + 1
   st[45] = my_poff + plen
+  sha_file = is_sha_module_path(my_poff, plen)
 
   fd = file_open(inc_cur, plen)
   if fd < 0
@@ -14405,6 +14513,9 @@ fn load_src_inc(plen, depth)
         return 0
       end
       buf_copy(src, elf, st[0], my_start + pos, llen)
+      if sha_file == 1
+        buf_fill(src_sha, st[0], llen, 1)
+      end
       st[0] = st[0] + llen
     end
     pos = lend

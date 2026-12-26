@@ -69,7 +69,7 @@ class Jytron2Tests(unittest.TestCase):
     def test_cli_and_english_repl(self) -> None:
         v = subprocess.run([JY, "--version"], capture_output=True, text=True)
         self.assertEqual(v.returncode, 0)
-        self.assertIn("2.4.0", v.stdout)
+        self.assertIn("2.4.1", v.stdout)
 
         vc = subprocess.run([JYC, "--version"], capture_output=True, text=True)
         self.assertEqual(vc.returncode, 0)
@@ -224,6 +224,26 @@ print(u8_read(b, 7))
                 self.assertEqual(ccr.returncode, 0, ccr.stderr)
                 if HAS_EMU:
                     self.assertEqual(_run_aot_emu(cout, d)[0], expected_rc)
+
+    def test_sha_hook_does_not_capture_user_function(self) -> None:
+        code = """
+pack8 sh_state_buf[32]
+pack8 sh_block[64]
+fn sha256_block()
+  return 42
+end
+print(sha256_block())
+"""
+        with tempfile.TemporaryDirectory() as d:
+            vr = _run_vm(code, d)
+            self.assertEqual(vr.returncode, 0, vr.stderr)
+            self.assertEqual(vr.stdout.strip(), "42")
+            cr, out = _compile_aot(code, d)
+            self.assertEqual(cr.returncode, 0, cr.stderr)
+            if HAS_EMU:
+                rc, aout = _run_aot_emu(out, d)
+                self.assertEqual(rc, 0)
+                self.assertEqual(aout.strip(), "42")
 
     def test_transformer_ops_parity(self) -> None:
         K, R = 64, 8
