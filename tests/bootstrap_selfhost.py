@@ -22,6 +22,7 @@ sys.path.insert(0, os.path.join(REPO, "tests"))
 import run_arm64_emu  # noqa: E402
 
 JYC0 = os.path.join(REPO, "native", "jytronc")
+JY0 = os.path.join(REPO, "native", "jytron")
 SRC = os.path.join(REPO, "selfhost", "jytronc.jy")
 
 
@@ -76,6 +77,36 @@ def run_emu_compile(compiler_elf, src_path, out_path, workdir, max_steps):
     if rc != 0 or "error" in out.lower() or not os.path.exists(out_path):
         raise RuntimeError(f"compile failed rc={rc} steps={emu.steps:,} ({dt:.2f}s) stdout={out!r}")
     return rc, emu.steps, dt, out
+
+
+def run_vm_selfhost_compile(src_path, out_path, workdir):
+    """Run the Jytron self-hosted compiler with the native Jytron VM.
+
+    This is an experimental bootstrap path: the compiler itself is Jytron
+    source executed by Jytron, not the native C11 ``jytronc`` compiler.  The
+    Python harness only starts the VM and checks its output artifact.
+    """
+    if os.path.exists(out_path):
+        os.unlink(out_path)
+    t0 = time.time()
+    try:
+        proc = subprocess.run(
+            [JY0, SRC, src_path, "-o", out_path],
+            cwd=workdir,
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"Jytron VM self-host compile timed out: {exc}") from exc
+    dt = time.time() - t0
+    out = proc.stdout.strip()
+    if proc.returncode != 0 or "error" in out.lower() or not os.path.exists(out_path):
+        raise RuntimeError(
+            f"Jytron VM self-host compile failed rc={proc.returncode} "
+            f"({dt:.2f}s) stdout={out!r} stderr={proc.stderr.strip()!r}"
+        )
+    return proc.returncode, dt, out
 
 
 def verify_stage_compiler(compiler_elf, workdir):
@@ -137,14 +168,21 @@ def main():
     ap.add_argument("--dir", required=True, help="Output directory for stage artifacts")
     ap.add_argument("--phase", choices=["s1", "s2", "s3", "verify", "all"], default="all")
     ap.add_argument("--max-steps", type=int, default=800_000_000)
+    ap.add_argument(
+        "--vm-selfhost",
+        action="store_true",
+        help="Experimental: compile Stage 2 by running selfhost/jytronc.jy with native Jytron VM",
+    )
     args = ap.parse_args()
+    if args.vm_selfhost and args.phase == "s1":
+        ap.error("--vm-selfhost does not build a Stage 1; use --phase s2, s3, verify, or all")
 
     os.makedirs(args.dir, exist_ok=True)
     s1 = os.path.join(args.dir, "stage1.elf")
     s2 = os.path.join(args.dir, "stage2.elf")
     s3 = os.path.join(args.dir, "stage3.elf")
 
-    if args.phase in ("s1", "all"):
+    if args.phase in ("s1", "all") and not args.vm_selfhost:
         t0 = time.time()
         c0 = subprocess.run([JYC0, SRC, "-o", s1], capture_output=True, text=True)
         if c0.returncode != 0:
@@ -153,9 +191,14 @@ def main():
         print(f"[S0 -> S1] {sz1:,} B sha256={sha256_file(s1)} ({time.time()-t0:.2f}s)", flush=True)
 
     if args.phase in ("s2", "all"):
-        rc, steps, dt, out = run_emu_compile(s1, SRC, s2, args.dir, args.max_steps)
-        sz2 = check_elf64_wx(s2)
-        print(f"[S1 -> S2] {sz2:,} B sha256={sha256_file(s2)} steps={steps:,} ({dt:.2f}s) out={out!r}", flush=True)
+        if args.vm_selfhost:
+            rc, dt, out = run_vm_selfhost_compile(SRC, s2, args.dir)
+            sz2 = check_elf64_wx(s2)
+            print(f"[VM Jytron -> S2] {sz2:,} B sha256={sha256_file(s2)} ({dt:.2f}s) out={out!r}", flush=True)
+        else:
+            rc, steps, dt, out = run_emu_compile(s1, SRC, s2, args.dir, args.max_steps)
+            sz2 = check_elf64_wx(s2)
+            print(f"[S1 -> S2] {sz2:,} B sha256={sha256_file(s2)} steps={steps:,} ({dt:.2f}s) out={out!r}", flush=True)
 
     if args.phase in ("s3", "all"):
         rc, steps, dt, out = run_emu_compile(s2, SRC, s3, args.dir, args.max_steps)
