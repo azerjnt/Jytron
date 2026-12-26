@@ -5,6 +5,8 @@ array sh_k[64]
 array sh_state[8]
 array sh_m[64]
 pack8 sh_data[64]
+pack8 sh_state_buf[32]
+pack8 sh_block[64]
 pack8 sh_dig[64]
 pack8 sh_hex[128]
 pack8 sh_path[4096]
@@ -85,10 +87,10 @@ fn sh_rotr32(x, n)
   return ((u >> n) | (u << (32 - n))) & 0xFFFFFFFF
 end
 
-fn sh_transform()
+fn sha256_block()
   i = 0
   while i < 16
-    w = u32_read(sh_data, i * 4)
+    w = u32_read(sh_block, i * 4)
     sh_m[i] = (((w & 255) << 24) | ((w & 65280) << 8) | ((w >> 8) & 65280) | ((w >> 24) & 255)) & 0xFFFFFFFF
     i = i + 1
   end
@@ -101,14 +103,14 @@ fn sh_transform()
     sh_m[i] = (sh_m[i - 16] + s0 + sh_m[i - 7] + s1) & 0xFFFFFFFF
     i = i + 1
   end
-  a = sh_state[0]
-  b = sh_state[1]
-  c = sh_state[2]
-  dd = sh_state[3]
-  e = sh_state[4]
-  f = sh_state[5]
-  g = sh_state[6]
-  h = sh_state[7]
+  a = u32_read(sh_state_buf, 0 * 4)
+  b = u32_read(sh_state_buf, 1 * 4)
+  c = u32_read(sh_state_buf, 2 * 4)
+  dd = u32_read(sh_state_buf, 3 * 4)
+  e = u32_read(sh_state_buf, 4 * 4)
+  f = u32_read(sh_state_buf, 5 * 4)
+  g = u32_read(sh_state_buf, 6 * 4)
+  h = u32_read(sh_state_buf, 7 * 4)
   i = 0
   while i < 64
     s1 = (((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7)))
@@ -127,14 +129,30 @@ fn sh_transform()
     a = (t1 + t2) & 0xFFFFFFFF
     i = i + 1
   end
-  sh_state[0] = (sh_state[0] + a) & 0xFFFFFFFF
-  sh_state[1] = (sh_state[1] + b) & 0xFFFFFFFF
-  sh_state[2] = (sh_state[2] + c) & 0xFFFFFFFF
-  sh_state[3] = (sh_state[3] + dd) & 0xFFFFFFFF
-  sh_state[4] = (sh_state[4] + e) & 0xFFFFFFFF
-  sh_state[5] = (sh_state[5] + f) & 0xFFFFFFFF
-  sh_state[6] = (sh_state[6] + g) & 0xFFFFFFFF
-  sh_state[7] = (sh_state[7] + h) & 0xFFFFFFFF
+  u32_write(sh_state_buf, 0 * 4, (u32_read(sh_state_buf, 0 * 4) + a) & 0xFFFFFFFF)
+  u32_write(sh_state_buf, 1 * 4, (u32_read(sh_state_buf, 1 * 4) + b) & 0xFFFFFFFF)
+  u32_write(sh_state_buf, 2 * 4, (u32_read(sh_state_buf, 2 * 4) + c) & 0xFFFFFFFF)
+  u32_write(sh_state_buf, 3 * 4, (u32_read(sh_state_buf, 3 * 4) + dd) & 0xFFFFFFFF)
+  u32_write(sh_state_buf, 4 * 4, (u32_read(sh_state_buf, 4 * 4) + e) & 0xFFFFFFFF)
+  u32_write(sh_state_buf, 5 * 4, (u32_read(sh_state_buf, 5 * 4) + f) & 0xFFFFFFFF)
+  u32_write(sh_state_buf, 6 * 4, (u32_read(sh_state_buf, 6 * 4) + g) & 0xFFFFFFFF)
+  u32_write(sh_state_buf, 7 * 4, (u32_read(sh_state_buf, 7 * 4) + h) & 0xFFFFFFFF)
+  return 0
+end
+
+fn sh_transform()
+  i = 0
+  while i < 8
+    u32_write(sh_state_buf, i * 4, sh_state[i])
+    i = i + 1
+  end
+  buf_copy(sh_block, sh_data, 0, 0, 64)
+  sha256_block()
+  i = 0
+  while i < 8
+    sh_state[i] = u32_read(sh_state_buf, i * 4)
+    i = i + 1
+  end
   return 0
 end
 

@@ -3232,6 +3232,25 @@ static void vm_run_from(VM *vm, size_t start_pc) {
             }
             case OP_CALL: {
                 int n = (int)ins->n_arg;
+                /* Internal SHA module hook.  The same-named Jytron function is
+                   the scalar fallback for older VMs; when its two global
+                   pack8 buffers exist, use the native C11 transform here. */
+                if (n == 0 && strcmp(ins->s0, "sha256_block") == 0) {
+                    ArrayBuf *state = vm_find_arr(vm, "sh_state_buf");
+                    ArrayBuf *block = vm_find_arr(vm, "sh_block");
+                    if (state && block && state->kind == ARR_PAK8 && block->kind == ARR_PAK8 &&
+                        state->nbytes >= 32 && block->nbytes >= 64) {
+                        JySha256 ctx;
+                        memset(&ctx, 0, sizeof(ctx));
+                        for (int i = 0; i < 8; i++)
+                            ctx.state[i] = read_u32_le((const uint8_t *)state->data + i * 4);
+                        jy_sha256_transform(&ctx, (const uint8_t *)block->data);
+                        for (int i = 0; i < 8; i++)
+                            write_u32_le((uint8_t *)state->data + i * 4, ctx.state[i]);
+                        vm_push(vm, val_int(0));
+                        break;
+                    }
+                }
                 Val *args = n ? xcalloc((size_t)n, sizeof(Val)) : NULL;
                 for (int i = n - 1; i >= 0; i--) args[i] = vm_pop(vm);
                 if (is_builtin_name(ins->s0)) {

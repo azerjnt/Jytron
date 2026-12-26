@@ -2024,6 +2024,7 @@ static inline void jc_prescan(JcCtx *c) {
             case OP_PDIM:  jc_add_arr(c, ins->s0, JC_PAK,  ins->ival); break;
             case OP_PRINT: c->need_print_int = 1; c->need_print_flt = 1; break;
             case OP_CALL:
+                if (strcmp(ins->s0, "sha256_block") == 0) c->need_sha = 1;
                 if (strcmp(ins->s0, "sum") == 0 || strcmp(ins->s0, "dot") == 0 ||
                     strcmp(ins->s0, "len") == 0) {
                     c->need_vec = 1;
@@ -2739,6 +2740,20 @@ static inline void jc_emit_instr(JcCtx *c, size_t pc, const Instr *ins) {
 
         case OP_CALL: {
             int nargs = (int)ins->n_arg;
+            if (strcmp(ins->s0, "sha256_block") == 0 && nargs == 0) {
+                int si = jc_find_arr(c, "sh_state_buf");
+                int bi = jc_find_arr(c, "sh_block");
+                if (si >= 0 && bi >= 0 && c->arrs[si].kind == JC_PAK8 &&
+                    c->arrs[bi].kind == JC_PAK8 && c->arrs[si].nbytes >= 32 &&
+                    c->arrs[bi].nbytes >= 64) {
+                    jc_arr_base(a, 0, c->arrs[si].off);
+                    jc_arr_base(a, 1, c->arrs[bi].off);
+                    jc_ro_addr(a, 2, c->sha_k_ro_off);
+                    ja_bl(a, "jc_sha_block");
+                    jc_push_i64_reg(a, 0);
+                    break;
+                }
+            }
             if (strcmp(ins->s0, "sum") == 0 && nargs == 1) {
                 jc_pop_tagged(a, 0, 1);
                 ja_e(a, ja_cmp_i(0, 2));

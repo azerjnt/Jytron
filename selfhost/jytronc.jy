@@ -7444,6 +7444,55 @@ fn emit_mm_check(mt)
   return im
 end
 
+# Optional native SHA-block dispatch for the self-hosted SHA module.
+# The scalar function with the same name remains the fallback for older
+# compilers/VMs.  Array parameters are not part of the Jytron ABI, so the
+# internal contract uses the module's global pack8 buffers.
+fn emit_sha256_block_call()
+  if tk_is_sym1(st[5], ')') == 0
+    return 0
+  end
+  si = 0 - 1
+  bi = 0 - 1
+  ai = 0
+  while ai < st[9]
+    if str_eq(pool, arr_off[ai], arr_len[ai], "sh_state_buf") == 1
+      si = ai
+    end
+    if str_eq(pool, arr_off[ai], arr_len[ai], "sh_block") == 1
+      bi = ai
+    end
+    ai = ai + 1
+  end
+  if si < 0
+    return 0
+  end
+  if bi < 0
+    return 0
+  end
+  if arr_kind[si] != 5
+    return 0
+  end
+  if arr_kind[bi] != 5
+    return 0
+  end
+  if arr_bytes[si] < 32
+    return 0
+  end
+  if arr_bytes[bi] < 64
+    return 0
+  end
+  expect_sym1(')')
+  st[87] = 1
+  k_off = init_sha_k_ro()
+  emit_arr_base(0, arr_aoff[si])
+  emit_arr_base(1, arr_aoff[bi])
+  emit_ro_addr(2, k_off)
+  emit_bl(tr_lbl[0])
+  emit_push_i64(0)
+  return 1
+end
+
 fn parse_atom()
   if st[19] != 0
     return 0
@@ -11106,6 +11155,12 @@ fn parse_atom()
           emit_push_i64(0)
         end
         return 0
+      end
+      # Native SHA block hook; otherwise use the ordinary user-function call.
+      if str_eq(pool, off, ln, "sha256_block") == 1
+        if emit_sha256_block_call() == 1
+          return 0
+        end
       end
       # User function call
       fid = find_fn(off, ln)
