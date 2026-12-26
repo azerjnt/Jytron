@@ -1316,6 +1316,7 @@ typedef struct {
     size_t pos;
     Prog *pr;
     bool failed;
+    bool sha_module;
 } Parser;
 
 static void p_err(Parser *ps, const char *fmt, ...) {
@@ -1489,6 +1490,11 @@ static void p_atom(Parser *ps) {
                     ins.op = OP_CALL;
                     ins.s0 = xstrdup(t.text);
                     ins.n_arg = n;
+                    /* Only calls from the internal SHA module may use the
+                       native transform.  A same-named user function must
+                       retain ordinary function-call semantics. */
+                    if (ps->sha_module && n == 0 && strcmp(t.text, "sha256_block") == 0)
+                        ins.flags = 1;
                     prog_emit(ps->pr, ins);
                 }
             }
@@ -3232,10 +3238,10 @@ static void vm_run_from(VM *vm, size_t start_pc) {
             }
             case OP_CALL: {
                 int n = (int)ins->n_arg;
-                /* Internal SHA module hook.  The same-named Jytron function is
-                   the scalar fallback for older VMs; when its two global
-                   pack8 buffers exist, use the native C11 transform here. */
-                if (n == 0 && strcmp(ins->s0, "sha256_block") == 0) {
+                /* Internal SHA module hook.  The parser marks only calls
+                   from selfhost/sha256.jy; same-named user functions use
+                   the ordinary fallback below. */
+                if ((ins->flags & 1) && n == 0 && strcmp(ins->s0, "sha256_block") == 0) {
                     ArrayBuf *state = vm_find_arr(vm, "sh_state_buf");
                     ArrayBuf *block = vm_find_arr(vm, "sh_block");
                     if (state && block && state->kind == ARR_PAK8 && block->kind == ARR_PAK8 &&
@@ -5422,14 +5428,14 @@ static void print_bytecode(const Prog *pr) {
     }
 }
 
-static bool parse_line(Prog *pr, const char *line, int lineno) {
+static bool parse_line(Prog *pr, const char *line, int lineno, bool sha_module) {
     TokList tl = {0};
     lex_line(line, &tl);
     if (tl.len == 0) {
         toklist_free(&tl);
         return true;
     }
-    Parser ps = {&tl, 0, pr, false};
+    Parser ps = {&tl, 0, pr, false, sha_module};
     bool ok = parse_statement(&ps);
     toklist_free(&tl);
     if (!ok) {
@@ -5466,7 +5472,7 @@ static int run_repl(void) {
         }
         size_t saved_code = pr.code_len;
         size_t saved_blocks = pr.block_len;
-        if (!parse_line(&pr, line, 0)) {
+        if (!parse_line(&pr, line, 0, false)) {
             pr.code_len = saved_code;
             pr.block_len = saved_blocks;
             continue;
@@ -5575,6 +5581,15 @@ static bool jy_parse_include_line(const char *line, char *rel_out, size_t rel_sz
     return (*p == '\0' || *p == '#');
 }
 
+static bool jy_is_sha_module_path(const char *path) {
+    static const char rel[] = "selfhost/sha256.jy";
+    static const char absolute_suffix[] = "/selfhost/sha256.jy";
+    size_t n = strlen(path);
+    if (n == sizeof(rel) - 1 && strcmp(path, rel) == 0) return true;
+    return n >= sizeof(absolute_suffix) - 1 &&
+           strcmp(path + n - (sizeof(absolute_suffix) - 1), absolute_suffix) == 0;
+}
+
 static bool parse_source_file_rec(Prog *pr, const char *path, IncCtx *inc) {
     char norm[4096];
     jy_norm_path(path, norm, sizeof(norm));
@@ -5593,6 +5608,7 @@ static bool parse_source_file_rec(Prog *pr, const char *path, IncCtx *inc) {
 
     const char *slash = strrchr(norm, '/');
     size_t dlen = slash ? (size_t)(slash - norm) : 0;
+    bool sha_module = jy_is_sha_module_path(norm);
 
     char *line = NULL;
     size_t cap = 0;
@@ -5624,7 +5640,7 @@ static bool parse_source_file_rec(Prog *pr, const char *path, IncCtx *inc) {
             ln++;
             continue;
         }
-        if (!parse_line(pr, line, ln++)) { ok = false; break; }
+        if (!parse_line(pr, line, ln++, sha_module)) { ok = false; break; }
     }
     free(line);
     fclose(f);
@@ -5946,7 +5962,7 @@ int main(int argc, char **argv) {
         char *save = NULL;
         int ln = 1;
         for (char *tok = strtok_r(dup, "\n;", &save); tok; tok = strtok_r(NULL, "\n;", &save), ln++) {
-            if (!parse_line(&pr, tok, ln)) { free(dup); prog_free(&pr); return 1; }
+            if (!parse_line(&pr, tok, ln, false)) { free(dup); prog_free(&pr); return 1; }
         }
         free(dup);
     } else {
