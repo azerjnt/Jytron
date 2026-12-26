@@ -1,0 +1,178 @@
+# selfhost/tests/test_sha256_file.jy — streaming file hash API parity
+include "../sha256.jy"
+
+ok = 1
+
+fn ts_hash_pattern(size)
+  pl = str_put(sh_path, 0, "/tmp/jytron_sha256_file_pattern.bin")
+  fd = file_open_wr(sh_path, pl)
+  if fd < 0
+    return 0 - 1
+  end
+  i = 0
+  while i < size
+    u8_write(sh_io, i, (i * 37 + 11) & 255)
+    i = i + 1
+  end
+  if file_write_at(sh_io, fd, 0, size) != size
+    file_close(fd)
+    return 0 - 2
+  end
+  file_close(fd)
+  return sh_hash_file(pl)
+end
+
+# Empty file: successful zero-byte hash, not an open/error result.
+pl = str_put(sh_path, 0, "/tmp/jytron_sha256_file_empty.bin")
+fd = file_open_wr(sh_path, pl)
+if fd < 0
+  print("FAIL empty create")
+  ok = 0
+else
+  file_close(fd)
+end
+n = sh_hash_file(pl)
+if n != 0
+  print("FAIL empty size")
+  ok = 0
+end
+if str_eq(sh_hex, 0, 64, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") != 1
+  print("FAIL empty digest")
+  ok = 0
+end
+
+# abc vector through the file API.
+pl = str_put(sh_path, 0, "/tmp/jytron_sha256_file_abc.bin")
+fd = file_open_wr(sh_path, pl)
+u8_write(sh_io, 0, 97)
+u8_write(sh_io, 1, 98)
+u8_write(sh_io, 2, 99)
+if file_write_at(sh_io, fd, 0, 3) != 3
+  print("FAIL abc write")
+  ok = 0
+end
+file_close(fd)
+n = sh_hash_file(pl)
+if n != 3
+  print("FAIL abc size")
+  ok = 0
+end
+if str_eq(sh_hex, 0, 64, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") != 1
+  print("FAIL abc digest")
+  ok = 0
+end
+
+# Padding boundaries and multi-block inputs use the same deterministic bytes.
+# Expected values are FIPS 180-4 SHA-256 of (i*37+11)&255.
+n = ts_hash_pattern(55)
+if n != 55
+  print("FAIL 55 size")
+  ok = 0
+end
+if str_eq(sh_hex, 0, 64, "2900465fcb533e05a158fd2b3be0e5e3b03740d83060aa3580e0d98a96bf2384") != 1
+  print("FAIL 55 digest")
+  ok = 0
+end
+n = ts_hash_pattern(56)
+if n != 56
+  print("FAIL 56 size")
+  ok = 0
+end
+if str_eq(sh_hex, 0, 64, "31454ff48ef36af2f08fd511bdc37d9d5855ac23e992e5ff5445cb6b7674a674") != 1
+  print("FAIL 56 digest")
+  ok = 0
+end
+n = ts_hash_pattern(64)
+if n != 64
+  print("FAIL 64 size")
+  ok = 0
+end
+if str_eq(sh_hex, 0, 64, "94eb5de4943613fd048dc93393ab06877405faa39c11f53e9386083339833e7e") != 1
+  print("FAIL 64 digest")
+  ok = 0
+end
+n = ts_hash_pattern(100)
+if n != 100
+  print("FAIL 100 size")
+  ok = 0
+end
+if str_eq(sh_hex, 0, 64, "5fb5d4b7ace49f5eac37422b8e1db12bab83cdbc2b7123abb61457e19c050d4c") != 1
+  print("FAIL 100 digest")
+  ok = 0
+end
+n = ts_hash_pattern(200)
+if n != 200
+  print("FAIL 200 size")
+  ok = 0
+end
+if str_eq(sh_hex, 0, 64, "5e48d64839a8bff5e2471507af6a49f9990817df437857f4a2007df41266e1b5") != 1
+  print("FAIL 200 digest")
+  ok = 0
+end
+
+# A 70-byte input with a 16-byte test chunk cap forces five chunks while
+# keeping the pure-Jytron AOT regression quick.  The expected value is
+# FIPS 180-4 SHA-256 of bytes (i*37+11)&255.
+pl = str_put(sh_path, 0, "/tmp/jytron_sha256_file_chunk.bin")
+fd = file_open_wr(sh_path, pl)
+i = 0
+while i < 70
+  u8_write(sh_io, i, (i * 37 + 11) & 255)
+  i = i + 1
+end
+if file_write_at(sh_io, fd, 0, 70) != 70
+  print("FAIL chunk write")
+  ok = 0
+end
+file_close(fd)
+n = sh_hash_file_chunk(pl, 16)
+if n != 70
+  print("FAIL chunk size")
+  print(n)
+  ok = 0
+end
+if str_eq(sh_hex, 0, 64, "54600d51dc1bbf04fb01cd5120f7797e4f5b974e224c8963865d1ecad1bf6d3c") != 1
+  print("FAIL chunk digest")
+  ok = 0
+end
+if sh_hash_file_chunk(pl, 0) != (0 - 1)
+  print("FAIL zero chunk cap rejection")
+  ok = 0
+end
+if sh_hash_file_chunk(pl, 65537) != (0 - 1)
+  print("FAIL oversized chunk cap rejection")
+  ok = 0
+end
+
+# Buffer API rejects negative and wraparound ranges without reading memory.
+if sh_update_buffer(0 - 1, 1) != (0 - 1)
+  print("FAIL buffer negative offset")
+  ok = 0
+end
+if sh_update_buffer(0, 0 - 1) != (0 - 1)
+  print("FAIL buffer negative length")
+  ok = 0
+end
+if sh_update_buffer(65535, 2) != (0 - 1)
+  print("FAIL buffer wraparound")
+  ok = 0
+end
+if sh_update_buffer(0, 65537) != (0 - 1)
+  print("FAIL buffer oversized length")
+  ok = 0
+end
+
+# Missing files are ordinary errors and do not leave a partial digest result.
+pl = str_put(sh_path, 0, "/tmp/jytron_sha256_file_missing_7c19.bin")
+n = sh_hash_file(pl)
+if n != (0 - 1)
+  print("FAIL missing file result")
+  print(n)
+  ok = 0
+end
+
+if ok == 1
+  print("TEST SHA256 FILE ALL PASSED")
+else
+  print("TEST SHA256 FILE FAILED")
+end

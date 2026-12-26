@@ -19,7 +19,7 @@ pack8 cli_arg[4096]
 pack8 cli_buf[65536]
 
 fn cli_print_help()
-  print("Jytron v2.4.0 (pure self-hosted Jytron ARM64)")
+  print("Jytron v2.4.1 (pure self-hosted Jytron ARM64)")
   print("Usage:")
   print("  jytron-cli --version")
   print("  jytron-cli --help")
@@ -40,39 +40,32 @@ fn cli_print_help()
 end
 
 fn cli_sha256_file(plen, has_out, olen)
-  fd = file_open(cli_arg, plen)
-  if fd < 0
+  if plen <= 0
     print("error: cannot open file")
     return 1
   end
-  sz = file_size(fd)
-  if sz < 0
-    file_close(fd)
+  if plen >= 4096
+    print("error: cannot open file")
+    return 1
+  end
+  buf_copy(sh_path, cli_arg, 0, 0, plen)
+  sz = sh_hash_file(plen)
+  if sz == (0 - 1)
+    print("error: cannot open file")
+    return 1
+  end
+  if sz == (0 - 2)
+    print("error: short read")
+    return 1
+  end
+  if sz == (0 - 3)
     print("error: cannot stat file")
     return 1
   end
-  sh_init()
-  off = 0
-  while off < sz
-    chk = sz - off
-    if chk > 65536
-      chk = 65536
-    end
-    got = file_read_at(cli_buf, fd, off, chk)
-    if got <= 0
-      file_close(fd)
-      print("error: short read")
-      return 1
-    end
-    j = 0
-    while j < got
-      sh_update_byte(u8_read(cli_buf, j))
-      j = j + 1
-    end
-    off = off + got
+  if sz < 0
+    print("error: cannot open file")
+    return 1
   end
-  file_close(fd)
-  sh_final()
   u8_write(sh_hex, 64, 10)
   if has_out == 1
     ol = argv(cli_arg, 3)
@@ -539,10 +532,10 @@ fn cli_main()
   end
   al = argv(cli_arg, 1)
   if str_eq(cli_arg, 0, al, "--version") == 1
-    print("Jytron v2.4.0 (pure self-hosted Jytron)")
+    print("Jytron v2.4.1 (pure self-hosted Jytron)")
     return 0
   elif str_eq(cli_arg, 0, al, "-V") == 1
-    print("Jytron v2.4.0 (pure self-hosted Jytron)")
+    print("Jytron v2.4.1 (pure self-hosted Jytron)")
     return 0
   elif str_eq(cli_arg, 0, al, "--help") == 1
     return cli_print_help()
