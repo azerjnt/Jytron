@@ -1,6 +1,9 @@
 name: ARM64 bootstrap validation
 
 on:
+  pull_request:
+    paths:
+      - .github/workflows/arm64-bootstrap.yml
   workflow_dispatch:
 
 jobs:
