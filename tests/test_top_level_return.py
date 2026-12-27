@@ -38,7 +38,7 @@ def run_emu(elf: Path, argv: list[str] | None = None, max_steps: int = 10_000_00
 class TopLevelReturnTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        subprocess.run(["make", "-C", str(ROOT / "native"), "jytron"], check=True)
+        subprocess.run(["make", "-C", str(ROOT / "native"), "jytron", "jytronc"], check=True)
 
     def test_native_source_and_c_aot_status(self) -> None:
         with tempfile.TemporaryDirectory() as d:

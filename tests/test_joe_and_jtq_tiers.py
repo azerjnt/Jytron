@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -89,6 +90,17 @@ def _make_f32_bytes(n: int) -> bytes:
 
 
 class TestJoEAndJtqTiers(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        if (
+            not Path(JYTRON_BIN).is_file()
+            or not Path(JYTRONC_BIN).is_file()
+            or not Path(GGUF2JTQ2_BIN).is_file()
+        ):
+            subprocess.run(["make", "-C", str(ROOT / "native"), "all"], check=True)
+        if not (ROOT / "native" / "jquant" / "gguf2jtq2").is_file():
+            subprocess.run(["make", "-C", str(ROOT / "native" / "jquant"), "all"], check=True)
+
     def test_joe_pure_jytron_vm_and_arm64_aot(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             src = Path(td) / "joe_test.jy"
@@ -111,7 +123,7 @@ class TestJoEAndJtqTiers(unittest.TestCase):
             self.assertTrue(elf.is_file() and elf.stat().st_size > 0)
 
             emu = subprocess.run(
-                ["python3", str(ROOT / "tests" / "run_arm64_emu.py"), str(elf), str(fix)],
+                [sys.executable, str(ROOT / "tests" / "run_arm64_emu.py"), str(elf), str(fix)],
                 capture_output=True,
                 text=True,
                 timeout=30,
@@ -371,7 +383,7 @@ m_rc = main_mv()
                 cc = subprocess.run([JYTRONC_BIN, str(prog), "-o", str(elf)], capture_output=True, text=True, timeout=30)
                 self.assertEqual(cc.returncode, 0, cc.stdout + cc.stderr)
                 emu = subprocess.run(
-                    ["python3", str(ROOT / "tests" / "run_arm64_emu.py"), str(elf), str(out_gguf)],
+                    [sys.executable, str(ROOT / "tests" / "run_arm64_emu.py"), str(elf), str(out_gguf)],
                     capture_output=True,
                     text=True,
                     timeout=30,
@@ -395,7 +407,7 @@ m_rc = main_mv()
             )
             res = subprocess.run(
                 [
-                    "python3",
+                    sys.executable,
                     str(ROOT / "tools" / "jtq_mirror_publish.py"),
                     "build",
                     "--in",
