@@ -138,6 +138,25 @@ array ts_moe_idx[8]
 f32 ts_moe_w[8]
 f32 ts_moe_acc[8192]
 
+# JoE (Jytron-optimized Experts) integrated runtime state (zero pointer, flat SoA)
+# ts_joe_cfg:
+#   [0]=adaptive_on (0=exact parity fixed K, 1=confidence adaptive top-K)
+#   [1]=k_min (default 1)
+#   [2]=conf_mass_pm (default 850)
+#   [3]=margin_x100 (default 200 -> 2.00)
+#   [4]=pin_thresh (default 2 accesses -> keep in page cache, skip MADV_DONTNEED!)
+#   [5]=last_k_act
+#   [6]=prefetch_issued
+#   [7]=hot_pin_saves
+#   [8]=last_health_pm
+#   [9]=stall_free_on
+array ts_joe_cfg[12]
+array ts_joe_hot[64]
+array ts_joe_load[64]
+array ts_joe_trans[1024]
+array ts_joe_prev[1]
+f32 ts_joe_raw_l[64]
+
 # GGUF tokenizer mmap offset/len tables (up to 262,144 vocab entries, demand-paged)
 array ts_tok_off[262144]
 array ts_tok_len[262144]
@@ -4666,7 +4685,61 @@ fn ts_stream_ffn_layer(layer, d, ffn, norm_kind)
   return 0
 end
 
-# Wave 9: Sparse top-K MoE streaming layer (reads ONLY K active experts from mmap/pread64)
+fn ts_joe_health_pm(n_exp)
+  if n_exp <= 0
+    return 0
+  end
+  if n_exp > 64
+    n_exp = 64
+  end
+  tot = 0
+  active = 0
+  mx = 0
+  i = 0
+  while i < n_exp
+    c = ts_joe_load[i]
+    tot = tot + c
+    if c > 0
+      active = active + 1
+    end
+    if c > mx
+      mx = c
+    end
+    i = i + 1
+  end
+  if tot <= 0
+    return 1000
+  end
+  cov_pm = (active * 1000) / n_exp
+  bal_pm = (tot * 1000) / (mx * n_exp)
+  if bal_pm > 1000
+    bal_pm = 1000
+  end
+  return (cov_pm + bal_pm) / 2
+end
+
+fn ts_joe_reset()
+  i = 0
+  while i < 64
+    ts_joe_hot[i] = 0
+    ts_joe_load[i] = 0
+    i = i + 1
+  end
+  i = 0
+  while i < 1024
+    ts_joe_trans[i] = 0
+    i = i + 1
+  end
+  ts_joe_prev[0] = 0 - 1
+  ts_joe_cfg[4] = 2
+  ts_joe_cfg[5] = 0
+  ts_joe_cfg[6] = 0
+  ts_joe_cfg[7] = 0
+  ts_joe_cfg[8] = 1000
+  return 0
+end
+
+# Wave 9: Sparse top-K JoE/MoE streaming layer (HOT pin + predictive MADV_WILLNEED + adaptive top-K)
 fn ts_stream_moe_layer(layer, d, norm_kind)
   lb = layer * 16
   n_exp = ts_st[32]
@@ -4713,12 +4786,15 @@ fn ts_stream_moe_layer(layer, d, norm_kind)
     i = 0
     while i < n_exp
       ts_moe_logits[i] = ts_mv_out[i]
+      ts_joe_raw_l[i] = ts_mv_out[i]
       i = i + 1
     end
   else
     i = 0
     while i < n_exp
-      ts_moe_logits[i] = ts_dot_row_tensor(ro, rt, d, i, 1)
+      rv = ts_dot_row_tensor(ro, rt, d, i, 1)
+      ts_moe_logits[i] = rv
+      ts_joe_raw_l[i] = rv
       i = i + 1
     end
   end
@@ -4743,6 +4819,99 @@ fn ts_stream_moe_layer(layer, d, norm_kind)
     ts_moe_w[ki] = joe_weights[ki]
     ki = ki + 1
   end
+  # JoE Adaptive Top-K (enabled when ts_joe_cfg[0] != 0; default 0 keeps exact OLMoE parity)
+  k_act = rc
+  if ts_joe_cfg[0] != 0
+    if rc >= 2
+      k_min = ts_joe_cfg[1]
+      if k_min < 1
+        k_min = 1
+      end
+      if k_min > rc
+        k_min = rc
+      end
+      mass_pm = ts_joe_cfg[2]
+      if mass_pm <= 0
+        mass_pm = 850
+      end
+      marg_x100 = ts_joe_cfg[3]
+      top1_l = ts_joe_raw_l[ts_moe_idx[0]]
+      top2_l = ts_joe_raw_l[ts_moe_idx[1]]
+      fast_exit = 0
+      if marg_x100 > 0
+        if (top1_l - top2_l) >= float(marg_x100) * 0.01
+          fast_exit = 1
+        end
+      end
+      if fast_exit == 1
+        k_act = k_min
+      else
+        target_m = float(mass_pm) * 0.001
+        cum = 0.0
+        decided = 0
+        c = 0
+        while c < rc
+          cum = cum + joe_probs[ts_moe_idx[c]]
+          if decided == 0
+            if c + 1 >= k_min
+              if cum >= target_m
+                k_act = c + 1
+                decided = 1
+              end
+            end
+          end
+          c = c + 1
+        end
+      end
+      if renormalize != 0
+        wsum = 0.0
+        ki = 0
+        while ki < k_act
+          wsum = wsum + ts_moe_w[ki]
+          ki = ki + 1
+        end
+        if wsum > 0.0
+          inv_w = 1.0 / wsum
+          ki = 0
+          while ki < k_act
+            ts_moe_w[ki] = ts_moe_w[ki] * inv_w
+            ki = ki + 1
+          end
+        end
+      end
+    end
+  end
+  ts_joe_cfg[5] = k_act
+  # JoE online transition learning + load monitoring
+  top1_e = ts_moe_idx[0]
+  if n_exp <= 32
+    prev_e = ts_joe_prev[0]
+    if prev_e >= 0
+      if prev_e < n_exp
+        tidx = prev_e * n_exp + top1_e
+        tv = ts_joe_trans[tidx] + 2
+        if tv > 256
+          rb_t = prev_e * n_exp
+          tj = 0
+          while tj < n_exp
+            ts_joe_trans[rb_t + tj] = ts_joe_trans[rb_t + tj] >> 1
+            tj = tj + 1
+          end
+          tv = (tv >> 1) + 1
+        end
+        ts_joe_trans[tidx] = tv
+      end
+    end
+    ts_joe_prev[0] = top1_e
+  end
+  ki = 0
+  while ki < k_act
+    ei = ts_moe_idx[ki]
+    ts_joe_hot[ei] = ts_joe_hot[ei] + 1
+    ts_joe_load[ei] = ts_joe_load[ei] + 1
+    ki = ki + 1
+  end
+  ts_joe_cfg[8] = ts_joe_health_pm(n_exp)
   i = 0
   while i < d
     ts_moe_acc[i] = 0.0
@@ -4760,8 +4929,39 @@ fn ts_stream_moe_layer(layer, d, norm_kind)
   exp_g_sz = ffn_e * rb_g
   exp_u_sz = ffn_e * rb_u
   exp_d_sz = d * rb_d
+  pin_th = ts_joe_cfg[4]
+  if pin_th < 2
+    pin_th = 2
+  end
+  # JoE predictive MADV_WILLNEED (3) prefetch for next cold co-activated expert
+  if ts_st[26] == 1
+    if ts_st[25] == 1
+      if n_exp <= 32
+        rb_p = top1_e * n_exp
+        pf_e = 0 - 1
+        pf_c = 0
+        pe = 0
+        while pe < n_exp
+          if ts_joe_hot[pe] < pin_th
+            pc = ts_joe_trans[rb_p + pe]
+            if pc > pf_c
+              pf_c = pc
+              pf_e = pe
+            end
+          end
+          pe = pe + 1
+        end
+        if pf_e >= 0
+          tmp = file_madvise(ts_mmap_meta, go_base + pf_e * exp_g_sz, exp_g_sz, 3)
+          tmp = file_madvise(ts_mmap_meta, uo_base + pf_e * exp_u_sz, exp_u_sz, 3)
+          tmp = file_madvise(ts_mmap_meta, do_base + pf_e * exp_d_sz, exp_d_sz, 3)
+          ts_joe_cfg[6] = ts_joe_cfg[6] + 1
+        end
+      end
+    end
+  end
   ki = 0
-  while ki < k_use
+  while ki < k_act
     eid = ts_moe_idx[ki]
     ew = ts_moe_w[ki]
     go = ts_expert_base(go_base, gt, eid, ffn_e, exp_g_sz)
@@ -4847,11 +5047,16 @@ fn ts_stream_moe_layer(layer, d, norm_kind)
       end
       r0 = r0 + ch
     end
+    # JoE HOT expert pinning: ONLY release cold experts (freq < pin_thresh) with MADV_DONTNEED!
     if ts_st[26] == 1
       if ts_st[25] == 1
-        tmp = file_madvise(ts_mmap_meta, go, exp_g_sz, 4)
-        tmp = file_madvise(ts_mmap_meta, uo, exp_u_sz, 4)
-        tmp = file_madvise(ts_mmap_meta, dn, exp_d_sz, 4)
+        if ts_joe_hot[eid] < pin_th
+          tmp = file_madvise(ts_mmap_meta, go, exp_g_sz, 4)
+          tmp = file_madvise(ts_mmap_meta, uo, exp_u_sz, 4)
+          tmp = file_madvise(ts_mmap_meta, dn, exp_d_sz, 4)
+        else
+          ts_joe_cfg[7] = ts_joe_cfg[7] + 1
+        end
       end
     end
     ki = ki + 1

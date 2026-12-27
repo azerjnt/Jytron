@@ -2,50 +2,137 @@
 # Replaces native/jytron_models.h catalog metadata, alias lookup, filename safety, and RAM fit logic.
 # Zero C, zero Python, zero libc.
 
-# Catalog layout: 12 built-in models (matches native/jytron_models.h JY_MODEL_CATALOG)
+# Catalog layout: 12 built-in models (matches native/jytron_models.h JY_MODEL_CATALOG — JTQ unified!)
 array mdl_bytes[16]
 array mdl_ram_mb[16]
+array mdl_params_m[16]
+array mdl_is_joe[16]
 array mdl_count[2]
 
 fn mdl_init()
   mdl_count[0] = 12
-  # 0: smollm        -> SmolLM2-135M-Instruct-Q4_0.gguf        (91.9 MB, 256 MB RAM)
+  # 0: smollm        -> SmolLM2-135M-Instruct.JTQ.jtq.gguf
   mdl_bytes[0] = 91893088
   mdl_ram_mb[0] = 256
-  # 1: smollm:135m   -> SmolLM2-135M-Instruct-Q4_0.gguf        (91.9 MB, 256 MB RAM)
+  mdl_params_m[0] = 135
+  mdl_is_joe[0] = 0
+  # 1: smollm:135m   -> SmolLM2-135M-Instruct.JTQ.jtq.gguf
   mdl_bytes[1] = 91893088
   mdl_ram_mb[1] = 256
-  # 2: smollm:q4k    -> SmolLM2-135M-Instruct-Q4_K_M.gguf     (105.5 MB, 320 MB RAM)
-  mdl_bytes[2] = 105454432
-  mdl_ram_mb[2] = 320
-  # 3: smollm:q5     -> SmolLM2-135M-Instruct-Q5_K_M.gguf      (112.1 MB, 320 MB RAM)
+  mdl_params_m[1] = 135
+  mdl_is_joe[1] = 0
+  # 2: smollm:mini   -> SmolLM2-135M-Instruct.JTQ2.jtq.gguf
+  mdl_bytes[2] = 88202080
+  mdl_ram_mb[2] = 220
+  mdl_params_m[2] = 135
+  mdl_is_joe[2] = 0
+  # 3: smollm:hq     -> SmolLM2-135M-Instruct.JTQ4.jtq.gguf
   mdl_bytes[3] = 112103776
   mdl_ram_mb[3] = 320
-  # 4: qwen:0.5b     -> Qwen2.5-0.5B-Instruct-Q4_0.gguf        (353.0 MB, 600 MB RAM)
+  mdl_params_m[3] = 135
+  mdl_is_joe[3] = 0
+  # 4: qwen:0.5b     -> Qwen2.5-0.5B-Instruct.JTQ.jtq.gguf
   mdl_bytes[4] = 352972352
   mdl_ram_mb[4] = 600
-  # 5: qwen:0.5b-q4km -> Qwen2.5-0.5B-Instruct-Q4_K_M.gguf     (398.0 MB, 680 MB RAM)
+  mdl_params_m[4] = 494
+  mdl_is_joe[4] = 0
+  # 5: qwen:0.5b-hq  -> Qwen2.5-0.5B-Instruct.JTQ4.jtq.gguf
   mdl_bytes[5] = 398000000
   mdl_ram_mb[5] = 680
-  # 6: qwen:1.5b     -> Qwen2.5-1.5B-Instruct-Q4_K_M.gguf      (986.0 MB, 1400 MB RAM)
-  mdl_bytes[6] = 986048768
-  mdl_ram_mb[6] = 1400
-  # 7: qwen:3b       -> Qwen2.5-3B-Instruct-Q4_K_M.gguf        (1929.9 MB, 2600 MB RAM)
-  mdl_bytes[7] = 1929903264
-  mdl_ram_mb[7] = 2600
-  # 8: deepseek      -> DeepSeek-R1-Distill-Qwen-1.5B-IQ4_NL   (1067.6 MB, 1450 MB RAM)
+  mdl_params_m[5] = 494
+  mdl_is_joe[5] = 0
+  # 6: qwen:1.5b     -> Qwen2.5-1.5B-Instruct.JTQ.jtq.gguf
+  mdl_bytes[6] = 676304992
+  mdl_ram_mb[6] = 950
+  mdl_params_m[6] = 1540
+  mdl_is_joe[6] = 0
+  # 7: qwen:3b       -> Qwen2.5-3B-Instruct.JTQ.jtq.gguf
+  mdl_bytes[7] = 1274756256
+  mdl_ram_mb[7] = 1700
+  mdl_params_m[7] = 3090
+  mdl_is_joe[7] = 0
+  # 8: deepseek      -> DeepSeek-R1-Distill-Qwen-1.5B.JTQ.jtq.gguf
   mdl_bytes[8] = 1067603552
   mdl_ram_mb[8] = 1450
-  # 9: deepseek:1.5b -> DeepSeek-R1-Distill-Qwen-1.5B-IQ4_NL   (1067.6 MB, 1450 MB RAM)
+  mdl_params_m[8] = 1540
+  mdl_is_joe[8] = 0
+  # 9: deepseek:1.5b -> DeepSeek-R1-Distill-Qwen-1.5B.JTQ.jtq.gguf
   mdl_bytes[9] = 1067603552
   mdl_ram_mb[9] = 1450
-  # 10: olmoe        -> OLMoE-1B-7B-0924-Instruct-Q4_K_M.gguf  (4213.5 MB, 4300 MB RAM, MoE stream)
-  mdl_bytes[10] = 4213513024
-  mdl_ram_mb[10] = 4300
-  # 11: olmoe:1b-7b  -> OLMoE-1B-7B-0924-Instruct-Q4_K_M.gguf  (4213.5 MB, 4300 MB RAM, MoE stream)
-  mdl_bytes[11] = 4213513024
-  mdl_ram_mb[11] = 4300
+  mdl_params_m[9] = 1540
+  mdl_is_joe[9] = 0
+  # 10: joe          -> OLMoE-1B-7B-0924-Instruct.JTQ.jtq.gguf (sparse JoE stream)
+  mdl_bytes[10] = 2562763584
+  mdl_ram_mb[10] = 1200
+  mdl_params_m[10] = 6900
+  mdl_is_joe[10] = 1
+  # 11: joe:1b-7b    -> OLMoE-1B-7B-0924-Instruct.JTQ.jtq.gguf (sparse JoE stream)
+  mdl_bytes[11] = 2562763584
+  mdl_ram_mb[11] = 1200
+  mdl_params_m[11] = 6900
+  mdl_is_joe[11] = 1
   return 0
+end
+
+# Device-aware JTQ tier sizing (parity with native/jytron_models.h)
+# tier: 2=JTQ2 (2.20 bpw), 4=JTQ4 (3.90 bpw), 8=JTQ8 (6.22 bpw), 16=JTQ16 (16.00 bpw)
+fn mdl_jtq_est_ram_mb(params_m, tier, is_joe)
+  bpw_x100 = 220
+  if tier == 4
+    bpw_x100 = 390
+  elif tier == 8
+    bpw_x100 = 622
+  elif tier == 16
+    bpw_x100 = 1600
+  end
+  fmb = (params_m * bpw_x100) / 839
+  if fmb < 16
+    fmb = 16
+  end
+  if is_joe != 0
+    act = (fmb * 35) / 100
+    if act > 1200
+      act = 1200
+    end
+    return act + 512
+  end
+  return (fmb * 125) / 100 + 512
+end
+
+# Returns bitmask of fitting tiers: bit0=JTQ2, bit1=JTQ4, bit2=JTQ8, bit3=JTQ16
+fn mdl_jtq_fit_mask(avail_mb, params_m, is_joe)
+  mask = 0
+  if mdl_jtq_est_ram_mb(params_m, 2, is_joe) <= avail_mb
+    mask = mask | 1
+  end
+  if mdl_jtq_est_ram_mb(params_m, 4, is_joe) <= avail_mb
+    mask = mask | 2
+  end
+  if mdl_jtq_est_ram_mb(params_m, 8, is_joe) <= avail_mb
+    mask = mask | 4
+  end
+  if mdl_jtq_est_ram_mb(params_m, 16, is_joe) <= avail_mb
+    mask = mask | 8
+  end
+  return mask
+end
+
+# Recommends JTQ tier (2, 4, 8, or 16); auto-selects 2 on tight devices.
+fn mdl_jtq_recommend(avail_mb, params_m, is_joe)
+  mask = mdl_jtq_fit_mask(avail_mb, params_m, is_joe)
+  if (mask & 2) != 0
+    return 4
+  end
+  if (mask & 1) != 0
+    return 2
+  end
+  if (mask & 4) != 0
+    return 8
+  end
+  if (mask & 8) != 0
+    return 16
+  end
+  return 2
 end
 
 # Validate safe basename in mdl_q[0..ln-1] (reject empty, '.', '..', '/', '\', control chars)
@@ -131,13 +218,13 @@ fn mdl_find_alias(ln)
     return 0
   elif str_eq(mdl_q, 0, ln, "smollm:135m") == 1
     return 1
-  elif str_eq(mdl_q, 0, ln, "smollm:q4k") == 1
+  elif str_eq(mdl_q, 0, ln, "smollm:mini") == 1
     return 2
-  elif str_eq(mdl_q, 0, ln, "smollm:q5") == 1
+  elif str_eq(mdl_q, 0, ln, "smollm:hq") == 1
     return 3
   elif str_eq(mdl_q, 0, ln, "qwen:0.5b") == 1
     return 4
-  elif str_eq(mdl_q, 0, ln, "qwen:0.5b-q4km") == 1
+  elif str_eq(mdl_q, 0, ln, "qwen:0.5b-hq") == 1
     return 5
   elif str_eq(mdl_q, 0, ln, "qwen:1.5b") == 1
     return 6
@@ -147,9 +234,9 @@ fn mdl_find_alias(ln)
     return 8
   elif str_eq(mdl_q, 0, ln, "deepseek:1.5b") == 1
     return 9
-  elif str_eq(mdl_q, 0, ln, "olmoe") == 1
+  elif str_eq(mdl_q, 0, ln, "joe") == 1
     return 10
-  elif str_eq(mdl_q, 0, ln, "olmoe:1b-7b") == 1
+  elif str_eq(mdl_q, 0, ln, "joe:1b-7b") == 1
     return 11
   end
   return 0 - 1
@@ -186,40 +273,40 @@ fn mdl_get_catalog(idx)
   mdl_last[1] = 0
   if idx == 0
     mdl_last[0] = str_put(mdl_repo, 0, "bartowski/SmolLM2-135M-Instruct-GGUF")
-    mdl_last[1] = str_put(mdl_file, 0, "SmolLM2-135M-Instruct-Q4_0.gguf")
+    mdl_last[1] = str_put(mdl_file, 0, "SmolLM2-135M-Instruct.JTQ.jtq.gguf")
   elif idx == 1
     mdl_last[0] = str_put(mdl_repo, 0, "bartowski/SmolLM2-135M-Instruct-GGUF")
-    mdl_last[1] = str_put(mdl_file, 0, "SmolLM2-135M-Instruct-Q4_0.gguf")
+    mdl_last[1] = str_put(mdl_file, 0, "SmolLM2-135M-Instruct.JTQ.jtq.gguf")
   elif idx == 2
     mdl_last[0] = str_put(mdl_repo, 0, "bartowski/SmolLM2-135M-Instruct-GGUF")
-    mdl_last[1] = str_put(mdl_file, 0, "SmolLM2-135M-Instruct-Q4_K_M.gguf")
+    mdl_last[1] = str_put(mdl_file, 0, "SmolLM2-135M-Instruct.JTQ2.jtq.gguf")
   elif idx == 3
     mdl_last[0] = str_put(mdl_repo, 0, "bartowski/SmolLM2-135M-Instruct-GGUF")
-    mdl_last[1] = str_put(mdl_file, 0, "SmolLM2-135M-Instruct-Q5_K_M.gguf")
+    mdl_last[1] = str_put(mdl_file, 0, "SmolLM2-135M-Instruct.JTQ4.jtq.gguf")
   elif idx == 4
     mdl_last[0] = str_put(mdl_repo, 0, "bartowski/Qwen2.5-0.5B-Instruct-GGUF")
-    mdl_last[1] = str_put(mdl_file, 0, "Qwen2.5-0.5B-Instruct-Q4_0.gguf")
+    mdl_last[1] = str_put(mdl_file, 0, "Qwen2.5-0.5B-Instruct.JTQ.jtq.gguf")
   elif idx == 5
     mdl_last[0] = str_put(mdl_repo, 0, "bartowski/Qwen2.5-0.5B-Instruct-GGUF")
-    mdl_last[1] = str_put(mdl_file, 0, "Qwen2.5-0.5B-Instruct-Q4_K_M.gguf")
+    mdl_last[1] = str_put(mdl_file, 0, "Qwen2.5-0.5B-Instruct.JTQ4.jtq.gguf")
   elif idx == 6
     mdl_last[0] = str_put(mdl_repo, 0, "bartowski/Qwen2.5-1.5B-Instruct-GGUF")
-    mdl_last[1] = str_put(mdl_file, 0, "Qwen2.5-1.5B-Instruct-Q4_K_M.gguf")
+    mdl_last[1] = str_put(mdl_file, 0, "Qwen2.5-1.5B-Instruct.JTQ.jtq.gguf")
   elif idx == 7
     mdl_last[0] = str_put(mdl_repo, 0, "bartowski/Qwen2.5-3B-Instruct-GGUF")
-    mdl_last[1] = str_put(mdl_file, 0, "Qwen2.5-3B-Instruct-Q4_K_M.gguf")
+    mdl_last[1] = str_put(mdl_file, 0, "Qwen2.5-3B-Instruct.JTQ.jtq.gguf")
   elif idx == 8
     mdl_last[0] = str_put(mdl_repo, 0, "bartowski/DeepSeek-R1-Distill-Qwen-1.5B-GGUF")
-    mdl_last[1] = str_put(mdl_file, 0, "DeepSeek-R1-Distill-Qwen-1.5B-IQ4_NL.gguf")
+    mdl_last[1] = str_put(mdl_file, 0, "DeepSeek-R1-Distill-Qwen-1.5B.JTQ.jtq.gguf")
   elif idx == 9
     mdl_last[0] = str_put(mdl_repo, 0, "bartowski/DeepSeek-R1-Distill-Qwen-1.5B-GGUF")
-    mdl_last[1] = str_put(mdl_file, 0, "DeepSeek-R1-Distill-Qwen-1.5B-IQ4_NL.gguf")
+    mdl_last[1] = str_put(mdl_file, 0, "DeepSeek-R1-Distill-Qwen-1.5B.JTQ.jtq.gguf")
   elif idx == 10
     mdl_last[0] = str_put(mdl_repo, 0, "bartowski/OLMoE-1B-7B-0924-Instruct-GGUF")
-    mdl_last[1] = str_put(mdl_file, 0, "OLMoE-1B-7B-0924-Instruct-Q4_K_M.gguf")
+    mdl_last[1] = str_put(mdl_file, 0, "OLMoE-1B-7B-0924-Instruct.JTQ.jtq.gguf")
   elif idx == 11
     mdl_last[0] = str_put(mdl_repo, 0, "bartowski/OLMoE-1B-7B-0924-Instruct-GGUF")
-    mdl_last[1] = str_put(mdl_file, 0, "OLMoE-1B-7B-0924-Instruct-Q4_K_M.gguf")
+    mdl_last[1] = str_put(mdl_file, 0, "OLMoE-1B-7B-0924-Instruct.JTQ.jtq.gguf")
   else
     return 0 - 1
   end
@@ -242,13 +329,13 @@ fn mdl_print_catalog(avail_mb)
     elif i == 1
       print("smollm:135m")
     elif i == 2
-      print("smollm:q4k")
+      print("smollm:mini")
     elif i == 3
-      print("smollm:q5")
+      print("smollm:hq")
     elif i == 4
       print("qwen:0.5b")
     elif i == 5
-      print("qwen:0.5b-q4km")
+      print("qwen:0.5b-hq")
     elif i == 6
       print("qwen:1.5b")
     elif i == 7
@@ -258,9 +345,9 @@ fn mdl_print_catalog(avail_mb)
     elif i == 9
       print("deepseek:1.5b")
     elif i == 10
-      print("olmoe")
+      print("joe")
     elif i == 11
-      print("olmoe:1b-7b")
+      print("joe:1b-7b")
     end
     print(sz_mb)
     print(mdl_ram_mb[i])

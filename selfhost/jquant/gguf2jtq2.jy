@@ -177,8 +177,145 @@ end
 
 
 
+# Substring match inside g2_names[noff..noff+nlen-1] for ASCII pattern
+fn g2_name_has_gate_inp(noff, nlen)
+  # match "gate_inp" (len 8)
+  if nlen < 8
+    return 0
+  end
+  i = 0
+  while i <= nlen - 8
+    if u8_read(g2_names, noff + i) == 103
+      if u8_read(g2_names, noff + i + 1) == 97
+        if u8_read(g2_names, noff + i + 2) == 116
+          if u8_read(g2_names, noff + i + 3) == 101
+            if u8_read(g2_names, noff + i + 4) == 95
+              if u8_read(g2_names, noff + i + 5) == 105
+                if u8_read(g2_names, noff + i + 6) == 110
+                  if u8_read(g2_names, noff + i + 7) == 112
+                    return 1
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+    i = i + 1
+  end
+  return 0
+end
+
+fn g2_name_has_router(noff, nlen)
+  # match "router" (len 6)
+  if nlen < 6
+    return 0
+  end
+  i = 0
+  while i <= nlen - 6
+    if u8_read(g2_names, noff + i) == 114
+      if u8_read(g2_names, noff + i + 1) == 111
+        if u8_read(g2_names, noff + i + 2) == 117
+          if u8_read(g2_names, noff + i + 3) == 116
+            if u8_read(g2_names, noff + i + 4) == 101
+              if u8_read(g2_names, noff + i + 5) == 114
+                return 1
+              end
+            end
+          end
+        end
+      end
+    end
+    i = i + 1
+  end
+  return 0
+end
+
+fn g2_name_has_norm_or_bias(noff, nlen)
+  # match "norm" (len 4) or "bias" (len 4)
+  if nlen < 4
+    return 0
+  end
+  i = 0
+  while i <= nlen - 4
+    c0 = u8_read(g2_names, noff + i)
+    if c0 == 110
+      if u8_read(g2_names, noff + i + 1) == 111
+        if u8_read(g2_names, noff + i + 2) == 114
+          if u8_read(g2_names, noff + i + 3) == 109
+            return 1
+          end
+        end
+      end
+    elif c0 == 98
+      if u8_read(g2_names, noff + i + 1) == 105
+        if u8_read(g2_names, noff + i + 2) == 97
+          if u8_read(g2_names, noff + i + 3) == 115
+            return 1
+          end
+        end
+      end
+    end
+    i = i + 1
+  end
+  return 0
+end
+
+fn g2_name_layer_idx(noff, nlen)
+  # parse "blk.<N>." -> N, or -1
+  if nlen < 6
+    return 0 - 1
+  end
+  i = 0
+  while i <= nlen - 5
+    if u8_read(g2_names, noff + i) == 98
+      if u8_read(g2_names, noff + i + 1) == 108
+        if u8_read(g2_names, noff + i + 2) == 107
+          if u8_read(g2_names, noff + i + 3) == 46
+            v = 0
+            j = i + 4
+            got = 0
+            while j < nlen
+              ch = u8_read(g2_names, noff + j)
+              if ch >= 48
+                if ch <= 57
+                  v = v * 10 + (ch - 48)
+                  got = 1
+                else
+                  j = nlen
+                end
+              else
+                j = nlen
+              end
+              j = j + 1
+            end
+            if got == 1
+              return v
+            end
+          end
+        end
+      end
+    end
+    i = i + 1
+  end
+  return 0 - 1
+end
+
 fn g2_should_convert(idx, quant_embd)
   if g2_t_nd[idx] != 2
+    return 0
+  end
+  noff = g2_t_noff[idx]
+  nlen = g2_t_nlen[idx]
+  # Protect MoE/JoE routers, norms & biases unconditionally!
+  if g2_name_has_norm_or_bias(noff, nlen) == 1
+    return 0
+  end
+  if g2_name_has_gate_inp(noff, nlen) == 1
+    return 0
+  end
+  if g2_name_has_router(noff, nlen) == 1
     return 0
   end
   if g2_dequant_supported(g2_t_typ[idx]) == 0
@@ -196,8 +333,6 @@ fn g2_should_convert(idx, quant_embd)
     return 0
   end
   if quant_embd == 0
-    noff = g2_t_noff[idx]
-    nlen = g2_t_nlen[idx]
     if str_eq(g2_names, noff, nlen, "token_embd.weight") == 1
       return 0
     end
@@ -966,6 +1101,7 @@ fn g2_main()
   esc_frac = 0.0
   esc_override = 0 - 1.0
   use_gptq = 0
+  edge_boost = 0
   quant_embd = 0
   calc_sqnr = 1
   use_dimp = 0
@@ -978,7 +1114,13 @@ fn g2_main()
     if str_eq(g2_arg, 0, al, "--preset") == 1
       ai = ai + 1
       pl = argv(g2_arg, ai)
-      if str_eq(g2_arg, 0, pl, "j2") == 1
+      if str_eq(g2_arg, 0, pl, "JTQ2") == 1
+        sub16 = 0
+        esc_frac = 0.0
+      elif str_eq(g2_arg, 0, pl, "jtq2") == 1
+        sub16 = 0
+        esc_frac = 0.0
+      elif str_eq(g2_arg, 0, pl, "j2") == 1
         sub16 = 0
         esc_frac = 0.0
       elif str_eq(g2_arg, 0, pl, "j2vq") == 1
@@ -993,6 +1135,12 @@ fn g2_main()
       elif str_eq(g2_arg, 0, pl, "j2vq16") == 1
         sub16 = 1
         esc_frac = 0.0
+      elif str_eq(g2_arg, 0, pl, "JTQ2+") == 1
+        sub16 = 1
+        esc_frac = 0.002
+      elif str_eq(g2_arg, 0, pl, "jtq2+") == 1
+        sub16 = 1
+        esc_frac = 0.002
       elif str_eq(g2_arg, 0, pl, "j2+") == 1
         sub16 = 1
         esc_frac = 0.002
@@ -1000,9 +1148,11 @@ fn g2_main()
         sub16 = 1
         esc_frac = 0.002
       else
-        print("gguf2jtq2: unsupported preset (use j2, j2h, j2+)")
+        print("gguf2jtq2: unsupported preset (use JTQ2, JTQ2+, j2, j2h, j2+)")
         return 1
       end
+    elif str_eq(g2_arg, 0, al, "--edge-boost") == 1
+      edge_boost = 1
     elif str_eq(g2_arg, 0, al, "--esc") == 1
       ai = ai + 1
       el = argv(g2_arg, ai)
@@ -1221,6 +1371,16 @@ fn g2_main()
   mm_alloc_rw(g2_worig_mm, max_cols * 4)
   mm_alloc_rw(jq_rec_mm, max_cols * 4)
 
+  max_layer = 0 - 1
+  i = 0
+  while i < n_tensors
+    li = g2_name_layer_idx(g2_t_noff[i], g2_t_nlen[i])
+    if li > max_layer
+      max_layer = li
+    end
+    i = i + 1
+  end
+
   cur_off = 0
   tot_orig = 0
   tot_new = 0
@@ -1236,7 +1396,27 @@ fn g2_main()
     obyt = g2_t_obyt[i]
     tot_orig = tot_orig + obyt
     if g2_t_conv[i] != 0
-      nbyt = g2_encode_tensor_vq2d(i, data_start, fd, out_pos, sub16, esc_frac, use_gptq, use_dimp, dimp_cols, calc_sqnr)
+      use_s16 = sub16
+      use_ef = esc_frac
+      if edge_boost != 0
+        if max_layer >= 3
+          li = g2_name_layer_idx(g2_t_noff[i], g2_t_nlen[i])
+          if li >= 0
+            if li < 2
+              use_s16 = 1
+              if use_ef <= 0.0
+                use_ef = 0.002
+              end
+            elif li > max_layer - 2
+              use_s16 = 1
+              if use_ef <= 0.0
+                use_ef = 0.002
+              end
+            end
+          end
+        end
+      end
+      nbyt = g2_encode_tensor_vq2d(i, data_start, fd, out_pos, use_s16, use_ef, use_gptq, use_dimp, dimp_cols, calc_sqnr)
       out_pos = out_pos + nbyt
       cur_off = cur_off + nbyt
       tot_new = tot_new + nbyt

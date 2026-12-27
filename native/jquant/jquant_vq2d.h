@@ -351,16 +351,37 @@ static inline int jtq_vq2d_encode_matrix(JTQ2Tensor *t, const float *W, uint32_t
                 }
                 if (cnt > keep) lo = mid; else hi = mid;
             }
-            /* Count exact entries per row */
-            uint32_t *roff = (uint32_t *)calloc((size_t)rows_pad + 1u, 4u);
-            uint32_t n_esc = 0;
+            /* Two-pass exact selection: ALWAYS keep 100% of strictly larger errors (> hi),
+             * then fill remaining quota up to keep from exact ties (== hi) without row-0 bias. */
+            uint32_t n_strict = 0, n_ties = 0;
             for (uint32_t r = 0; r < rows; r++) {
-                roff[r] = n_esc;
-                for (uint32_t c = 0; c < cols && n_esc < (uint32_t)keep; c++) {
+                for (uint32_t c = 0; c < cols; c++) {
                     size_t i = (size_t)r * cols + c;
                     double wi = d_imp ? ((double)d_imp[c] * d_imp[c]) : 1.0;
                     double d = (double)W[i] - (double)Wr[i];
-                    if (wi * d * d >= hi) n_esc++;
+                    double e2 = wi * d * d;
+                    if (e2 > hi) n_strict++;
+                    else if (e2 == hi) n_ties++;
+                }
+            }
+            uint32_t tie_quota = (n_strict < (uint32_t)keep) ? ((uint32_t)keep - n_strict) : 0u;
+            uint32_t tie_step = (tie_quota > 0u && n_ties > tie_quota) ? (n_ties / tie_quota) : 1u;
+            if (tie_step < 1u) tie_step = 1u;
+
+            uint32_t *roff = (uint32_t *)calloc((size_t)rows_pad + 1u, 4u);
+            uint32_t n_esc = 0, tie_seen = 0, tie_taken = 0;
+            for (uint32_t r = 0; r < rows; r++) {
+                roff[r] = n_esc;
+                for (uint32_t c = 0; c < cols; c++) {
+                    size_t i = (size_t)r * cols + c;
+                    double wi = d_imp ? ((double)d_imp[c] * d_imp[c]) : 1.0;
+                    double d = (double)W[i] - (double)Wr[i];
+                    double e2 = wi * d * d;
+                    if (e2 > hi) n_esc++;
+                    else if (e2 == hi && tie_taken < tie_quota && (tie_seen++ % tie_step) == 0u) {
+                        n_esc++;
+                        tie_taken++;
+                    }
                 }
             }
             for (uint32_t r = rows; r <= rows_pad; r++) roff[r] = n_esc;
@@ -375,12 +396,20 @@ static inline int jtq_vq2d_encode_matrix(JTQ2Tensor *t, const float *W, uint32_t
             memcpy(blk_buf + esc_rel, roff, ((size_t)rows_pad + 1u) * 4u);
             JTQ2VqEsc *ents = (JTQ2VqEsc *)(blk_buf + esc_rel + roff_bytes);
             uint32_t idx = 0;
+            tie_seen = 0; tie_taken = 0;
             for (uint32_t r = 0; r < rows; r++) {
                 for (uint32_t c = 0; c < cols && idx < n_esc; c++) {
                     size_t i = (size_t)r * cols + c;
                     double wi = d_imp ? ((double)d_imp[c] * d_imp[c]) : 1.0;
                     double d = (double)W[i] - (double)Wr[i];
-                    if (wi * d * d >= hi) {
+                    double e2 = wi * d * d;
+                    int take = 0;
+                    if (e2 > hi) take = 1;
+                    else if (e2 == hi && tie_taken < tie_quota && (tie_seen++ % tie_step) == 0u) {
+                        take = 1;
+                        tie_taken++;
+                    }
+                    if (take) {
                         ents[idx].col = (uint16_t)c;
                         ents[idx].delta_f16 = jtq_f32_to_f16((float)d);
                         idx++;

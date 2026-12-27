@@ -51,6 +51,11 @@ for tool in fmt lsp pkg; do
   chmod 755 "$BINDIR/jytron-$tool"
 done
 
+# 4b. JTQ converter (auto-invoked by `jytron run/ask` for device-aware JTQ2/4/8/16 conversion)
+"$CC" -O3 -std=gnu99 -Wall -Wextra -Werror -Wno-unused-function -pthread \
+  -o "$BINDIR/gguf2jtq2" "$HERE/native/jquant/gguf2jtq2.c" -lm -pthread
+chmod 755 "$BINDIR/gguf2jtq2"
+
 # 5. Built-in LLM engine sources (so `jytron run/ask` works from any directory)
 SHAREDIR="${SHAREDIR:-$PREFIX/share/jytron}"
 mkdir -p "$SHAREDIR/examples" "$SHAREDIR/lib"

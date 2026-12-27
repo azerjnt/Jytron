@@ -6,6 +6,7 @@ __pycache__/
 native/jytron
 native/jytronc
 native/jytron-jyt
+native/gguf2jtq2
 native/jquant/jquant
 native/jquant/gguf2jtq2
 native/jquant/jtq2_export_bench

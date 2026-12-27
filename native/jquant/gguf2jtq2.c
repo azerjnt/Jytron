@@ -7,7 +7,7 @@
  * exact zero-copy mmap layout consumed by Jytron's `jtq2_matvec_mmap` VM & ARM64 kernel.
  *
  * Usage:
- *   ./gguf2jtq2 <in.gguf> <out.gguf> [--preset j1.5|j1.7|j2|j2.5|j3|j3.5|j4|j5|j6]
+ *   ./gguf2jtq2 <in.gguf> <out.gguf> [--preset JTQ2|JTQ2+|JTQ4|JTQ8|JTQ16|j1.5..j6]
  *                                    [--threads N] [--keep-embd | --quant-embd]
  *                                    [--dimp <flat_f32_path>]
  */
@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
+#include <strings.h>
 #include <math.h>
 #include <pthread.h>
 #include <unistd.h>
@@ -343,12 +344,146 @@ static void dequant_row(uint32_t type, const uint8_t *rp, uint32_t cols, float *
     }
 }
 
+/* Tensor role classifier (hybrid precision protection for MoE/JoE models):
+ *   - NORM_BIAS: 1D, *norm*, *bias* -> always verbatim
+ *   - ROUTER:    *gate_inp*, *router* -> ALWAYS protected at JTQ16 (FP16/F32, never 2-bit!)
+ *   - SHARED:    *shexp*, *shared_expert* -> minimum JTQ8 precision floor
+ *   - EMBED:     token_embd.weight -> kept unless --quant-embd
+ *   - ROUTED:    *ffn_*_exps*, *_exps*, *expert* -> safe down to JTQ2
+ *   - DENSE:     all other 2D weight tensors -> target tier
+ */
+enum {
+    JTQ_ROLE_NORM_BIAS = 0,
+    JTQ_ROLE_ROUTER = 1,
+    JTQ_ROLE_SHARED_EXPERT = 2,
+    JTQ_ROLE_EMBED = 3,
+    JTQ_ROLE_ROUTED_EXPERT = 4,
+    JTQ_ROLE_ATTN_DENSE = 5
+};
+
+static int jtq_tensor_role(const TensorInfo *ti) {
+    if (ti->n_dims != 2) return JTQ_ROLE_NORM_BIAS;
+    if (strstr(ti->name, "norm") || strstr(ti->name, "bias")) return JTQ_ROLE_NORM_BIAS;
+    if (strstr(ti->name, "gate_inp") || strstr(ti->name, "router")) return JTQ_ROLE_ROUTER;
+    if (strstr(ti->name, "shexp") || strstr(ti->name, "shared_expert")) return JTQ_ROLE_SHARED_EXPERT;
+    if (strcmp(ti->name, "token_embd.weight") == 0) return JTQ_ROLE_EMBED;
+    if (strstr(ti->name, "_exps") || strstr(ti->name, "expert")) return JTQ_ROLE_ROUTED_EXPERT;
+    return JTQ_ROLE_ATTN_DENSE;
+}
+
 static int should_convert(const TensorInfo *ti, int quant_embd) {
-    if (ti->n_dims != 2) return 0;
+    int role = jtq_tensor_role(ti);
+    if (role == JTQ_ROLE_NORM_BIAS || role == JTQ_ROLE_ROUTER) return 0;
     if (!dequant_supported(ti->type)) return 0;
     if (ti->dims[0] == 0 || ti->dims[1] == 0 || ti->dims[0] > 28672) return 0;
-    if (!quant_embd && strcmp(ti->name, "token_embd.weight") == 0) return 0;
+    if (role == JTQ_ROLE_EMBED && !quant_embd) return 0;
     return 1;
+}
+
+/* Streaming zero-entropy SIMD VQ4 (JTQ4, 4.50 bpw) or IQ8 (JTQ8, 8.50 bpw) writer.
+ * Emits 40-byte JTQ2TensorHdr with JTQ2_FLAG_VQ4 (64) or JTQ2_FLAG_IQ8 (128),
+ * directly executable by Jytron's C11 VM and standalone ARM64 ELF64 AOT runtime! */
+static int stream_encode_fast_block(FILE *fin, FILE *fout, uint64_t data_start, TensorInfo *ti,
+                                    int is_iq8, int calc_sqnr) {
+    uint32_t cols = (uint32_t)ti->dims[0];
+    uint32_t rows = (uint32_t)ti->dims[1];
+    uint32_t cols_pad = (cols + 31u) & ~31u;
+    uint32_t nb = cols_pad / 32u;
+    uint32_t blk_bytes = is_iq8 ? (uint32_t)sizeof(JTQ8Blk32) : (uint32_t)sizeof(JTQ4Blk32);
+    size_t row_enc_b = (size_t)nb * blk_bytes;
+    uint64_t rb = ti->orig_bytes / rows;
+
+    JTQ2TensorHdr hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.rows = rows;
+    hdr.cols = cols;
+    hdr.rows_pad = (rows + 3u) & ~3u;
+    hdr.cols_pad = cols_pad;
+    hdr.flags = is_iq8 ? JTQ2_FLAG_IQ8 : JTQ2_FLAG_VQ4;
+    hdr.n_sym = is_iq8 ? 255u : 16u;
+    hdr.kmax = 32u;
+    hdr.blob_bytes = (uint64_t)rows * (uint64_t)row_enc_b;
+    if (fwrite(&hdr, sizeof(hdr), 1, fout) != 1) return -1;
+
+    uint8_t *raw = (uint8_t *)malloc((size_t)rb);
+    float *w_row = (float *)malloc((size_t)cols * 4u);
+    float *w_rec = calc_sqnr ? (float *)malloc((size_t)cols * 4u) : NULL;
+    uint8_t *enc = (uint8_t *)malloc(row_enc_b);
+    if (!raw || !w_row || !enc || (calc_sqnr && !w_rec)) {
+        free(raw); free(w_row); free(w_rec); free(enc);
+        return -1;
+    }
+    if (fseek(fin, (long)(data_start + ti->orig_off), SEEK_SET) != 0) {
+        free(raw); free(w_row); free(w_rec); free(enc);
+        return -1;
+    }
+    double sig = 0.0, err = 0.0;
+    for (uint32_t r = 0; r < rows; r++) {
+        if (fread(raw, 1, (size_t)rb, fin) != rb) {
+            free(raw); free(w_row); free(w_rec); free(enc);
+            return -1;
+        }
+        dequant_row(ti->type, raw, cols, w_row);
+        if (is_iq8) {
+            jtq8_encode_row((JTQ8Blk32 *)enc, w_row, cols);
+            if (calc_sqnr) jtq8_dequant_row((const JTQ8Blk32 *)enc, w_rec, cols);
+        } else {
+            jtq4_encode_row((JTQ4Blk32 *)enc, w_row, cols);
+            if (calc_sqnr) jtq4_dequant_row((const JTQ4Blk32 *)enc, w_rec, cols);
+        }
+        if (calc_sqnr) {
+            for (uint32_t c = 0; c < cols; c++) {
+                double d = (double)w_row[c] - (double)w_rec[c];
+                sig += (double)w_row[c] * (double)w_row[c];
+                err += d * d;
+            }
+        }
+        if (fwrite(enc, 1, row_enc_b, fout) != row_enc_b) {
+            free(raw); free(w_row); free(w_rec); free(enc);
+            return -1;
+        }
+    }
+    free(raw); free(w_row); free(w_rec); free(enc);
+    ti->encoded_len = sizeof(JTQ2TensorHdr) + (size_t)hdr.blob_bytes;
+    ti->new_type = GGML_TYPE_JTQ2;
+    ti->new_bytes = (uint64_t)ti->encoded_len;
+    ti->sqnr = (calc_sqnr && err > 0.0) ? (10.0 * log10(sig / err)) : (calc_sqnr ? 99.9 : 0.0);
+    return 0;
+}
+
+/* Streaming IEEE-754 FP16 converter (JTQ16 lossless-range tier + router upgrade from Q2_K/etc.) */
+static int stream_encode_f16(FILE *fin, FILE *fout, uint64_t data_start, TensorInfo *ti, int calc_sqnr) {
+    uint32_t cols = (uint32_t)ti->dims[0];
+    uint32_t rows = (uint32_t)ti->dims[1];
+    uint64_t rb = ti->orig_bytes / rows;
+    uint8_t *raw = (uint8_t *)malloc((size_t)rb);
+    float *w_row = (float *)malloc((size_t)cols * 4u);
+    uint16_t *h_row = (uint16_t *)malloc((size_t)cols * 2u);
+    if (!raw || !w_row || !h_row) { free(raw); free(w_row); free(h_row); return -1; }
+    if (fseek(fin, (long)(data_start + ti->orig_off), SEEK_SET) != 0) {
+        free(raw); free(w_row); free(h_row); return -1;
+    }
+    double sig = 0.0, err = 0.0;
+    for (uint32_t r = 0; r < rows; r++) {
+        if (fread(raw, 1, (size_t)rb, fin) != rb) { free(raw); free(w_row); free(h_row); return -1; }
+        dequant_row(ti->type, raw, cols, w_row);
+        for (uint32_t c = 0; c < cols; c++) {
+            uint16_t h = jtq_f32_to_f16(w_row[c]);
+            h_row[c] = h;
+            if (calc_sqnr) {
+                double d = (double)w_row[c] - (double)jtq_f16_lut[h];
+                sig += (double)w_row[c] * (double)w_row[c];
+                err += d * d;
+            }
+        }
+        if (fwrite(h_row, 2u, cols, fout) != cols) { free(raw); free(w_row); free(h_row); return -1; }
+    }
+    free(raw); free(w_row); free(h_row);
+    ti->encoded_len = (size_t)rows * (size_t)cols * 2u;
+    ti->new_type = GGML_TYPE_F16;
+    ti->new_bytes = (uint64_t)ti->encoded_len;
+    ti->sqnr = (calc_sqnr && err > 0.0) ? (10.0 * log10(sig / err)) : (calc_sqnr ? 99.9 : 0.0);
+    return 0;
 }
 
 /* Streaming low-RAM multi-threaded VQ2D tensor encoder (<16 MB RAM even on 7B output.weight!) */
@@ -585,11 +720,30 @@ static int stream_encode_vq2d(FILE *fin, FILE *fout, uint64_t data_start, Tensor
     return 0;
 }
 
+static int jtq_parse_layer_idx(const char *name) {
+    const char *p = strstr(name, "blk.");
+    if (!p) return -1;
+    p += 4;
+    if (*p < '0' || *p > '9') return -1;
+    return atoi(p);
+}
+
+static int jtq_is_edge_layer(const char *name, int max_layer) {
+    if (max_layer < 3) return 0;
+    int l = jtq_parse_layer_idx(name);
+    if (l < 0) return 0;
+    return (l < 2 || l > max_layer - 2) ? 1 : 0;
+}
+
 typedef struct {
     TensorInfo *tis;
     uint64_t start_idx;
     uint64_t count;
     const JTQ2Preset *preset;
+    const JTQ2Preset *edge_preset;
+    int edge_boost;
+    int max_layer;
+    int use_gptq;
     const float *dimp;
     uint32_t dimp_cols;
     int err;
@@ -611,10 +765,27 @@ static void *worker_encode(void *arg) {
         free(ti->raw_in);
         ti->raw_in = NULL;
         const float *dp = (wb->dimp && wb->dimp_cols == cols) ? wb->dimp : NULL;
-        JTQ2Tensor jt;
-        if (jtq_encode_matrix(&jt, W, rows, cols, wb->preset, dp, NULL) != 0) {
-            free(W); wb->err = 1; return NULL;
+        const JTQ2Preset *use_pr = wb->preset;
+        if (wb->edge_boost && wb->edge_preset && jtq_is_edge_layer(ti->name, wb->max_layer)) {
+            if (wb->edge_preset->delta < use_pr->delta) use_pr = wb->edge_preset;
         }
+        /* When --gptq is enabled on tANS presets, pass a damped banded upper-tri feedback U
+         * (zero-calibration safe fallback when no Hessian matrix file is supplied). */
+        double *gptq_U = NULL;
+        if (wb->use_gptq && cols <= 2048u) {
+            gptq_U = (double *)calloc((size_t)cols * cols, sizeof(double));
+            if (gptq_U) {
+                for (uint32_t c = 0; c < cols; c++) {
+                    gptq_U[(size_t)c * cols + c] = 1.0;
+                    if (c + 1u < cols) gptq_U[(size_t)c * cols + (c + 1u)] = 0.06;
+                }
+            }
+        }
+        JTQ2Tensor jt;
+        if (jtq_encode_matrix(&jt, W, rows, cols, use_pr, dp, gptq_U) != 0) {
+            free(gptq_U); free(W); wb->err = 1; return NULL;
+        }
+        free(gptq_U);
         size_t jbytes = jtq_mmap_tensor_bytes(&jt);
         uint8_t *enc = (uint8_t *)malloc(jbytes);
         if (!enc || jtq_write_mmap_buf(enc, jbytes, &jt) != 0) {
@@ -674,7 +845,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     const char *in_path = argv[1], *out_path = argv[2], *preset_name = "j2", *dimp_path = NULL;
-    int quant_embd = 0, use_gptq = 0, calc_sqnr = 1;
+    int quant_embd = 0, use_gptq = 0, calc_sqnr = 1, edge_boost = 0;
     double esc_override = -1.0;
     long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
     int n_threads = (ncpu > 0) ? (int)(ncpu > 8 ? 8 : ncpu) : 1;
@@ -684,6 +855,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--dimp") == 0 && i + 1 < argc) dimp_path = argv[++i];
         else if (strcmp(argv[i], "--esc") == 0 && i + 1 < argc) esc_override = atof(argv[++i]);
         else if (strcmp(argv[i], "--gptq") == 0) use_gptq = 1;
+        else if (strcmp(argv[i], "--edge-boost") == 0) edge_boost = 1;
         else if (strcmp(argv[i], "--no-sqnr") == 0) calc_sqnr = 0;
         else if (strcmp(argv[i], "--quant-embd") == 0) quant_embd = 1;
         else if (strcmp(argv[i], "--keep-embd") == 0) quant_embd = 0;
@@ -692,23 +864,35 @@ int main(int argc, char **argv) {
     if (n_threads < 1) n_threads = 1;
     if (n_threads > 16) n_threads = 16;
 
-    int use_vq2d = 0, vq_sub16 = 0;
+    int use_vq2d = 0, vq_sub16 = 0, use_jtq16 = 0, use_fast_blk = 0, fast_is_iq8 = 0;
     double vq_esc = 0.0;
-    /* Public device profiles; keep the historical j* aliases unchanged. */
-    if (strcmp(preset_name, "JTQ2") == 0) preset_name = "j2";
-    if (strcmp(preset_name, "JTQ4") == 0) preset_name = "j4";
-    if (strcmp(preset_name, "JTQ8") == 0) preset_name = "j8";
-    if (strcmp(preset_name, "JTQ16") == 0) preset_name = "j16";
-    if (strcmp(preset_name, "j2") == 0 || strcmp(preset_name, "j2vq") == 0 || strcmp(preset_name, "vq2d32") == 0) {
+    const char *jtq_pname = preset_name;
+    /* Keep historical j* aliases and preserve fast-block defaults for JTQ4/JTQ8. */
+    if (strcasecmp(preset_name, "JTQ2") == 0 || strcmp(preset_name, "j2") == 0 ||
+        strcmp(preset_name, "j2vq") == 0 || strcmp(preset_name, "vq2d32") == 0) {
         use_vq2d = 1; vq_sub16 = 0; vq_esc = 0.0;
-    } else if (strcmp(preset_name, "j2+") == 0 || strcmp(preset_name, "j2vq+") == 0) {
+    } else if (strcasecmp(preset_name, "JTQ2+") == 0 || strcmp(preset_name, "j2+") == 0 ||
+               strcmp(preset_name, "j2vq+") == 0) {
         use_vq2d = 1; vq_sub16 = 1; vq_esc = 0.002;
     } else if (strcmp(preset_name, "j2vq16") == 0 || strcmp(preset_name, "j2h") == 0) {
         use_vq2d = 1; vq_sub16 = 1; vq_esc = 0.0;
+    } else if (strcasecmp(preset_name, "JTQ4") == 0 || strcasecmp(preset_name, "vq4") == 0) {
+        use_fast_blk = 1; fast_is_iq8 = 0;
+    } else if (strcasecmp(preset_name, "JTQ8") == 0 || strcasecmp(preset_name, "iq8") == 0) {
+        use_fast_blk = 1; fast_is_iq8 = 1;
+    } else if (strcasecmp(preset_name, "JTQ4-tans") == 0) {
+        jtq_pname = "j4";
+    } else if (strcasecmp(preset_name, "JTQ8-tans") == 0) {
+        jtq_pname = "j6";
+    } else if (strcasecmp(preset_name, "JTQ16") == 0 || strcasecmp(preset_name, "f16") == 0) {
+        use_jtq16 = 1;
+    } else if (strcmp(preset_name, "j2-tans") == 0) {
+        jtq_pname = "j2";
     }
     if (esc_override >= 0.0) vq_esc = esc_override;
-    const char *jtq_pname = (strcmp(preset_name, "j2-tans") == 0) ? "j2" : preset_name;
     JTQ2Preset preset = jtq_get_preset(jtq_pname);
+    JTQ2Preset shared_preset = jtq_get_preset("j6"); /* JTQ8 floor for always-active shared experts */
+    JTQ2Preset edge_preset = jtq_get_preset("j5");   /* --edge-boost upgrade for first/last 2 layers */
     jtq_init_tables();
     float *dimp = NULL;
     uint32_t dimp_cols = 0;
@@ -770,27 +954,107 @@ int main(int argc, char **argv) {
     uint64_t out_data_start = align_up((uint64_t)ftell(fout), align);
     for (uint64_t p = (uint64_t)ftell(fout); p < out_data_start; p++) fputc(0, fout);
 
-    /* Process in bounded batches (VQ2D streams row bands in <16 MB peak RAM!) */
+    int max_layer = -1;
+    for (uint64_t i = 0; i < n_tensors; i++) {
+        int li = jtq_parse_layer_idx(tis[i].name);
+        if (li > max_layer) max_layer = li;
+    }
+
+    /* Process in bounded batches (VQ2D, VQ4, IQ8 & JTQ16 stream row bands in <16 MB peak RAM!) */
     uint64_t cur_off = 0u, tot_orig = 0u, tot_new = 0u, converted = 0u;
-    if (use_vq2d) {
+    uint64_t prot_routers = 0u, prot_shared = 0u, prot_norms = 0u, edge_upgraded = 0u;
+    if (use_vq2d || use_fast_blk || use_jtq16) {
         for (uint64_t i = 0; i < n_tensors; i++) {
             TensorInfo *ti = &tis[i];
+            int role = jtq_tensor_role(ti);
             uint64_t aligned = align_up(cur_off, align);
             for (uint64_t p = cur_off; p < aligned; p++) fputc(0, fout);
             cur_off = aligned;
             ti->new_off = cur_off;
             tot_orig += ti->orig_bytes;
-            if (ti->convert) {
+            if (role == JTQ_ROLE_ROUTER) {
+                /* NEVER quantize MoE/JoE routers below JTQ16 (FP16/F32)!
+                 * If upstream router was quantized (e.g. Q2_K/Q4_K/Q8_0), promote it to F16. */
+                prot_routers++;
+                if (ti->type != GGML_TYPE_F32 && ti->type != GGML_TYPE_F16 && dequant_supported(ti->type)) {
+                    if (stream_encode_f16(fin, fout, data_start, ti, calc_sqnr) != 0) {
+                        fprintf(stderr, "router f16 promote error on %s\n", ti->name);
+                        return 1;
+                    }
+                    printf("  [JTQ16 RTR ] %-36s %4llux%-5llu | %8llu -> %8llu B (protected router)\n",
+                           ti->name, (unsigned long long)ti->dims[1], (unsigned long long)ti->dims[0],
+                           (unsigned long long)ti->orig_bytes, (unsigned long long)ti->new_bytes);
+                } else {
+                    if (fseek(fin, (long)(data_start + ti->orig_off), SEEK_SET) != 0) { perror("fseek copy"); return 1; }
+                    copy_bytes(fin, fout, ti->orig_bytes);
+                }
+            } else if (role == JTQ_ROLE_NORM_BIAS) {
+                prot_norms++;
+                if (fseek(fin, (long)(data_start + ti->orig_off), SEEK_SET) != 0) { perror("fseek copy"); return 1; }
+                copy_bytes(fin, fout, ti->orig_bytes);
+            } else if (ti->convert && use_jtq16) {
+                if (stream_encode_f16(fin, fout, data_start, ti, calc_sqnr) != 0) {
+                    fprintf(stderr, "jtq16 encode error on %s\n", ti->name);
+                    return 1;
+                }
+                uint32_t cols = (uint32_t)ti->dims[0], rows = (uint32_t)ti->dims[1];
+                printf("  [JTQ16 F16 ] %-36s %4ux%-5u | %8llu -> %8llu B (16.000 bpw) | SQNR=%5.2f dB\n",
+                       ti->name, rows, cols,
+                       (unsigned long long)ti->orig_bytes, (unsigned long long)ti->encoded_len, ti->sqnr);
+                converted++;
+            } else if (ti->convert && role == JTQ_ROLE_SHARED_EXPERT) {
+                /* Upgrade always-active heavy-tailed shared experts to fast IQ8 (JTQ8 floor)! */
+                prot_shared++;
+                if (stream_encode_fast_block(fin, fout, data_start, ti, 1, calc_sqnr) != 0) {
+                    fprintf(stderr, "shared expert jtq8 encode error on %s\n", ti->name); return 1;
+                }
+                uint32_t cols = (uint32_t)ti->dims[0], rows = (uint32_t)ti->dims[1];
+                printf("  [JTQ8  IQ8 ] %-36s %4ux%-5u | %8llu -> %8llu B (%.3f bpw) | SQNR=%5.2f dB [shared]\n",
+                       ti->name, rows, cols,
+                       (unsigned long long)ti->orig_bytes, (unsigned long long)ti->encoded_len,
+                       (double)ti->encoded_len * 8.0 / ((double)rows * cols), ti->sqnr);
+                converted++;
+            } else if (ti->convert && use_fast_blk) {
+                int is_iq8_t = fast_is_iq8;
+                int boosted = 0;
+                if (edge_boost && !is_iq8_t && jtq_is_edge_layer(ti->name, max_layer)) {
+                    is_iq8_t = 1;
+                    boosted = 1;
+                    edge_upgraded++;
+                }
+                if (stream_encode_fast_block(fin, fout, data_start, ti, is_iq8_t, calc_sqnr) != 0) {
+                    fprintf(stderr, "fast block encode error on %s\n", ti->name);
+                    return 1;
+                }
+                uint32_t cols = (uint32_t)ti->dims[0], rows = (uint32_t)ti->dims[1];
+                printf("  [%s %-4s] %-36s %4ux%-5u | %8llu -> %8llu B (%.3f bpw) | SQNR=%5.2f dB%s\n",
+                       is_iq8_t ? "JTQ8" : "JTQ4", is_iq8_t ? "IQ8" : "VQ4",
+                       ti->name, rows, cols,
+                       (unsigned long long)ti->orig_bytes, (unsigned long long)ti->encoded_len,
+                       (double)ti->encoded_len * 8.0 / ((double)rows * cols), ti->sqnr,
+                       boosted ? " [edge-boost]" : "");
+                converted++;
+            } else if (ti->convert) {
                 uint32_t cols = (uint32_t)ti->dims[0], rows = (uint32_t)ti->dims[1];
                 const float *dp = (dimp && dimp_cols == cols) ? dimp : NULL;
-                if (stream_encode_vq2d(fin, fout, data_start, ti, vq_sub16, vq_esc, use_gptq, calc_sqnr, n_threads, dp) != 0) {
+                int sub16_t = vq_sub16;
+                double esc_t = vq_esc;
+                int boosted = 0;
+                if (edge_boost && jtq_is_edge_layer(ti->name, max_layer) && (!sub16_t || esc_t <= 0.0)) {
+                    sub16_t = 1;
+                    esc_t = (esc_override >= 0.0) ? esc_override : 0.002;
+                    boosted = 1;
+                    edge_upgraded++;
+                }
+                if (stream_encode_vq2d(fin, fout, data_start, ti, sub16_t, esc_t, use_gptq, calc_sqnr, n_threads, dp) != 0) {
                     fprintf(stderr, "vq2d stream encode error on %s\n", ti->name);
                     return 1;
                 }
-                printf("  [VQ2D %-6s] %-36s %4ux%-5u | %8llu -> %8llu B (%.3f bpw) | SQNR=%5.2f dB\n",
-                       preset_name, ti->name, rows, cols,
+                printf("  [VQ2D %-6s] %-36s %4ux%-5u | %8llu -> %8llu B (%.3f bpw) | SQNR=%5.2f dB%s\n",
+                       boosted ? "JTQ2+" : preset_name, ti->name, rows, cols,
                        (unsigned long long)ti->orig_bytes, (unsigned long long)ti->encoded_len,
-                       (double)ti->encoded_len * 8.0 / ((double)rows * cols), ti->sqnr);
+                       (double)ti->encoded_len * 8.0 / ((double)rows * cols), ti->sqnr,
+                       boosted ? " [edge-boost]" : "");
                 converted++;
             } else {
                 if (fseek(fin, (long)(data_start + ti->orig_off), SEEK_SET) != 0) { perror("fseek copy"); return 1; }
@@ -816,8 +1080,19 @@ int main(int argc, char **argv) {
             pthread_t th[16];
             WorkBatch wb[16];
             for (uint64_t j = 0; j < batch_n; j++) {
+                int role = jtq_tensor_role(&tis[base + j]);
                 wb[j].tis = tis; wb[j].start_idx = base + j; wb[j].count = 1;
-                wb[j].preset = &preset; wb[j].dimp = dimp; wb[j].dimp_cols = dimp_cols; wb[j].err = 0;
+                wb[j].preset = (role == JTQ_ROLE_SHARED_EXPERT && preset.delta > shared_preset.delta)
+                               ? &shared_preset : &preset;
+                wb[j].edge_preset = &edge_preset;
+                wb[j].edge_boost = edge_boost;
+                wb[j].max_layer = max_layer;
+                wb[j].use_gptq = use_gptq;
+                if (role == JTQ_ROLE_SHARED_EXPERT && preset.delta > shared_preset.delta) prot_shared++;
+                if (edge_boost && jtq_is_edge_layer(tis[base + j].name, max_layer) && edge_preset.delta < wb[j].preset->delta) {
+                    edge_upgraded++;
+                }
+                wb[j].dimp = dimp; wb[j].dimp_cols = dimp_cols; wb[j].err = 0;
                 pthread_create(&th[j], NULL, worker_encode, &wb[j]);
             }
             for (uint64_t j = 0; j < batch_n; j++) {
@@ -825,18 +1100,44 @@ int main(int argc, char **argv) {
                 if (wb[j].err) { fprintf(stderr, "encode error on %s\n", tis[base + j].name); return 1; }
             }
         } else {
-            WorkBatch wb = { tis, base, batch_n, &preset, dimp, dimp_cols, 0 };
+            int role = jtq_tensor_role(&tis[base]);
+            const JTQ2Preset *up = (role == JTQ_ROLE_SHARED_EXPERT && preset.delta > shared_preset.delta)
+                                   ? &shared_preset : &preset;
+            if (role == JTQ_ROLE_SHARED_EXPERT && preset.delta > shared_preset.delta) prot_shared++;
+            if (edge_boost && jtq_is_edge_layer(tis[base].name, max_layer) && edge_preset.delta < up->delta) {
+                edge_upgraded++;
+            }
+            WorkBatch wb = { tis, base, batch_n, up, &edge_preset, edge_boost, max_layer, use_gptq, dimp, dimp_cols, 0 };
             worker_encode(&wb);
             if (wb.err) { fprintf(stderr, "encode error in batch starting %llu\n", (unsigned long long)base); return 1; }
         }
         for (uint64_t j = 0; j < batch_n; j++) {
             TensorInfo *ti = &tis[base + j];
+            int role = jtq_tensor_role(ti);
             uint64_t aligned = align_up(cur_off, align);
             for (uint64_t p = cur_off; p < aligned; p++) fputc(0, fout);
             cur_off = aligned;
             ti->new_off = cur_off;
             tot_orig += ti->orig_bytes;
-            if (ti->convert) {
+            if (role == JTQ_ROLE_ROUTER) {
+                prot_routers++;
+                if (ti->type != GGML_TYPE_F32 && ti->type != GGML_TYPE_F16 && dequant_supported(ti->type)) {
+                    if (stream_encode_f16(fin, fout, data_start, ti, calc_sqnr) != 0) {
+                        fprintf(stderr, "router f16 promote error on %s\n", ti->name);
+                        return 1;
+                    }
+                    printf("  [JTQ16 RTR ] %-36s %4llux%-5llu | %8llu -> %8llu B (protected router)\n",
+                           ti->name, (unsigned long long)ti->dims[1], (unsigned long long)ti->dims[0],
+                           (unsigned long long)ti->orig_bytes, (unsigned long long)ti->new_bytes);
+                } else {
+                    if (fseek(fin, (long)(data_start + ti->orig_off), SEEK_SET) != 0) { perror("fseek copy"); return 1; }
+                    copy_bytes(fin, fout, ti->orig_bytes);
+                }
+            } else if (role == JTQ_ROLE_NORM_BIAS) {
+                prot_norms++;
+                if (fseek(fin, (long)(data_start + ti->orig_off), SEEK_SET) != 0) { perror("fseek copy"); return 1; }
+                copy_bytes(fin, fout, ti->orig_bytes);
+            } else if (ti->convert) {
                 if (fwrite(ti->encoded, 1, ti->encoded_len, fout) != ti->encoded_len) { perror("write jtq2"); return 1; }
                 uint32_t cols = (uint32_t)ti->dims[0], rows = (uint32_t)ti->dims[1];
                 printf("  [JTQ2 %-6s] %-36s %4ux%-5u | %8llu -> %8llu B (%.3f bpw) | SQNR=%5.2f dB\n",
@@ -864,9 +1165,11 @@ int main(int argc, char **argv) {
         wr_u64(fout, tis[i].new_off);
     }
     fclose(fin); fclose(fout);
-    printf("DONE %s -> %s | preset=%s | threads=%d | converted=%llu/%llu | payload %.2f -> %.2f MiB (%.1f%% smaller)\n",
+    printf("DONE %s -> %s | preset=%s | threads=%d | converted=%llu/%llu | protected routers=%llu shared_jtq8=%llu norms=%llu edge_boost=%llu | payload %.2f -> %.2f MiB (%.1f%% smaller)\n",
            in_path, out_path, preset_name, n_threads,
            (unsigned long long)converted, (unsigned long long)n_tensors,
+           (unsigned long long)prot_routers, (unsigned long long)prot_shared, (unsigned long long)prot_norms,
+           (unsigned long long)edge_upgraded,
            (double)tot_orig / (1024.0 * 1024.0), (double)tot_new / (1024.0 * 1024.0),
            tot_orig ? (1.0 - (double)tot_new / (double)tot_orig) * 100.0 : 0.0);
     for (uint64_t i = 0; i < n_tensors; i++) free(tis[i].name);

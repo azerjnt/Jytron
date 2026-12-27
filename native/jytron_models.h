@@ -28,24 +28,136 @@ typedef struct {
     const char *filename;
     uint64_t approx_bytes;
     uint64_t min_ram_mb;
+    double approx_params_m; /* Millions of parameters for device-aware JTQ2/4/8/16 sizing */
     const char *note;
 } JyModelEntry;
 
 static const JyModelEntry JY_MODEL_CATALOG[] = {
-    {"smollm",        "smollm",   "bartowski/SmolLM2-135M-Instruct-GGUF",          "SmolLM2-135M-Instruct-Q4_0.gguf",          91893088ULL,   256,  "ultra-tiny fast (135M Q4_0)"},
-    {"smollm:135m",   "smollm",   "bartowski/SmolLM2-135M-Instruct-GGUF",          "SmolLM2-135M-Instruct-Q4_0.gguf",          91893088ULL,   256,  "ultra-tiny fast (135M Q4_0)"},
-    {"smollm:q4k",    "smollm",   "bartowski/SmolLM2-135M-Instruct-GGUF",          "SmolLM2-135M-Instruct-Q4_K_M.gguf",       105454432ULL,   320,  "balanced SmolLM2 (135M Q4_K_M)"},
-    {"smollm:q5",     "smollm",   "bartowski/SmolLM2-135M-Instruct-GGUF",          "SmolLM2-135M-Instruct-Q5_K_M.gguf",       112103776ULL,   320,  "higher-quality SmolLM2 (135M Q5_K_M)"},
-    {"qwen:0.5b",     "qwen",     "bartowski/Qwen2.5-0.5B-Instruct-GGUF",          "Qwen2.5-0.5B-Instruct-Q4_0.gguf",         352972352ULL,   600,  "fast Qwen2.5 (0.5B Q4_0)"},
-    {"qwen:0.5b-q4km","qwen",     "bartowski/Qwen2.5-0.5B-Instruct-GGUF",          "Qwen2.5-0.5B-Instruct-Q4_K_M.gguf",       398000000ULL,   680,  "higher-quality Qwen2.5 (0.5B Q4_K_M)"},
-    {"qwen:1.5b",     "qwen",     "bartowski/Qwen2.5-1.5B-Instruct-GGUF",          "Qwen2.5-1.5B-Instruct-Q4_K_M.gguf",      986048768ULL,  1400,  "balanced Qwen2.5 (1.5B Q4_K_M)"},
-    {"qwen:3b",       "qwen",     "bartowski/Qwen2.5-3B-Instruct-GGUF",            "Qwen2.5-3B-Instruct-Q4_K_M.gguf",       1929903264ULL,  2600,  "strongest Qwen2.5 (3B Q4_K_M)"},
-    {"deepseek",      "deepseek", "bartowski/DeepSeek-R1-Distill-Qwen-1.5B-GGUF",  "DeepSeek-R1-Distill-Qwen-1.5B-IQ4_NL.gguf", 1067603552ULL, 1450, "reasoning distill (1.5B IQ4_NL)"},
-    {"deepseek:1.5b", "deepseek", "bartowski/DeepSeek-R1-Distill-Qwen-1.5B-GGUF",  "DeepSeek-R1-Distill-Qwen-1.5B-IQ4_NL.gguf", 1067603552ULL, 1450, "reasoning distill (1.5B IQ4_NL)"},
-    {"olmoe",         "olmoe",    "bartowski/OLMoE-1B-7B-0924-Instruct-GGUF",      "OLMoE-1B-7B-0924-Instruct-Q4_K_M.gguf", 4213513024ULL,  4300,  "sparse MoE 1B active / 7B total (Q4_K_M)"},
-    {"olmoe:1b-7b",   "olmoe",    "bartowski/OLMoE-1B-7B-0924-Instruct-GGUF",      "OLMoE-1B-7B-0924-Instruct-Q4_K_M.gguf", 4213513024ULL,  4300,  "sparse MoE 1B active / 7B total (Q4_K_M)"},
-    {NULL, NULL, NULL, NULL, 0, 0, NULL}
+    {"smollm",        "smollm",   "bartowski/SmolLM2-135M-Instruct-GGUF",          "SmolLM2-135M-Instruct-Q4_0.gguf",          91893088ULL,   256,   135.0, "ultra-tiny fast (135M -> auto JTQ)"},
+    {"smollm:135m",   "smollm",   "bartowski/SmolLM2-135M-Instruct-GGUF",          "SmolLM2-135M-Instruct-Q4_0.gguf",          91893088ULL,   256,   135.0, "ultra-tiny fast (135M -> auto JTQ)"},
+    {"smollm:mini",   "smollm",   "bartowski/SmolLM2-135M-Instruct-GGUF",          "SmolLM2-135M-Instruct-Q4_K_M.gguf",       105454432ULL,   220,   135.0, "smallest SmolLM2 (135M -> auto JTQ2)"},
+    {"smollm:hq",     "smollm",   "bartowski/SmolLM2-135M-Instruct-GGUF",          "SmolLM2-135M-Instruct-Q5_K_M.gguf",       112103776ULL,   320,   135.0, "higher-quality SmolLM2 (135M -> auto JTQ)"},
+    {"qwen:0.5b",     "qwen",     "bartowski/Qwen2.5-0.5B-Instruct-GGUF",          "Qwen2.5-0.5B-Instruct-Q4_0.gguf",         352972352ULL,   600,   494.0, "fast Qwen2.5 (0.5B -> auto JTQ)"},
+    {"qwen:0.5b-hq",  "qwen",     "bartowski/Qwen2.5-0.5B-Instruct-GGUF",          "Qwen2.5-0.5B-Instruct-Q4_K_M.gguf",       398000000ULL,   680,   494.0, "higher-quality Qwen2.5 (0.5B -> auto JTQ)"},
+    {"qwen:1.5b",     "qwen",     "bartowski/Qwen2.5-1.5B-Instruct-GGUF",          "Qwen2.5-1.5B-Instruct-Q4_K_M.gguf",       986048768ULL,   950,  1540.0, "balanced Qwen2.5 (1.5B -> auto JTQ)"},
+    {"qwen:3b",       "qwen",     "bartowski/Qwen2.5-3B-Instruct-GGUF",            "Qwen2.5-3B-Instruct-Q4_K_M.gguf",        1929903264ULL,  1700,  3090.0, "strongest Qwen2.5 (3B -> auto JTQ)"},
+    {"deepseek",      "deepseek", "bartowski/DeepSeek-R1-Distill-Qwen-1.5B-GGUF",  "DeepSeek-R1-Distill-Qwen-1.5B-IQ4_NL.gguf", 1067603552ULL, 1450,  1540.0, "reasoning distill (1.5B -> auto JTQ)"},
+    {"deepseek:1.5b", "deepseek", "bartowski/DeepSeek-R1-Distill-Qwen-1.5B-GGUF",  "DeepSeek-R1-Distill-Qwen-1.5B-IQ4_NL.gguf", 1067603552ULL, 1450,  1540.0, "reasoning distill (1.5B -> auto JTQ)"},
+    {"joe",           "joe",      "bartowski/OLMoE-1B-7B-0924-Instruct-GGUF",      "OLMoE-1B-7B-0924-Instruct-Q4_K_M.gguf",  4213513024ULL,  1200,  6900.0, "sparse JoE/expert stream 1B active / 7B total (-> auto JTQ)"},
+    {"joe:1b-7b",     "joe",      "bartowski/OLMoE-1B-7B-0924-Instruct-GGUF",      "OLMoE-1B-7B-0924-Instruct-Q4_K_M.gguf",  4213513024ULL,  1200,  6900.0, "sparse JoE/expert stream 1B active / 7B total (-> auto JTQ)"},
+    {NULL, NULL, NULL, NULL, 0, 0, 0.0, NULL}
 };
+
+/* Device-aware JTQ tier model (single unified format in Jytron user workflows) */
+typedef struct {
+    const char *name;      /* "JTQ2", "JTQ4", "JTQ8", "JTQ16" */
+    const char *preset;    /* gguf2jtq2 --preset value */
+    double bpw;            /* Effective bits/weight */
+    const char *desc;
+} JyJtqTier;
+
+static const JyJtqTier JY_JTQ_TIERS[4] = {
+    {"JTQ2",  "JTQ2",  2.20, "max compression, fast SIMD VQ2D-K16 (best for tight RAM)"},
+    {"JTQ4",  "JTQ4",  3.90, "balanced quality/size, entropy-coded ~4-bit"},
+    {"JTQ8",  "JTQ8",  6.22, "high precision, near-lossless (beats Q8_0)"},
+    {"JTQ16", "JTQ16", 16.00, "FP16 full-range precision (router/head safe)"},
+};
+
+static int jm_parse_jtq_tier(const char *s) {
+    if (!s || !*s) return -1;
+    if (strcasecmp(s, "JTQ2") == 0 || strcmp(s, "2") == 0) return 0;
+    if (strcasecmp(s, "JTQ4") == 0 || strcmp(s, "4") == 0) return 1;
+    if (strcasecmp(s, "JTQ8") == 0 || strcmp(s, "8") == 0) return 2;
+    if (strcasecmp(s, "JTQ16") == 0 || strcmp(s, "16") == 0) return 3;
+    return -1;
+}
+
+static uint64_t jm_jtq_est_file_mb(double params_m, int tier_idx) {
+    double bpw = JY_JTQ_TIERS[tier_idx].bpw;
+    /* params_m * 1e6 * bpw / 8 / 1048576 ~= params_m * bpw * 0.1192 */
+    double mb = params_m * (bpw / 8.0) * (1000000.0 / 1048576.0);
+    if (mb < 16.0) mb = 16.0;
+    return (uint64_t)(mb + 0.99);
+}
+
+static uint64_t jm_jtq_est_ram_mb(double params_m, int tier_idx, bool is_sparse_joe) {
+    uint64_t fmb = jm_jtq_est_file_mb(params_m, tier_idx);
+    /* Sparse JoE models stream only hot experts (~45% max, capped at 1200 MiB) + dense layers */
+    if (is_sparse_joe) {
+        uint64_t active = (fmb * 35ULL) / 100ULL;
+        if (active > 1200ULL) active = 1200ULL;
+        return active + 512ULL;
+    }
+    return (uint64_t)((double)fmb * 1.25) + 512ULL;
+}
+
+static int jm_select_jtq_tier(uint64_t avail_mb, double params_m, bool is_sparse_joe,
+                              const char *forced_opt, bool interactive) {
+    bool fits[4] = {false, false, false, false};
+    int n_fit = 0, highest_fit = -1;
+    for (int t = 0; t < 4; t++) {
+        uint64_t req = jm_jtq_est_ram_mb(params_m, t, is_sparse_joe);
+        if (req <= avail_mb) { fits[t] = true; n_fit++; highest_fit = t; }
+    }
+    /* Explicit user override via --jtq <tier> */
+    if (forced_opt && strcasecmp(forced_opt, "auto") != 0) {
+        int fi = jm_parse_jtq_tier(forced_opt);
+        if (fi < 0) {
+            fprintf(stderr, "jytron: invalid --jtq value '%s' (use auto, JTQ2, JTQ4, JTQ8, or JTQ16)\n", forced_opt);
+            return -1;
+        }
+        uint64_t req = jm_jtq_est_ram_mb(params_m, fi, is_sparse_joe);
+        if (req > avail_mb) {
+            fprintf(stderr, "jytron: %s needs ~%llu MiB RAM, but only %llu MiB is available.\n",
+                    JY_JTQ_TIERS[fi].name, (unsigned long long)req, (unsigned long long)avail_mb);
+            if (highest_fit >= 0) {
+                fprintf(stderr, "        Highest safe tier for this device: %s\n", JY_JTQ_TIERS[highest_fit].name);
+            } else {
+                fprintf(stderr, "        Device is RAM-constrained; only JTQ2 is recommended.\n");
+            }
+            return -1;
+        }
+        return fi;
+    }
+    /* Tight / bottleneck device: automatically select JTQ2 with zero prompt! */
+    if (n_fit <= 1) {
+        fprintf(stderr, "[jytron] constrained device (%llu MiB RAM) -> auto-selecting JTQ2 (only safe fit)\n",
+                (unsigned long long)avail_mb);
+        return 0;
+    }
+    /* Roomy device: recommend JTQ4 when available, else highest fitting tier */
+    int rec = fits[1] ? 1 : highest_fit;
+    fprintf(stderr, "[jytron] device RAM=%llu MiB | available JTQ tiers (routers stay JTQ16/FP16):\n",
+            (unsigned long long)avail_mb);
+    for (int t = 0; t < 4; t++) {
+        if (!fits[t]) continue;
+        fprintf(stderr, "  %-6s ~%5llu MiB file | ~%5llu MiB RAM | %s%s\n",
+                JY_JTQ_TIERS[t].name,
+                (unsigned long long)jm_jtq_est_file_mb(params_m, t),
+                (unsigned long long)jm_jtq_est_ram_mb(params_m, t, is_sparse_joe),
+                JY_JTQ_TIERS[t].desc,
+                (t == rec) ? "  [recommended]" : "");
+    }
+    if (!interactive) {
+        fprintf(stderr, "[jytron] non-interactive -> selecting %s\n", JY_JTQ_TIERS[rec].name);
+        return rec;
+    }
+    fprintf(stderr, "Select JTQ tier (type e.g. JTQ4, Enter=%s): ", JY_JTQ_TIERS[rec].name);
+    fflush(stderr);
+    char line[64];
+    if (!fgets(line, sizeof(line), stdin)) return rec;
+    size_t ln = strlen(line);
+    while (ln > 0 && (line[ln - 1] == '\n' || line[ln - 1] == '\r' || line[ln - 1] == ' ' || line[ln - 1] == '\t')) {
+        line[--ln] = '\0';
+    }
+    if (ln == 0) return rec;
+    int chosen = jm_parse_jtq_tier(line);
+    if (chosen < 0 || !fits[chosen]) {
+        fprintf(stderr, "jytron: '%s' is not an available option for this device.\n", line);
+        return -1;
+    }
+    return chosen;
+}
 
 static bool jm_is_hex64(const char *s) {
     if (!s || strlen(s) != 64) return false;
@@ -431,6 +543,9 @@ static bool jm_resolve_url_and_name(const char *spec, const char *cache_dir, uin
         return true;
     }
     if (strncmp(spec, "https://", 8) == 0 || strncmp(spec, "http://", 7) == 0) {
+        if (strncmp(spec, "http://", 7) == 0) {
+            fprintf(stderr, "jytron: warning: unencrypted http:// download URL; pass --sha256 to verify integrity\n");
+        }
         const char *q = strchr(spec, '?');
         size_t path_len = q ? (size_t)(q - spec) : strlen(spec);
         const char *last = NULL;
@@ -854,22 +969,177 @@ static int run_models_list_cli(void) {
     return 0;
 }
 
-static int run_models_pull_cli(int argc, char **argv) {
+static bool jm_find_gguf2jtq2(const char *argv0, char *out_bin, size_t cap);
+static bool jm_convert_to_jtq(const char *argv0, const char *upstream_path, int tier_idx,
+                              bool remove_upstream, char *out_jtq_path, size_t cap);
+
+/* Single-step JTQ acquisition:
+ *   1. Select JTQ2/JTQ4/JTQ8/JTQ16 UP FRONT (before downloading!).
+ *   2. Check cache for <stem>.JTQ<N>.jtq.gguf.
+ *   3. Check JYTRON_JTQ_MIRROR for a native direct JTQ download (zero conversion).
+ *   4. Otherwise stream upstream into hidden .staging/, emit ONLY <stem>.JTQ<N>.jtq.gguf,
+ *      and immediately delete the staging file so no legacy Q* file remains in cache.
+ */
+static bool jm_make_jtq_stem(const char *filename, char *out_stem, size_t cap) {
+    const char *base = strrchr(filename, '/');
+    base = base ? (base + 1) : filename;
+    size_t bl = strlen(base);
+    if (bl > 9 && strcmp(base + bl - 9, ".jtq.gguf") == 0) bl -= 9;
+    else if (bl > 5 && strcmp(base + bl - 5, ".gguf") == 0) bl -= 5;
+    if (bl == 0 || bl >= cap) return false;
+    memcpy(out_stem, base, bl);
+    out_stem[bl] = '\0';
+    return true;
+}
+
+static bool jm_resolve_jtq_model(const char *argv0, const char *spec, const char *explicit_sha,
+                                 const char *jtq_opt, bool allow_download, bool interactive,
+                                 bool keep_upstream, char *out_path, size_t pcap, uint64_t *out_sz) {
+    uint64_t fsz = 0;
+    /* Direct local file: if already .jtq.gguf, use immediately */
+    if (jm_file_exists_sz(spec, &fsz)) {
+        char gerr[160];
+        if (!jm_validate_gguf(spec, gerr, sizeof(gerr))) {
+            fprintf(stderr, "jytron: '%s' rejected: %s\n", spec, gerr);
+            return false;
+        }
+        size_t sl = strlen(spec);
+        if (sl > 9 && strcmp(spec + sl - 9, ".jtq.gguf") == 0) {
+            snprintf(out_path, pcap, "%s", spec);
+            if (out_sz) *out_sz = fsz;
+            return true;
+        }
+        uint64_t avail_mb = jm_avail_ram_mb();
+        double params_m = (double)fsz / (1048576.0 * 0.55);
+        int tier = jm_select_jtq_tier(avail_mb, params_m, false, jtq_opt, interactive);
+        if (tier < 0) return false;
+        if (!jm_convert_to_jtq(argv0, spec, tier, false, out_path, pcap)) return false;
+        jm_file_exists_sz(out_path, &fsz);
+        if (out_sz) *out_sz = fsz;
+        return true;
+    }
+
+    char cache_dir[1024];
+    if (!jm_get_cache_dir(cache_dir, sizeof(cache_dir))) {
+        fprintf(stderr, "jytron: cannot create model cache directory\n");
+        return false;
+    }
+    uint64_t avail_mb = jm_avail_ram_mb();
+    const JyModelEntry *cat = jm_find_catalog(spec, cache_dir, avail_mb);
+    char url[1024], fname[512];
+    uint64_t approx = 0;
+    if (!jm_resolve_url_and_name(spec, cache_dir, avail_mb, url, sizeof(url), fname, sizeof(fname), &approx)) {
+        fprintf(stderr, "jytron: unknown model '%s'. Run 'jytron models' or pass hf://owner/repo/file.gguf, https://..., or a local .jtq.gguf path.\n", spec);
+        return false;
+    }
+
+    char stem[512];
+    if (!jm_make_jtq_stem(fname, stem, sizeof(stem))) return false;
+    size_t fl = strlen(fname);
+    if (fl > 9 && strcmp(fname + fl - 9, ".jtq.gguf") == 0) {
+        if (jm_find_cached_file(cache_dir, fname, out_path, pcap, &fsz)) {
+            if (out_sz) *out_sz = fsz;
+            return true;
+        }
+        if (!allow_download) {
+            fprintf(stderr, "jytron: JTQ model '%s' not cached (--no-download set).\n", fname);
+            return false;
+        }
+        if (!jm_download_model(url, cache_dir, fname, approx, explicit_sha, out_path, pcap)) return false;
+        jm_file_exists_sz(out_path, &fsz);
+        if (out_sz) *out_sz = fsz;
+        return true;
+    }
+
+    /* Step 1: Select JTQ tier UP FRONT (before any network transfer!) */
+    double params_m = cat ? cat->approx_params_m : ((double)approx / (1048576.0 * 0.55));
+    bool is_joe = (cat && strcmp(cat->family, "joe") == 0);
+    int tier = jm_select_jtq_tier(avail_mb, params_m, is_joe, jtq_opt, interactive);
+    if (tier < 0) return false;
+
+    char jtq_name[640];
+    snprintf(jtq_name, sizeof(jtq_name), "%s.%s.jtq.gguf", stem, JY_JTQ_TIERS[tier].name);
+    if (jm_find_cached_file(cache_dir, jtq_name, out_path, pcap, &fsz)) {
+        if (out_sz) *out_sz = fsz;
+        return true;
+    }
+    if (!allow_download) {
+        fprintf(stderr, "jytron: model '%s' not cached locally (--no-download set).\n", jtq_name);
+        return false;
+    }
+
+    /* Step 2: Check direct JTQ mirror (zero conversion if native JTQ artifact exists!) */
+    const char *mirror = getenv("JYTRON_JTQ_MIRROR");
+    if (mirror && *mirror) {
+        char murl[1280];
+        snprintf(murl, sizeof(murl), "%s/%s", mirror, jtq_name);
+        uint64_t mlen = 0; char msha[65] = {0};
+        if (jm_probe_url_headers(murl, &mlen, msha)) {
+            fprintf(stderr, "[jytron] downloading native %s directly from mirror...\n", JY_JTQ_TIERS[tier].name);
+            if (jm_download_model(murl, cache_dir, jtq_name, mlen ? mlen : approx, explicit_sha, out_path, pcap)) {
+                jm_file_exists_sz(out_path, &fsz);
+                if (out_sz) *out_sz = fsz;
+                return true;
+            }
+        }
+    }
+
+    /* Step 3: Stream upstream into hidden .staging/, emit ONLY .JTQ<N>.jtq.gguf, wipe staging! */
+    char stage_dir[1100];
+    snprintf(stage_dir, sizeof(stage_dir), "%s/.staging", cache_dir);
+    if (!jm_mkdir_p(stage_dir)) {
+        fprintf(stderr, "jytron: cannot create staging directory '%s'\n", stage_dir);
+        return false;
+    }
+    char stage_path[1280];
+    if (!jm_download_model(url, stage_dir, fname, approx, explicit_sha, stage_path, sizeof(stage_path))) {
+        return false;
+    }
+    char tmp_jtq[1280];
+    if (!jm_convert_to_jtq(argv0, stage_path, tier, !keep_upstream, tmp_jtq, sizeof(tmp_jtq))) {
+        if (!keep_upstream) (void)unlink(stage_path);
+        return false;
+    }
+    /* Move final .JTQ<N>.jtq.gguf from .staging/ into main model cache root */
+    int n_fin = snprintf(out_path, pcap, "%s/%s", cache_dir, jtq_name);
+    if (n_fin < 0 || (size_t)n_fin >= pcap) return false;
+    if (rename(tmp_jtq, out_path) != 0) {
+        (void)unlink(tmp_jtq);
+        fprintf(stderr, "jytron: failed to install '%s': %s\n", out_path, strerror(errno));
+        return false;
+    }
+    char final_sha[65] = {0};
+    jm_file_exists_sz(out_path, &fsz);
+    if (jm_sha256_file(out_path, final_sha)) {
+        jm_manifest_record(cache_dir, jtq_name, fsz, final_sha, url);
+    }
+    fprintf(stderr, "[jytron] ready in %s: %s (%.1f MiB, zero legacy Q* kept)\n",
+            JY_JTQ_TIERS[tier].name, out_path, (double)fsz / (1024.0 * 1024.0));
+    if (out_sz) *out_sz = fsz;
+    return true;
+}
+
+static int run_models_pull_cli(const char *argv0, int argc, char **argv) {
     if (argc < 1) {
-        fprintf(stderr, "usage: jytron pull <alias|hf://owner/repo/file.gguf|url> [--sha256 <hex64>]\n");
+        fprintf(stderr, "usage: jytron pull <alias|hf://owner/repo/file.gguf|url> [--jtq auto|JTQ2|JTQ4|JTQ8|JTQ16] [--sha256 <hex64>]\n");
         return 1;
     }
     const char *spec = NULL;
     const char *sha = NULL;
+    const char *jtq_opt = NULL;
+    bool keep_upstream = false;
     for (int i = 0; i < argc; i++) {
         if (strcmp(argv[i], "--sha256") == 0 && i + 1 < argc) sha = argv[++i];
+        else if (strcmp(argv[i], "--jtq") == 0 && i + 1 < argc) jtq_opt = argv[++i];
+        else if (strcmp(argv[i], "--keep-upstream") == 0) keep_upstream = true;
         else if (!spec) spec = argv[i];
         else { fprintf(stderr, "jytron pull: unexpected argument '%s'\n", argv[i]); return 1; }
     }
     if (!spec) { fprintf(stderr, "jytron pull: missing model specifier\n"); return 1; }
     char path[1280];
     uint64_t sz = 0;
-    if (!jm_resolve_model_path(spec, sha, true, path, sizeof(path), &sz)) return 1;
+    if (!jm_resolve_jtq_model(argv0, spec, sha, jtq_opt, true, isatty(STDIN_FILENO) != 0,
+                              keep_upstream, path, sizeof(path), &sz)) return 1;
     printf("%s\n", path);
     return 0;
 }
@@ -899,13 +1169,134 @@ static int run_models_rm_cli(int argc, char **argv) {
     return 0;
 }
 
+static bool jm_find_gguf2jtq2(const char *argv0, char *out_bin, size_t cap) {
+    const char *env = getenv("JYTRON_HOME");
+    char cand[1280];
+    if (env && *env) {
+        snprintf(cand, sizeof(cand), "%s/bin/gguf2jtq2", env);
+        if (access(cand, X_OK) == 0) { snprintf(out_bin, cap, "%s", cand); return true; }
+    }
+    const char *sl = argv0 ? strrchr(argv0, '/') : NULL;
+    if (sl && (size_t)(sl - argv0) < 900) {
+        char dir[920];
+        size_t dl = (size_t)(sl - argv0);
+        memcpy(dir, argv0, dl);
+        dir[dl] = '\0';
+        snprintf(cand, sizeof(cand), "%s/gguf2jtq2", dir);
+        if (access(cand, X_OK) == 0) { snprintf(out_bin, cap, "%s", cand); return true; }
+        snprintf(cand, sizeof(cand), "%s/jquant/gguf2jtq2", dir);
+        if (access(cand, X_OK) == 0) { snprintf(out_bin, cap, "%s", cand); return true; }
+    }
+    if (access("native/jquant/gguf2jtq2", X_OK) == 0) {
+        snprintf(out_bin, cap, "native/jquant/gguf2jtq2");
+        return true;
+    }
+    if (jm_cmd_exists("gguf2jtq2")) {
+        snprintf(out_bin, cap, "gguf2jtq2");
+        return true;
+    }
+    return false;
+}
+
+static bool jm_convert_to_jtq(const char *argv0, const char *upstream_path, int tier_idx,
+                              bool remove_upstream, char *out_jtq_path, size_t cap) {
+    char conv[1280];
+    if (!jm_find_gguf2jtq2(argv0, conv, sizeof(conv))) {
+        fprintf(stderr, "jytron: gguf2jtq2 converter not found; rebuild with ./install.sh or make -C native/jquant\n");
+        return false;
+    }
+    size_t ulen = strlen(upstream_path);
+    char stem[1300];
+    if (ulen > 5 && strcmp(upstream_path + ulen - 5, ".gguf") == 0) {
+        size_t sl = ulen - 5;
+        if (sl >= sizeof(stem)) return false;
+        memcpy(stem, upstream_path, sl);
+        stem[sl] = '\0';
+    } else {
+        int n = snprintf(stem, sizeof(stem), "%s", upstream_path);
+        if (n < 0 || (size_t)n >= sizeof(stem)) return false;
+    }
+    int n_out = snprintf(out_jtq_path, cap, "%s.%s.jtq.gguf", stem, JY_JTQ_TIERS[tier_idx].name);
+    if (n_out < 0 || (size_t)n_out >= cap) {
+        fprintf(stderr, "jytron: output JTQ path too long\n");
+        return false;
+    }
+    char tmp_out[1600];
+    int n_tmp = snprintf(tmp_out, sizeof(tmp_out), "%s.tmp.%lu", out_jtq_path, (unsigned long)getpid());
+    if (n_tmp < 0 || (size_t)n_tmp >= sizeof(tmp_out)) {
+        fprintf(stderr, "jytron: temp JTQ path too long\n");
+        return false;
+    }
+    int ncpu = jm_online_cpus();
+    char th_buf[16];
+    snprintf(th_buf, sizeof(th_buf), "%d", ncpu > 8 ? 8 : (ncpu > 0 ? ncpu : 1));
+    fprintf(stderr, "[jytron] converting to %s (routers protected at JTQ16/FP16)...\n",
+            JY_JTQ_TIERS[tier_idx].name);
+    char *av[] = {conv, (char *)upstream_path, tmp_out, (char *)"--preset",
+                  (char *)JY_JTQ_TIERS[tier_idx].preset, (char *)"--threads", th_buf, NULL};
+    int rc = jm_run_argv_wait(av);
+    if (rc != 0) {
+        (void)unlink(tmp_out);
+        fprintf(stderr, "jytron: %s conversion failed (exit %d)\n", JY_JTQ_TIERS[tier_idx].name, rc);
+        return false;
+    }
+    char gerr[160];
+    if (!jm_validate_gguf(tmp_out, gerr, sizeof(gerr))) {
+        (void)unlink(tmp_out);
+        fprintf(stderr, "jytron: converted JTQ file invalid: %s\n", gerr);
+        return false;
+    }
+    if (rename(tmp_out, out_jtq_path) != 0) {
+        (void)unlink(tmp_out);
+        fprintf(stderr, "jytron: failed to finalize '%s': %s\n", out_jtq_path, strerror(errno));
+        return false;
+    }
+    if (remove_upstream && strcmp(upstream_path, out_jtq_path) != 0) {
+        (void)unlink(upstream_path);
+    }
+    return true;
+}
+
+static int run_jtq_plan_cli(int argc, char **argv) {
+    if (argc < 1) {
+        fprintf(stderr, "usage: jytron jtq-plan <model|alias> [--ram-mb N]\n");
+        return 1;
+    }
+    const char *spec = NULL;
+    uint64_t override_ram = 0;
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "--ram-mb") == 0 && i + 1 < argc) {
+            override_ram = strtoull(argv[++i], NULL, 10);
+        } else if (!spec) {
+            spec = argv[i];
+        }
+    }
+    if (!spec) { fprintf(stderr, "jytron jtq-plan: missing model alias\n"); return 1; }
+    char cache_dir[1024];
+    if (!jm_get_cache_dir(cache_dir, sizeof(cache_dir))) return 1;
+    uint64_t avail_mb = override_ram > 0 ? override_ram : jm_avail_ram_mb();
+    const JyModelEntry *e = jm_find_catalog(spec, cache_dir, avail_mb);
+    if (!e) {
+        fprintf(stderr, "jytron jtq-plan: unknown alias '%s'\n", spec);
+        return 1;
+    }
+    bool is_joe = (strcmp(e->family, "joe") == 0);
+    int rec = jm_select_jtq_tier(avail_mb, e->approx_params_m, is_joe, "auto", false);
+    if (rec < 0) return 1;
+    printf("MODEL=%s PARAMS_M=%.0f RAM_MB=%llu SELECTED=%s SPARSE_JOE=%d\n",
+           e->alias, e->approx_params_m, (unsigned long long)avail_mb,
+           JY_JTQ_TIERS[rec].name, is_joe ? 1 : 0);
+    return 0;
+}
+
 static int run_models_run_cli(const char *argv0, int argc, char **argv, bool force_ask) {
     if (argc < 1) {
         fprintf(stderr, "usage: jytron %s <model|alias|url|path> [question...] [options]\n", force_ask ? "ask" : "run");
         fprintf(stderr, "  examples:\n");
         fprintf(stderr, "    jytron run qwen\n");
         fprintf(stderr, "    jytron ask qwen \"What is 2+2?\"\n");
-        fprintf(stderr, "    jytron run hf://bartowski/Qwen2.5-1.5B-Instruct-GGUF/Qwen2.5-1.5B-Instruct-Q4_K_M.gguf\n");
+        fprintf(stderr, "    jytron run qwen --jtq JTQ4\n");
+        fprintf(stderr, "    jytron jtq-plan qwen\n");
         return 1;
     }
     const char *spec = NULL;
@@ -923,7 +1314,8 @@ static int run_models_run_cli(const char *argv0, int argc, char **argv, bool for
     const char *cfmt_opt = NULL;
     const char *kvsave_opt = NULL;
     const char *kvload_opt = NULL;
-    bool allow_dl = true, verbose = false, raw_mode = false;
+    const char *jtq_opt = NULL;
+    bool allow_dl = true, verbose = false, raw_mode = false, auto_jtq = true, keep_upstream = false;
     char prompt_buf[1024];
     prompt_buf[0] = '\0';
     size_t prompt_len = 0;
@@ -931,6 +1323,9 @@ static int run_models_run_cli(const char *argv0, int argc, char **argv, bool for
     for (int i = 0; i < argc; i++) {
         const char *a = argv[i];
         if (strcmp(a, "--sha256") == 0 && i + 1 < argc) sha = argv[++i];
+        else if (strcmp(a, "--jtq") == 0 && i + 1 < argc) jtq_opt = argv[++i];
+        else if (strcmp(a, "--no-convert") == 0) auto_jtq = false;
+        else if (strcmp(a, "--keep-upstream") == 0) keep_upstream = true;
         else if (strcmp(a, "--threads") == 0 && i + 1 < argc) threads_opt = argv[++i];
         else if (strcmp(a, "--kv-mode") == 0 && i + 1 < argc) kv_opt = argv[++i];
         else if (strcmp(a, "--cpu-mode") == 0 && i + 1 < argc) cpu_opt = argv[++i];
@@ -975,12 +1370,18 @@ static int run_models_run_cli(const char *argv0, int argc, char **argv, bool for
 
     char model_path[1280];
     uint64_t model_sz = 0;
-    if (!jm_resolve_model_path(spec, sha, allow_dl, model_path, sizeof(model_path), &model_sz)) {
-        return 1;
+    uint64_t avail_mb = jm_avail_ram_mb();
+    if (auto_jtq) {
+        if (!jm_resolve_jtq_model(argv0, spec, sha, jtq_opt, allow_dl, isatty(STDIN_FILENO) != 0,
+                                  keep_upstream, model_path, sizeof(model_path), &model_sz)) {
+            return 1;
+        }
+    } else {
+        if (!jm_resolve_model_path(spec, sha, allow_dl, model_path, sizeof(model_path), &model_sz)) {
+            return 1;
+        }
     }
 
-    /* Silent hardware auto-profiler */
-    uint64_t avail_mb = jm_avail_ram_mb();
     int ncpu = jm_online_cpus();
     uint64_t model_mb = model_sz / (1024ULL * 1024ULL);
     int auto_nt = (model_sz <= 150ULL * 1024ULL * 1024ULL) ? 1 : (ncpu > 8 ? 8 : ncpu);
