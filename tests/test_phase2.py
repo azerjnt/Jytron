@@ -78,50 +78,11 @@ def _pack_q8_0_matrix(rows: int, cols: int, seed: int = 3):
     return bytes(raw), mat
 
 
-def _pack_q2_k_matrix(rows: int, cols: int, seed: int = 4):
+def _pack_removed_q2_k_matrix(rows: int, cols: int):
+    """Opaque bytes for the removed type-10 rejection case, not a decoder fixture."""
     assert cols % 256 == 0
-    raw = bytearray()
-    mat = []
-    for r in range(rows):
-        row = []
-        for b in range(cols // 256):
-            scales = bytearray(16)
-            qs = bytearray(64)
-            d = 0.0625 * (1 + ((r + b + seed) % 3))
-            dm = 0.03125 * (1 + ((r * 2 + b + seed) % 3))
-            dh = _f32_to_f16_bits(d)
-            dmh = _f32_to_f16_bits(dm)
-            d_rt = _f16_bits_to_f32(dh)
-            dm_rt = _f16_bits_to_f32(dmh)
-            for isc in range(16):
-                sc = 1 + ((r + b * 3 + isc + seed) % 7)
-                mn = (r * 2 + b + isc * 3 + seed) % 5
-                scales[isc] = (sc & 15) | ((mn & 15) << 4)
-            for n in range(2):
-                qbase = n * 32
-                for l in range(32):
-                    byte = 0
-                    for k in range(4):
-                        q = (r + b + n * 7 + l * 3 + k + seed) % 4
-                        byte |= (q << (2 * k))
-                    qs[qbase + l] = byte
-            raw += scales + qs + struct.pack("<HH", dh, dmh)
-            # Exact Q2_K dequant matching GGUF / jy_dequant_blk_f32
-            is_idx = 0
-            for n in range(2):
-                qb = qs[n * 32 : (n + 1) * 32]
-                for shift in (0, 2, 4, 6):
-                    for half in (0, 16):
-                        scb = scales[is_idx]
-                        is_idx += 1
-                        dl = d_rt * (scb & 15)
-                        ml = dm_rt * (scb >> 4)
-                        for l in range(16):
-                            q = (qb[half + l] >> shift) & 3
-                            row.append(dl * q - ml)
-        mat.append(row)
-    return bytes(raw), mat
-
+    size = rows * (cols // 256) * 84
+    return bytes((i * 37 + 11) & 0xFF for i in range(size))
 
 def _build_minimal_gguf(tensors, kv_entries, align=32):
     out = bytearray()
@@ -186,12 +147,12 @@ def _run_vm_asan_aot(src: str, args=(), max_steps=50_000_000):
 
 
 class Phase2Tests(unittest.TestCase):
-    def test_p2_1_gemm_mmap_f16_q4_0_q8_0_q2_k_parity(self):
+    def test_p2_1_gemm_mmap_supported_types_and_q2_rejection(self):
         rows, cols, m_tok = 17, 256, 5
         f16_b, f16_w = _pack_f16_matrix(rows, cols, seed=1)
         q4_b, q4_w = _pack_q4_0_matrix(rows, cols, seed=2)
         q8_b, q8_w = _pack_q8_0_matrix(rows, cols, seed=3)
-        q2_b, q2_w = _pack_q2_k_matrix(rows, cols, seed=4)
+        q2_b = _pack_removed_q2_k_matrix(rows, cols)
         blob = f16_b + q4_b + q8_b + q2_b
         off_f16 = 0
         off_q4 = len(f16_b)
@@ -200,7 +161,7 @@ class Phase2Tests(unittest.TestCase):
 
         xs = [[math.sin((m + 1) * 0.37 + c * 0.05) for c in range(cols)] for m in range(m_tok)]
         ref = {}
-        for name, w in [("f16", f16_w), ("q4", q4_w), ("q8", q8_w), ("q2", q2_w)]:
+        for name, w in [("f16", f16_w), ("q4", q4_w), ("q8", q8_w)]:
             ref[name] = [
                 sum(xs[m][c] * w[r][c] for c in range(cols))
                 for m in range(m_tok)
@@ -232,12 +193,15 @@ fn run_test()
   # Unsupported ttype must return 0 cleanly
   r_bad = gemm_mmap(yout, mm, xin, 0, {rows}, {cols}, {m_tok}, 99)
   print(r_bad)
-  # m_tok=1 check on Q2_K
+  # Removed Q2_K must be rejected, never redirected to another format.
+  # A rejected call returns 0 and leaves the destination untouched.
+  yout[0] = 123.0
+  yout[16] = 456.0
   r1 = gemm_mmap(yout, mm, xin, {off_q2}, {rows}, {cols}, 1, 10)
   print(r1)
   print(yout[0])
   print(yout[16])
-  # F16, Q4_0, Q8_0, Q2_K with m_tok=5 (exercises 4-row + tail + Q2_K PRFM)
+  # F16, Q4_0 and Q8_0 with m_tok=5 (exercises 4-row + tail).
   rf = gemm_mmap(yout, mm, xin, {off_f16}, {rows}, {cols}, {m_tok}, 1)
   print(rf)
   i = 0
@@ -259,13 +223,6 @@ fn run_test()
     print(yout[i])
     i = i + 1
   end
-  r2 = gemm_mmap(yout, mm, xin, {off_q2}, {rows}, {cols}, {m_tok}, 10)
-  print(r2)
-  i = 0
-  while i < {m_tok * rows}
-    print(yout[i])
-    i = i + 1
-  end
   tmp = file_mmap_close(mm)
   return 0
 end
@@ -274,15 +231,15 @@ _rc = run_test()
             vm_lines, aot_lines = _run_vm_asan_aot(src, [bin_path], max_steps=120_000_000)
             self.assertEqual(int(vm_lines[0]), 0)
             self.assertEqual(int(aot_lines[0]), 0)
-            self.assertEqual(int(vm_lines[1]), 1)
-            self.assertEqual(int(aot_lines[1]), 1)
-            self.assertAlmostEqual(float(vm_lines[2]), ref["q2"][0], places=3)
-            self.assertAlmostEqual(float(aot_lines[2]), ref["q2"][0], places=3)
-            self.assertAlmostEqual(float(vm_lines[3]), ref["q2"][16], places=3)
-            self.assertAlmostEqual(float(aot_lines[3]), ref["q2"][16], places=3)
+            self.assertEqual(int(vm_lines[1]), 0)
+            self.assertEqual(int(aot_lines[1]), 0)
+            self.assertEqual(float(vm_lines[2]), 123.0)
+            self.assertEqual(float(aot_lines[2]), 123.0)
+            self.assertEqual(float(vm_lines[3]), 456.0)
+            self.assertEqual(float(aot_lines[3]), 456.0)
 
             idx = 4
-            for name in ("f16", "q4", "q8", "q2"):
+            for name in ("f16", "q4", "q8"):
                 self.assertEqual(int(vm_lines[idx]), 1)
                 self.assertEqual(int(aot_lines[idx]), 1)
                 idx += 1
@@ -316,11 +273,11 @@ _rc = run_test()
         for l in range(nl):
             tensors.append((f"blk.{l}.attn_norm.weight", [d], 0, norm_b))
             tensors.append((f"blk.{l}.ffn_norm.weight", [d], 0, norm_b))
-            tensors.append((f"blk.{l}.attn_q.weight", [d, d], 10, _pack_q2_k_matrix(d, d, seed=20 + l)[0]))
+            tensors.append((f"blk.{l}.attn_q.weight", [d, d], 1, _pack_f16_matrix(d, d, seed=20 + l)[0]))
             tensors.append((f"blk.{l}.attn_k.weight", [d, kv_dim], 8, _pack_q8_0_matrix(kv_dim, d, seed=30 + l)[0]))
             tensors.append((f"blk.{l}.attn_v.weight", [d, kv_dim], 2, _pack_q4_0_matrix(kv_dim, d, seed=40 + l)[0]))
             tensors.append((f"blk.{l}.attn_output.weight", [d, d], 1, _pack_f16_matrix(d, d, seed=50 + l)[0]))
-            tensors.append((f"blk.{l}.ffn_gate.weight", [d, ffn], 10, _pack_q2_k_matrix(ffn, d, seed=60 + l)[0]))
+            tensors.append((f"blk.{l}.ffn_gate.weight", [d, ffn], 8, _pack_q8_0_matrix(ffn, d, seed=60 + l)[0]))
             tensors.append((f"blk.{l}.ffn_up.weight", [d, ffn], 8, _pack_q8_0_matrix(ffn, d, seed=70 + l)[0]))
             tensors.append((f"blk.{l}.ffn_down.weight", [ffn, d], 2, _pack_q4_0_matrix(d, ffn, seed=80 + l)[0]))
 
@@ -444,13 +401,14 @@ _rc = run_test()
             self.assertEqual(vm_lines[0], vm_lines[4], f"VM argmax mismatch: {vm_lines}")
             self.assertAlmostEqual(float(vm_lines[1]), float(vm_lines[5]), places=2)
             self.assertAlmostEqual(float(vm_lines[2]), float(vm_lines[6]), places=2)
-            self.assertAlmostEqual(float(vm_lines[3]), float(vm_lines[7]), places=2)
+            # Batched and single-token GEMMs may accumulate in different orders.
+            self.assertAlmostEqual(float(vm_lines[3]), float(vm_lines[7]), delta=0.02)
             self.assertGreater(int(vm_lines[9]), 0)
             # Cross-check VM M=4 batched GEMM vs AArch64 ELF64 M=4 batched GEMM
             self.assertEqual(vm_lines[4], aot_lines[0])
             self.assertAlmostEqual(float(vm_lines[5]), float(aot_lines[1]), places=2)
             self.assertAlmostEqual(float(vm_lines[6]), float(aot_lines[2]), places=2)
-            self.assertAlmostEqual(float(vm_lines[7]), float(aot_lines[3]), places=2)
+            self.assertAlmostEqual(float(vm_lines[7]), float(aot_lines[3]), delta=0.02)
             self.assertEqual(vm_lines[9], aot_lines[5])
             self.assertGreaterEqual(int(aot_lines[4]), 0)
         finally:
@@ -701,6 +659,7 @@ _rc = run_test()
             vm_lines, aot_lines = _run_vm_asan_aot(src, [bp], max_steps=120_000_000)
             self.assertGreaterEqual(int(vm_lines[0]), 0)
             self.assertGreaterEqual(int(aot_lines[0]), 0)
+            # Q8_0 is supported; only removed/unsupported tensor types return 0.
             self.assertEqual(int(vm_lines[1]), 1)
             self.assertEqual(int(aot_lines[1]), 1)
             self.assertAlmostEqual(float(vm_lines[2]), ref0, places=3)

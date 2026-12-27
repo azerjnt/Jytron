@@ -2,9 +2,9 @@
  * jquant_vq2d.h — JTQ2 v3 SIMD/SDOT-Native 4-bit 2D Vector Quantization Codec
  * ============================================================================
  * Designed & validated on real ARM64 Cortex-A55/A75 hardware (bq-uni-termux):
- *   - 2.188 bpw (sub32: 70 B / 256 = -16.7% vs Q2_K's 2.625 bpw)
- *   - 2.313 bpw (sub16: 74 B / 256 = -11.9% vs Q2_K) + optional sparse FP16 outliers
- *   - 13.9x faster than tANS JTQ2, 1.67x faster than Q2_K 4-row SDOT (18.0 GW/s, 4.70 GB/s!)
+ *   - 2.188 bpw (sub32: 70 B / 256)
+ *   - 2.313 bpw (sub16: 74 B / 256) + optional sparse FP16 outliers
+ *   - 13.9x faster than tANS JTQ2; Q2_K/type 10 is not a supported input or reference format
  *   - Zero dmin, zero act_sum16, zero serial bitstream dependencies, 100% overflow-free SDOT
  *   - Exact bit-for-bit parity between C ref, Jytron VM, and ARM64 TBL1+SDOT kernel!
  */

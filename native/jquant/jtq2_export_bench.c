@@ -1,7 +1,7 @@
 /*
  * jtq2_export_bench.c — Exports a single 8-byte-aligned mmap benchmark pack
- * containing head-to-head Q2_K vs JTQ2 zero-copy mmap tensors plus parity cases:
- *   - 3584x3584 (Qwen2.5-7B hidden shape) in Q2_K and JTQ2 j2
+ * containing head-to-head F16 vs JTQ2 zero-copy mmap tensors plus parity cases:
+ *   - 3584x3584 (Qwen2.5-7B hidden shape) in F16 and JTQ2 j2
  *   - 512x1024  j2 (+D_imp + pair_esc + FP16 escapes)
  *   - 512x1024  j6 (JTQ2_FLAG_1SYM + D_imp + FP16 escapes)
  *   - 13x37     odd shape (+123.0 outlier escape)
@@ -31,96 +31,15 @@ static float rng_norm(void) {
 
 static size_t align8(size_t x) { return (x + 7u) & ~7u; }
 
-/* Standard Q2_K encoder matching ggml block_q2_K (84 bytes / 256 weights) */
-static void encode_q2_k(const float *W, int rows, int cols, uint8_t *out) {
-    int nb = cols / 256;
-    for (int r = 0; r < rows; r++) {
-        for (int b = 0; b < nb; b++) {
-            const float *wb = W + (size_t)r * cols + b * 256;
-            uint8_t *bp = out + ((size_t)r * nb + b) * 84u;
-            uint8_t scales[16];
-            float dl_f[16], ml_f[16];
-            float max_d = 0.0f, max_m = 0.0f;
-            for (int sb = 0; sb < 16; sb++) {
-                const float *w = wb + sb * 16;
-                float mn = w[0], mx = w[0];
-                for (int i = 1; i < 16; i++) {
-                    if (w[i] < mn) mn = w[i];
-                    if (w[i] > mx) mx = w[i];
-                }
-                if (mn > 0.0f) mn = 0.0f;
-                float d = (mx - mn) / 3.0f;
-                float m = -mn;
-                dl_f[sb] = d; ml_f[sb] = m;
-                if (d > max_d) max_d = d;
-                if (m > max_m) max_m = m;
-            }
-            float d_super = max_d / 15.0f;
-            float m_super = max_m / 15.0f;
-            uint16_t d16 = jtq_f32_to_f16(d_super);
-            uint16_t m16 = jtq_f32_to_f16(m_super);
-            d_super = jtq_f16_to_f32_fn(d16);
-            m_super = jtq_f16_to_f32_fn(m16);
-            float id = (d_super > 0.0f) ? (1.0f / d_super) : 0.0f;
-            float im = (m_super > 0.0f) ? (1.0f / m_super) : 0.0f;
-            uint8_t *qs = bp + 16;
-            memset(qs, 0, 64);
-            int is = 0;
-            for (int n = 0; n < 2; n++) {
-                uint8_t *qp = qs + n * 32;
-                for (int sh = 0; sh < 8; sh += 2) {
-                    for (int h = 0; h < 2; h++) {
-                        int qd = (int)lrintf(dl_f[is] * id);
-                        int qm = (int)lrintf(ml_f[is] * im);
-                        if (qd > 15) qd = 15;
-                        if (qm > 15) qm = 15;
-                        scales[is] = (uint8_t)((qm << 4) | qd);
-                        float dl = d_super * (float)qd;
-                        float ml = m_super * (float)qm;
-                        float inv = (dl > 0.0f) ? (1.0f / dl) : 0.0f;
-                        const float *w = wb + is * 16;
-                        for (int l = 0; l < 16; l++) {
-                            int q = (int)lrintf((w[l] + ml) * inv);
-                            if (q < 0) q = 0;
-                            if (q > 3) q = 3;
-                            qp[h * 16 + l] |= (uint8_t)(q << sh);
-                        }
-                        is++;
-                    }
-                }
-            }
-            memcpy(bp, scales, 16);
-            memcpy(bp + 80, &d16, 2);
-            memcpy(bp + 82, &m16, 2);
-        }
-    }
-}
-
-static void q2_k_ref(const uint8_t *base, int rows, int cols, const float *x, float *y) {
-    int nb = cols / 256;
+/* F16 reference used because removed GGML Q2_K/type 10 is not an input format. */
+static void f16_ref_mv(const uint8_t *base, int rows, int cols, const float *x, float *y) {
     for (int r = 0; r < rows; r++) {
         float acc = 0.0f;
-        for (int b = 0; b < nb; b++) {
-            const uint8_t *bp = base + ((size_t)r * nb + b) * 84u;
-            uint16_t d16, m16;
-            memcpy(&d16, bp + 80, 2); memcpy(&m16, bp + 82, 2);
-            float d = jtq_f16_to_f32_fn(d16), dm = jtq_f16_to_f32_fn(m16);
-            int is = 0;
-            const float *xb = x + b * 256;
-            for (int n = 0; n < 2; n++) {
-                const uint8_t *qp = bp + 16 + n * 32;
-                for (int sh = 0; sh < 8; sh += 2) {
-                    for (int h = 0; h < 2; h++) {
-                        uint8_t sc = bp[is++];
-                        float dl = d * (float)(sc & 15u);
-                        float ml = dm * (float)(sc >> 4);
-                        for (int l = 0; l < 16; l++) {
-                            acc += (dl * (float)((qp[h * 16 + l] >> sh) & 3u) - ml) * xb[h * 16 + l];
-                        }
-                    }
-                    xb += 32;
-                }
-            }
+        const uint8_t *rp = base + (size_t)r * cols * 2u;
+        for (int c = 0; c < cols; c++) {
+            uint16_t h;
+            memcpy(&h, rp + (size_t)c * 2u, 2);
+            acc += jtq_f16_to_f32_fn(h) * x[c];
         }
         y[r] = acc;
     }
@@ -182,7 +101,7 @@ int main(int argc, char **argv) {
     const int BR = 3584, BC = 3584;
     float *Wb = (float *)malloc((size_t)BR * BC * 4);
     float *xb = (float *)malloc((size_t)BC * 4);
-    float *y_q2k = (float *)malloc((size_t)BR * 4);
+    float *y_f16 = (float *)malloc((size_t)BR * 4);
     float *y_j2b = (float *)malloc((size_t)BR * 4);
     fill_qwen_like(Wb, BR, BC);
     for (int c = 0; c < BC; c++) {
@@ -190,10 +109,13 @@ int main(int argc, char **argv) {
         if (c % 256 == 7) xv *= 8.0f;
         xb[c] = xv;
     }
-    size_t q2k_bytes = (size_t)BR * (BC / 256) * 84u;
-    uint8_t *q2k_buf = (uint8_t *)malloc(q2k_bytes);
-    encode_q2_k(Wb, BR, BC, q2k_buf);
-    q2_k_ref(q2k_buf, BR, BC, xb, y_q2k);
+    size_t f16_bytes = (size_t)BR * BC * 2u;
+    uint8_t *f16_buf = (uint8_t *)malloc(f16_bytes);
+    for (size_t i = 0; i < (size_t)BR * BC; i++) {
+        uint16_t h = jtq_f32_to_f16(Wb[i]);
+        memcpy(f16_buf + i * 2u, &h, 2);
+    }
+    f16_ref_mv(f16_buf, BR, BC, xb, y_f16);
 
     JTQ2Preset pr2 = jtq_get_preset("j2");
     JTQ2Tensor tb;
@@ -202,13 +124,13 @@ int main(int argc, char **argv) {
     uint8_t *j2b_buf = (uint8_t *)malloc(j2b_bytes);
     jtq_write_mmap_buf(j2b_buf, j2b_bytes, &tb);
     jtq_ref_mv(&tb, xb, y_j2b);
-    printf("[big 3584x3584] Q2_K=%zu B (2.625 bpw) | JTQ2 j2=%zu B (%.3f bpw, %.1f%% smaller) | flags=0x%x\n",
-           q2k_bytes, j2b_bytes, (double)j2b_bytes * 8.0 / ((double)BR * BC),
-           (1.0 - (double)j2b_bytes / (double)q2k_bytes) * 100.0, tb.hdr.flags);
-    append_pad(&pack, &sz, &cap, q2k_buf, q2k_bytes, &hdr[0]); hdr[1] = q2k_bytes;
+    printf("[big 3584x3584] F16=%zu B (16 bpw) | JTQ2 j2=%zu B (%.3f bpw, %.1f%% smaller) | flags=0x%x\n",
+           f16_bytes, j2b_bytes, (double)j2b_bytes * 8.0 / ((double)BR * BC),
+           (1.0 - (double)j2b_bytes / (double)f16_bytes) * 100.0, tb.hdr.flags);
+    append_pad(&pack, &sz, &cap, f16_buf, f16_bytes, &hdr[0]); hdr[1] = f16_bytes;
     append_pad(&pack, &sz, &cap, j2b_buf, j2b_bytes, &hdr[2]); hdr[3] = j2b_bytes;
     append_pad(&pack, &sz, &cap, xb, (size_t)BC * 4, &hdr[4]);
-    append_pad(&pack, &sz, &cap, y_q2k, (size_t)BR * 4, &hdr[5]);
+    append_pad(&pack, &sz, &cap, y_f16, (size_t)BR * 4, &hdr[5]);
     append_pad(&pack, &sz, &cap, y_j2b, (size_t)BR * 4, &hdr[6]);
 
     /* 1b. JTQ2 v3 VQ2D-K16 (sub32 + sub16+0.2%esc) at 3584x3584 */
@@ -237,7 +159,7 @@ int main(int argc, char **argv) {
 
     jtq_free_tensor(&tv32); free(v32_buf); free(y_v32);
     jtq_free_tensor(&tv16); free(v16_buf); free(y_v16);
-    jtq_free_tensor(&tb); free(q2k_buf); free(j2b_buf); free(Wb); free(xb); free(y_q2k); free(y_j2b);
+    jtq_free_tensor(&tb); free(f16_buf); free(j2b_buf); free(Wb); free(xb); free(y_f16); free(y_j2b);
 
     /* 2. 512 x 1024 j2 + D_imp + escapes (exercises j2t_2esc!) */
     const int PR = 512, PC = 1024;

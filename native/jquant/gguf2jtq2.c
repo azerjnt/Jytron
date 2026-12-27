@@ -3,7 +3,7 @@
  *
  * Preserves ALL GGUF metadata, tokenizer, norms, biases, and (by default) token_embd.
  * Re-quantizes 2D matvec weight tensors (F32, F16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0,
- * Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS) into GGML_TYPE_JTQ2 = 100 in the
+ * Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS) into GGML_TYPE_JTQ2 = 100 in the
  * exact zero-copy mmap layout consumed by Jytron's `jtq2_matvec_mmap` VM & ARM64 kernel.
  *
  * Usage:
@@ -27,7 +27,6 @@
 #define GGML_TYPE_Q5_0   6u
 #define GGML_TYPE_Q5_1   7u
 #define GGML_TYPE_Q8_0   8u
-#define GGML_TYPE_Q2_K   10u
 #define GGML_TYPE_Q3_K   11u
 #define GGML_TYPE_Q4_K   12u
 #define GGML_TYPE_Q5_K   13u
@@ -111,7 +110,6 @@ static uint64_t ggml_tensor_bytes(uint32_t type, uint64_t nelem) {
         case GGML_TYPE_Q5_0:   return (nelem / 32u) * 22u;
         case GGML_TYPE_Q5_1:   return (nelem / 32u) * 24u;
         case GGML_TYPE_Q8_0:   return (nelem / 32u) * 34u;
-        case GGML_TYPE_Q2_K:   return (nelem / 256u) * 84u;
         case GGML_TYPE_Q3_K:   return (nelem / 256u) * 110u;
         case GGML_TYPE_Q4_K:   return (nelem / 256u) * 144u;
         case GGML_TYPE_Q5_K:   return (nelem / 256u) * 176u;
@@ -126,7 +124,7 @@ static int dequant_supported(uint32_t t) {
     return t == GGML_TYPE_F32 || t == GGML_TYPE_F16 ||
            t == GGML_TYPE_Q4_0 || t == GGML_TYPE_Q4_1 ||
            t == GGML_TYPE_Q5_0 || t == GGML_TYPE_Q5_1 ||
-           t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q2_K ||
+           t == GGML_TYPE_Q8_0 ||
            t == GGML_TYPE_Q3_K || t == GGML_TYPE_Q4_K ||
            t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q6_K ||
            t == GGML_TYPE_IQ4_NL || t == GGML_TYPE_IQ4_XS;
@@ -228,27 +226,6 @@ static void dequant_row(uint32_t type, const uint8_t *rp, uint32_t cols, float *
                     uint8_t bv = qp[l];
                     ob[l]      = dl * (float)KV_IQ4NL[bv & 0xFu];
                     ob[l + 16] = dl * (float)KV_IQ4NL[bv >> 4];
-                }
-            }
-        }
-    } else if (type == GGML_TYPE_Q2_K) {
-        uint32_t nb = cols / 256u;
-        for (uint32_t b = 0; b < nb; b++) {
-            const uint8_t *bp = rp + b * 84u;
-            uint16_t d16, m16; memcpy(&d16, bp + 80, 2); memcpy(&m16, bp + 82, 2);
-            float d = jtq_f16_to_f32_fn(d16), dm = jtq_f16_to_f32_fn(m16);
-            int is = 0;
-            float *ob = out + b * 256u;
-            for (int n = 0; n < 2; n++) {
-                const uint8_t *qp = bp + 16 + n * 32;
-                for (int sh = 0; sh < 8; sh += 2) {
-                    uint8_t sc = bp[is++];
-                    float dl = d * (float)(sc & 15u), ml = dm * (float)(sc >> 4);
-                    for (int l = 0; l < 16; l++) ob[l] = dl * (float)((qp[l] >> sh) & 3u) - ml;
-                    sc = bp[is++];
-                    dl = d * (float)(sc & 15u); ml = dm * (float)(sc >> 4);
-                    for (int l = 0; l < 16; l++) ob[16 + l] = dl * (float)((qp[16 + l] >> sh) & 3u) - ml;
-                    ob += 32;
                 }
             }
         }
@@ -717,6 +694,11 @@ int main(int argc, char **argv) {
 
     int use_vq2d = 0, vq_sub16 = 0;
     double vq_esc = 0.0;
+    /* Public device profiles; keep the historical j* aliases unchanged. */
+    if (strcmp(preset_name, "JTQ2") == 0) preset_name = "j2";
+    if (strcmp(preset_name, "JTQ4") == 0) preset_name = "j4";
+    if (strcmp(preset_name, "JTQ8") == 0) preset_name = "j8";
+    if (strcmp(preset_name, "JTQ16") == 0) preset_name = "j16";
     if (strcmp(preset_name, "j2") == 0 || strcmp(preset_name, "j2vq") == 0 || strcmp(preset_name, "vq2d32") == 0) {
         use_vq2d = 1; vq_sub16 = 0; vq_esc = 0.0;
     } else if (strcmp(preset_name, "j2+") == 0 || strcmp(preset_name, "j2vq+") == 0) {

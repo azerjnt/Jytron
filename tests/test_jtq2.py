@@ -11,6 +11,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests.jy_test_utils import transformer_stream_source
+from tests.run_arm64_emu import LinuxAArch64Emu
+
 ROOT = Path(__file__).resolve().parent.parent
 JY = str(ROOT / "native" / "jytron")
 JYC = str(ROOT / "native" / "jytronc")
@@ -291,16 +294,15 @@ class TestJTQ2(unittest.TestCase):
         self.assertIn("Edge test odd shape (13x37", res.stdout)
         self.assertIn("GPTQ held-out", res.stdout)
 
-    def test_gguf2jtq2_all_14_dequant_types_match_vm(self) -> None:
-        # 12 types verified directly against Jytron VM's own <fmt>_matvec_mmap opcode;
-        # F32 and Q8_0 verified against exact Python float32 dequant dot product.
+    def test_gguf2jtq2_supported_dequant_types_match_vm(self) -> None:
+        # Every remaining VM matvec format is checked directly against JTQ2;
+        # F32 and Q8_0 also use an independent Python dequant reference.
         vm_ops = [
             ("F16", GGML_TYPE_F16, "f16_matvec_mmap"),
             ("Q4_0", GGML_TYPE_Q4_0, "q4_0_matvec_mmap"),
             ("Q4_1", GGML_TYPE_Q4_1, "q4_1_matvec_mmap"),
             ("Q5_0", GGML_TYPE_Q5_0, "q5_0_matvec_mmap"),
             ("Q5_1", GGML_TYPE_Q5_1, "q5_1_matvec_mmap"),
-            ("Q2_K", GGML_TYPE_Q2_K, "q2_k_matvec_mmap"),
             ("Q3_K", GGML_TYPE_Q3_K, "q3_k_matvec_mmap"),
             ("Q4_K", GGML_TYPE_Q4_K, "q4_k_matvec_mmap"),
             ("Q5_K", GGML_TYPE_Q5_K, "q5_k_matvec_mmap"),
@@ -414,6 +416,214 @@ rc1 = file_mmap_close(m1)
                     sqnr = 99.9 if err == 0.0 else 10.0 * math.log10(sig / err)
                     self.assertGreater(sqnr, 25.0, f"{name}: dequant mismatch vs Python ref! sig={sig} err={err} sqnr={sqnr:.2f} dB")
 
+    def test_removed_q2_k_is_rejected_by_converters_and_qkv(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td)
+            src = tdir / "removed_q2_k.gguf"
+            raw = _make_random_block_tensor(
+                GGML_TYPE_Q2_K, 8, 256, random.Random(10)
+            )
+            _write_gguf_v3(
+                src, [], [("w.weight", (256, 8), GGML_TYPE_Q2_K, raw)]
+            )
+            commands = [
+                [GGUF2JTQ2_BIN, str(src), str(tdir / "native.gguf"), "--preset", "j6"],
+                [JY, str(ROOT / "selfhost/jquant/jtq_convert.jy"), str(src),
+                 str(tdir / "jtq1.gguf"), "--preset", "16", "--yes", "--no-sqnr"],
+                [JY, str(ROOT / "selfhost/jquant/gguf2jtq2.jy"), str(src),
+                 str(tdir / "selfhost.gguf"), "--preset", "j2"],
+            ]
+            for command in commands:
+                with self.subTest(converter=Path(command[1]).name):
+                    result = subprocess.run(
+                        command, capture_output=True, text=True, timeout=180
+                    )
+                    self.assertNotEqual(
+                        result.returncode, 0,
+                        f"removed Q2_K was accepted: {result.stdout}\n{result.stderr}",
+                    )
+                    self.assertIn(
+                        "unsupported", (result.stdout + result.stderr).lower()
+                    )
+
+            # Every Q/K/V segment must be rejected without overwriting its output.
+            raw = tdir / "removed_q2_k.bin"
+            raw.write_bytes(bytes(256))
+            driver = tdir / "reject_qkv.jy"
+            driver.write_text("""pack8 p[256]
+array mm[4]
+array desc[12]
+f32 oq[1]
+f32 ok[1]
+f32 ov[1]
+f32 xf[256]
+pack8 xi[256]
+f32 xs[8]
+fn run_test()
+  n = argv(p, 1)
+  rc = file_mmap_open(p, mm, n)
+  if rc != 0
+    return 2
+  end
+  desc[0] = 0
+  desc[1] = 10
+  desc[2] = 1
+  desc[3] = 0
+  desc[4] = 10
+  desc[5] = 1
+  desc[6] = 0
+  desc[7] = 10
+  desc[8] = 1
+  desc[9] = 256
+  desc[10] = 0
+  desc[11] = 1
+  oq[0] = 123.0
+  ok[0] = 456.0
+  ov[0] = 789.0
+  r = qkv_mmap(oq, ok, ov, desc, mm, xf, xi, xs)
+  print(r)
+  print(oq[0])
+  print(ok[0])
+  print(ov[0])
+  tmp = file_mmap_close(mm)
+  return 0
+end
+run_test()
+""", encoding="utf-8")
+            expected = [0.0, 123.0, 456.0, 789.0]
+            vm = subprocess.run(
+                [JY, str(driver), str(raw)], capture_output=True, text=True, timeout=180
+            )
+            self.assertEqual(vm.returncode, 0, f"{vm.stdout}\n{vm.stderr}")
+            self.assertEqual([float(line) for line in vm.stdout.splitlines()], expected)
+
+            elf = tdir / "reject_qkv.elf"
+            comp = subprocess.run(
+                [JYC, str(driver), "-o", str(elf)],
+                capture_output=True, text=True, timeout=180,
+            )
+            self.assertEqual(comp.returncode, 0, f"{comp.stdout}\n{comp.stderr}")
+            aot = LinuxAArch64Emu(
+                str(elf), argv=[str(elf), str(raw)], max_steps=100_000_000
+            )
+            self.assertEqual(aot.run(), 0, aot.stdout.decode(errors="replace"))
+            lines = aot.stdout.decode(errors="replace").splitlines()
+            self.assertEqual([float(line) for line in lines], expected)
+
+    def test_jtq1_flattened_expert_ranges_vm_and_aot(self) -> None:
+        cols, rows_per_expert, n_experts = 256, 2, 2
+        # Each flattened row is constant, making the expected dot products exact.
+        raw = b"".join(
+            struct.pack("<e", float(row + 1))
+            for row in range(rows_per_expert * n_experts)
+            for _ in range(cols)
+        )
+        x = [(i % 13 - 6) * 0.03125 for i in range(cols)]
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td)
+            src = tdir / "flat_experts.gguf"
+            out = tdir / "flat_experts_jtq1.gguf"
+            _write_gguf_v3(
+                src, [],
+                [("blk.0.ffn_gate_exps.weight",
+                  (cols, rows_per_expert, n_experts), GGML_TYPE_F16, raw)],
+            )
+            converted = subprocess.run(
+                [JY, str(ROOT / "selfhost/jquant/jtq_convert.jy"), str(src), str(out),
+                 "--preset", "16", "--yes", "--no-sqnr"],
+                capture_output=True, text=True, timeout=180,
+            )
+            self.assertEqual(converted.returncode, 0, converted.stdout + converted.stderr)
+            jtq_type, base = _parse_tensor_offset_and_type(out, "blk.0.ffn_gate_exps.weight")
+            self.assertEqual(jtq_type, 104)  # JTQ1 FP16 profile
+            x_init = "\n".join(
+                f"  ts_xb[{i}] = {value:.10f}\n  ts_x[{i}] = {value:.10f}"
+                for i, value in enumerate(x)
+            )
+            driver = tdir / "flat_expert_ranges.jy"
+            driver.write_text(
+                f'''include "{(ROOT / "lib/transformer_stream.jy").as_posix()}"
+pack8 p[4096]
+fn run_test()
+  ts_init()
+  n = argv(p, 1)
+  fd = file_open(p, n)
+  if fd < 0
+    return 1
+  end
+  ts_st[0] = fd
+  ts_st[25] = 0
+{x_init}
+  print(ts_expert_base({base}, 104, 1, {rows_per_expert}, 0))
+  print(ts_matvec_expert({base}, 104, 1, {rows_per_expert}, 0, {rows_per_expert}, {cols}, 1, 0))
+  print(ts_mv_out[0])
+  print(ts_mv_out[1])
+  print(ts_dot_expert({base}, 104, 1, {rows_per_expert}, 1, {cols}, 0, 0))
+  print(ts_expert_base({base}, 104, 0 - 1, {rows_per_expert}, 0))
+  print(ts_expert_base({base}, 104, {n_experts}, {rows_per_expert}, 0))
+  print(ts_matvec_expert({base}, 104, 1, {rows_per_expert}, {rows_per_expert}, 1, {cols}, 1, 0))
+  tmp = file_close(fd)
+  return 0
+end
+run_test()
+''', encoding="utf-8")
+            vm = subprocess.run(
+                [JY, str(driver), str(out)], capture_output=True, text=True, timeout=180
+            )
+            self.assertEqual(vm.returncode, 0, vm.stdout + vm.stderr)
+            elf = tdir / "flat_expert_ranges.elf"
+            built = subprocess.run(
+                [JY, "build", str(driver), "-o", str(elf)],
+                capture_output=True, text=True, timeout=180,
+            )
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            emu = LinuxAArch64Emu(
+                str(elf), argv=[str(elf), str(out)], max_steps=100_000_000
+            )
+            self.assertEqual(emu.run(), 0, emu.stdout.decode("utf-8", "replace"))
+            vm_values = [float(line) for line in vm.stdout.splitlines() if line.strip()]
+            aot_values = [float(line) for line in emu.stdout.decode().splitlines() if line.strip()]
+            self.assertEqual(len(vm_values), 8, vm.stdout)
+            self.assertEqual(len(aot_values), 8, emu.stdout)
+            expected_sum = sum(x)
+            expected = [None, 1.0, 3.0 * expected_sum, 4.0 * expected_sum,
+                        4.0 * expected_sum, -2.0, -4.0, 0.0]
+            self.assertGreaterEqual(vm_values[0], 0)
+            self.assertGreaterEqual(aot_values[0], 0)
+            for got_vm, got_aot, want in zip(vm_values[1:], aot_values[1:], expected[1:]):
+                self.assertAlmostEqual(got_vm, want, delta=1e-5)
+                self.assertAlmostEqual(got_aot, want, delta=1e-5)
+
+    def test_jtq1_row_offset_limit_vm_and_aot(self) -> None:
+        """The 1,000,000-entry table keeps index 999,999 valid and rejects the next one."""
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td)
+            driver = tdir / "row_limit.jy"
+            driver.write_text(
+                f'''include "{(ROOT / "lib/jtq.jy").as_posix()}"
+fn run_test()
+  rc = jtq_set_row_offset(999999, 42)
+  print(rc)
+  print(jtq_row_offsets[999999])
+  rc = jtq_set_row_offset(1000000, 7)
+  print(rc)
+  return 0
+end
+run_test()
+''',
+                encoding="utf-8",
+            )
+            expected = ["0", "42", "-2"]
+            vm = subprocess.run([JY, str(driver)], capture_output=True, text=True, timeout=180)
+            self.assertEqual(vm.returncode, 0, vm.stdout + vm.stderr)
+            self.assertEqual(vm.stdout.strip().splitlines(), expected)
+            elf = tdir / "row_limit.elf"
+            built = subprocess.run([JY, "build", str(driver), "-o", str(elf)], capture_output=True, text=True, timeout=180)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            emu = LinuxAArch64Emu(str(elf), argv=[str(elf)], max_steps=100_000_000)
+            self.assertEqual(emu.run(), 0, emu.stdout.decode("utf-8", "replace"))
+            self.assertEqual(emu.stdout.decode().strip().splitlines(), expected)
+
     def test_threads_determinism_and_dimp(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tdir = Path(td)
@@ -437,7 +647,7 @@ rc1 = file_mmap_close(m1)
             self.assertNotEqual(h1, hd, "--dimp should alter JTQ2 encoding")
 
     def test_transformer_stream_vm_and_arm64_compile(self) -> None:
-        ts_src = (ROOT / "lib" / "transformer_stream.jy").read_text(encoding="utf-8")
+        ts_src = transformer_stream_source(ROOT)
         with tempfile.TemporaryDirectory() as td:
             tdir = Path(td)
             src = tdir / "mini_f32.gguf"

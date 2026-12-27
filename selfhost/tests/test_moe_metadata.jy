@@ -1,0 +1,128 @@
+# selfhost/tests/test_moe_metadata.jy — JoE GGUF normalization metadata tests
+# The test writes its own minimal GGUF v3 files using Jytron file builtins.
+include "../../lib/transformer_stream.jy"
+
+pack8 tm_path[4096]
+pack8 tm_data[65536]
+pack8 tm_key[256]
+pack8 tm_val[256]
+array tm_status[1]
+
+fn tm_u32_at(off, v)
+  u32_write(tm_data, off, v)
+  return off + 4
+end
+
+fn tm_u64_at(off, v)
+  u64_write(tm_data, off, v)
+  return off + 8
+end
+
+fn tm_header(nkv)
+  pos = tm_u32_at(0, 0x46554747)
+  pos = tm_u32_at(pos, 3)
+  pos = tm_u64_at(pos, 0)
+  pos = tm_u64_at(pos, nkv)
+  return pos
+end
+
+# tm_key and tm_val are prepared by the caller with string literals because
+# Jytron's str_put intentionally accepts literals, not runtime string values.
+fn tm_str_kv(klen, vlen, pos)
+  pos = tm_u64_at(pos, klen)
+  buf_copy(tm_data, tm_key, pos, 0, klen)
+  pos = pos + klen
+  pos = tm_u32_at(pos, 8)
+  pos = tm_u64_at(pos, vlen)
+  buf_copy(tm_data, tm_val, pos, 0, vlen)
+  return pos + vlen
+end
+
+fn tm_bool_kv(klen, val, pos)
+  pos = tm_u64_at(pos, klen)
+  buf_copy(tm_data, tm_key, pos, 0, klen)
+  pos = pos + klen
+  pos = tm_u32_at(pos, 7)
+  u8_write(tm_data, pos, val)
+  return pos + 1
+end
+
+# mode: 0=architecture only, 1=explicit true after architecture,
+#       2=explicit false before architecture.
+fn tm_make(alen, mode)
+  nkv = 1
+  if mode != 0
+    nkv = 2
+  end
+  pos = tm_header(nkv)
+  if mode == 2
+    str_put(tm_key, 0, "expert_weights_norm")
+    pos = tm_bool_kv(19, 0, pos)
+  end
+  str_put(tm_key, 0, "general.architecture")
+  pos = tm_str_kv(20, alen, pos)
+  if mode == 1
+    str_put(tm_key, 0, "expert_weights_norm")
+    pos = tm_bool_kv(19, 1, pos)
+  end
+  pl = str_put(tm_path, 0, "/tmp/jytron_moe_metadata_test.gguf")
+  wn = write_file(tm_path, tm_data, pl, pos)
+  if wn != pos
+    return 0 - 1
+  end
+  return 0
+end
+
+fn tm_check(cond)
+  if cond != 1
+    print("FAIL MoE metadata")
+    tm_status[0] = 0
+  end
+  return 0
+end
+
+fn tm_case(arch_id, alen, mode, want_norm, want_explicit, want_chat)
+  if arch_id == 0
+    str_put(tm_val, 0, "olmoe")
+  elif arch_id == 1
+    str_put(tm_val, 0, "qwen2moe")
+  else
+    str_put(tm_val, 0, "qwen3moe")
+  end
+  rc = tm_make(alen, mode)
+  tm_check(rc == 0)
+  if rc != 0
+    return 0
+  end
+  pl = str_put(ts_path, 0, "/tmp/jytron_moe_metadata_test.gguf")
+  rc = ts_open_gguf(pl)
+  tm_check(rc == 0)
+  tm_check(ts_moe_cfg[0] == want_norm)
+  tm_check(ts_moe_cfg[1] == want_explicit)
+  tm_check(ts_st[51] == want_chat)
+  ts_close()
+  return 0
+end
+
+tm_status[0] = 1
+str_put(tm_path, 0, "/tmp/jytron_moe_metadata_test.gguf")
+
+# OLMoE keeps its legacy no-renormalization default, and chat format remains
+# independent of the explicit normalization override.
+tm_case(0, 5, 0, 1, 0, 1)
+tm_case(0, 5, 1, 0, 1, 1)
+tm_case(0, 5, 2, 1, 1, 1)
+
+# Qwen2-MoE defaults to no selected-weight renormalization; Qwen3-MoE keeps
+# the renormalizing default.  An explicit key wins in either architecture.
+tm_case(1, 8, 0, 1, 0, 0)
+tm_case(1, 8, 1, 0, 1, 0)
+tm_case(2, 8, 0, 0, 0, 0)
+tm_case(2, 8, 2, 1, 1, 0)
+
+if tm_status[0] == 1
+  print("TEST MOE METADATA ALL PASSED")
+  return 0
+end
+print("TEST MOE METADATA FAILED")
+return 1

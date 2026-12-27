@@ -10,7 +10,6 @@ from tests.test_phase2 import (
     _f16_bits_to_f32,
     _f32_to_f16_bits,
     _pack_f16_matrix,
-    _pack_q2_k_matrix,
     _pack_q4_0_matrix,
     _pack_q8_0_matrix,
 )
@@ -242,7 +241,7 @@ def _write_gguf_str(s: str) -> bytes:
 
 
 def _build_p4_synth_gguf(path: str):
-    """1-layer transformer d=256, nh=4, nkv=2, ffn=256, vocab=16 using Q4_K / Q6_K / Q2_K / Q4_0 / F16."""
+    """1-layer transformer d=256, nh=4, nkv=2, ffn=256, vocab=16 using Q4_K / Q6_K / Q4_0 / F16."""
     d, ffn, nh, nkv, vocab, nl = 256, 256, 4, 2, 16, 1
     kv_dim = (d * nkv) // nh
     kv = [
@@ -270,7 +269,7 @@ def _build_p4_synth_gguf(path: str):
         ("blk.0.attn_q.weight", [d, d], 12, _pack_q4_k_matrix(d, d, seed=23)[0]),
         ("blk.0.attn_k.weight", [d, kv_dim], 12, _pack_q4_k_matrix(kv_dim, d, seed=24)[0]),
         ("blk.0.attn_v.weight", [d, kv_dim], 14, _pack_q6_k_matrix(kv_dim, d, seed=25)[0]),
-        ("blk.0.attn_output.weight", [d, d], 10, _pack_q2_k_matrix(d, d, seed=26)[0]),
+        ("blk.0.attn_output.weight", [d, d], 12, _pack_q4_k_matrix(d, d, seed=26)[0]),
         ("blk.0.ffn_norm.weight", [d], 0, f32_vec(d, 1.0)),
         ("blk.0.ffn_gate.weight", [d, ffn], 12, _pack_q4_k_matrix(ffn, d, seed=27)[0]),
         ("blk.0.ffn_up.weight", [d, ffn], 14, _pack_q6_k_matrix(ffn, d, seed=28)[0]),
@@ -299,13 +298,12 @@ def _build_p4_synth_gguf(path: str):
 
 
 class TestPhase4(unittest.TestCase):
-    def test_p4_2_gemm_mmap_all_10_types(self):
+    def test_p4_2_gemm_mmap_supported_types(self):
         rows, cols, m_tok = 5, 256, 6
         specs = [
             ("F16", 1, _pack_f16_matrix(rows, cols, seed=1)),
             ("Q4_0", 2, _pack_q4_0_matrix(rows, cols, seed=2)),
             ("Q8_0", 8, _pack_q8_0_matrix(rows, cols, seed=3)),
-            ("Q2_K", 10, _pack_q2_k_matrix(rows, cols, seed=4)),
             ("Q4_K", 12, _pack_q4_k_matrix(rows, cols, seed=10)),
             ("Q6_K", 14, _pack_q6_k_matrix(rows, cols, seed=12)),
             ("Q3_K", 11, _pack_q3_k_matrix(rows, cols, seed=13)),
@@ -326,7 +324,7 @@ class TestPhase4(unittest.TestCase):
                     blob.append(0)
                 offs.append(len(blob))
                 blob += raw
-            wpath = os.path.join(td, "weights10.bin")
+            wpath = os.path.join(td, "weights9.bin")
             with open(wpath, "wb") as f:
                 f.write(blob)
 
@@ -344,8 +342,8 @@ class TestPhase4(unittest.TestCase):
                 "rc = file_mmap_open(pb, mm, pl)",
                 "print(rc)",
             ])
-            # Test m=6 for all 10 types, plus m=1 and m=8 on Q4_K / Q6_K
-            test_cases = [(idx, m_tok) for idx in range(len(specs))] + [(4, 1), (5, 8)]
+            # Test m=6 for every supported type, plus m=1 and m=8 on Q4_K / Q6_K
+            test_cases = [(idx, m_tok) for idx in range(len(specs))] + [(3, 1), (4, 8)]
             refs = []
             for idx, mt in test_cases:
                 _nm, tt, (_raw, mat) = specs[idx]

@@ -6,9 +6,9 @@
 #   j2+ (sub16 + 0.2% sparse FP16 outliers)
 # Also supports --esc F, --gptq, --keep-embd | --quant-embd, --no-sqnr, --dimp <f32>.
 #
-# Supports all 14 GGUF input weight types:
+# Supports 13 GGUF input weight types; removed Q2_K(10) is rejected:
 #   F32(0), F16(1), Q4_0(2), Q4_1(3), Q5_0(6), Q5_1(7), Q8_0(8),
-#   Q2_K(10), Q3_K(11), Q4_K(12), Q5_K(13), Q6_K(14), IQ4_NL(20), IQ4_XS(23)
+#   Q3_K(11), Q4_K(12), Q5_K(13), Q6_K(14), IQ4_NL(20), IQ4_XS(23)
 
 include "vq2d.jy"
 
@@ -128,8 +128,6 @@ fn g2_tensor_bytes(typ, nelem)
     return (nelem / 32) * 24
   elif typ == 8
     return (nelem / 32) * 34
-  elif typ == 10
-    return (nelem / 256) * 84
   elif typ == 11
     return (nelem / 256) * 110
   elif typ == 12
@@ -143,7 +141,7 @@ fn g2_tensor_bytes(typ, nelem)
   elif typ == 23
     return (nelem / 256) * 136
   end
-  return 0
+  return 0 - 1
 end
 
 fn g2_dequant_supported(typ)
@@ -160,8 +158,6 @@ fn g2_dequant_supported(typ)
   elif typ == 7
     return 1
   elif typ == 8
-    return 1
-  elif typ == 10
     return 1
   elif typ == 11
     return 1
@@ -351,45 +347,6 @@ fn g2_dequant_row(typ, rp, cols)
           l = l + 1
         end
         ib = ib + 1
-      end
-      b = b + 1
-    end
-  elif typ == 10
-    nb = cols >> 8
-    b = 0
-    while b < nb
-      bp = rp + b * 84
-      d = jq_f16_lut[g2_mm_u16( bp + 80)]
-      dm = jq_f16_lut[g2_mm_u16( bp + 82)]
-      is_idx = 0
-      ob = b << 8
-      n = 0
-      while n < 2
-        qp = bp + 16 + n * 32
-        sh = 0
-        while sh < 8
-          sc = mm_u8_read(jq_src_mm, bp + is_idx)
-          is_idx = is_idx + 1
-          dl = d * float(sc & 15)
-          ml = dm * float(sc >> 4)
-          l = 0
-          while l < 16
-            mm_f32_write(jq_w_mm, ob + l, dl * float((mm_u8_read(jq_src_mm, qp + l) >> sh) & 3) - ml)
-            l = l + 1
-          end
-          sc = mm_u8_read(jq_src_mm, bp + is_idx)
-          is_idx = is_idx + 1
-          dl = d * float(sc & 15)
-          ml = dm * float(sc >> 4)
-          l = 0
-          while l < 16
-            mm_f32_write(jq_w_mm, ob + 16 + l, dl * float((mm_u8_read(jq_src_mm, qp + 16 + l) >> sh) & 3) - ml)
-            l = l + 1
-          end
-          ob = ob + 32
-          sh = sh + 2
-        end
-        n = n + 1
       end
       b = b + 1
     end
@@ -1194,6 +1151,11 @@ fn g2_main()
     ooff = g2_mm_u64( pos + 4)
     pos = pos + 12
     obyt = g2_tensor_bytes(typ, nelem)
+    if obyt < 0
+      print("gguf2jtq2: unsupported input tensor type")
+      file_mmap_close(jq_src_mm)
+      return 1
+    end
     g2_t_typ[i] = typ
     g2_t_ooff[i] = ooff
     g2_t_obyt[i] = obyt
@@ -1319,3 +1281,4 @@ fn g2_main()
 end
 
 g2_rc = g2_main()
+return g2_rc

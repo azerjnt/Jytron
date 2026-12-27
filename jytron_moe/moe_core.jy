@@ -1,0 +1,169 @@
+# Clean-room Jytron MoE core: deterministic 8-expert / top-2 router + SwiGLU FFN.
+# No external model files or Python runtime are used by this program.
+# Dimensions: D=8, D_FF=16, E=8, K=2.
+
+tek x[8]
+tek rw[64]
+tek logits[8]
+tek probs[8]
+dizi top_i[2]
+tek top_w[2]
+tek wg[1024]
+tek wu[1024]
+tek wd[1024]
+tek gate[16]
+tek up[16]
+tek eout[8]
+tek acc[8]
+# Parameter-matched dense baseline: same weights as all eight experts.
+tek dg[1024]
+tek du[1024]
+tek dd[1024]
+tek dgate[128]
+tek dup[128]
+tek dacc[8]
+
+# Deterministic input and zero accumulator.
+i = 0
+tekrar i < 8
+  x[i] = 0.125 * i - 0.5
+  acc[i] = 0.0
+  eout[i] = 0.0
+  i = i + 1
+son
+
+# Router weights: 8 x 8.
+e = 0
+tekrar e < 8
+  k = 0
+  tekrar k < 8
+    rw[e * 8 + k] = 0.01 * (e + 1) - 0.002 * k
+    k = k + 1
+  son
+  e = e + 1
+son
+
+# Expert weights: gate/up are E x D_FF x D; down is E x D x D_FF.
+e = 0
+tekrar e < 8
+  i = 0
+  tekrar i < 16
+    k = 0
+    tekrar k < 8
+      idx = (e * 16 + i) * 8 + k
+      wg[idx] = 0.001 * (i + 1) - 0.0005 * k + 0.0001 * e
+      wu[idx] = -0.001 * (i + 1) + 0.0007 * k - 0.0002 * e
+      dg[idx] = wg[idx]
+      du[idx] = wu[idx]
+      k = k + 1
+    son
+    i = i + 1
+  son
+  i = 0
+  tekrar i < 8
+    k = 0
+    tekrar k < 16
+      wd[(e * 8 + i) * 16 + k] = 0.0008 * (k + 1) - 0.0003 * i + 0.0002 * e
+      dd[i * 128 + e * 16 + k] = wd[(e * 8 + i) * 16 + k]
+      k = k + 1
+    son
+    i = i + 1
+  son
+  e = e + 1
+son
+
+# Router: scalar dot products followed by the native softmax/top-k builtins.
+e = 0
+tekrar e < 8
+  logit = 0.0
+  k = 0
+  tekrar k < 8
+    logit = logit + x[k] * rw[e * 8 + k]
+    k = k + 1
+  son
+  logits[e] = logit
+  e = e + 1
+son
+softmax(logits, probs, 8)
+topkf_tek(probs, top_i, top_w, 8, 2)
+
+# Only the two selected experts are evaluated.
+wsum = top_w[0] + top_w[1]
+j = 0
+tekrar j < 2
+  eid = top_i[j]
+  i = 0
+  tekrar i < 16
+    g = 0.0
+    u = 0.0
+    k = 0
+    tekrar k < 8
+      g = g + x[k] * wg[(eid * 16 + i) * 8 + k]
+      u = u + x[k] * wu[(eid * 16 + i) * 8 + k]
+      k = k + 1
+    son
+    gate[i] = g
+    up[i] = u
+    i = i + 1
+  son
+  silu_carp(gate, up, 16)
+
+  i = 0
+  tekrar i < 8
+    o = 0.0
+    k = 0
+    tekrar k < 16
+      o = o + gate[k] * wd[(eid * 8 + i) * 16 + k]
+      k = k + 1
+    son
+    eout[i] = o
+    i = i + 1
+  son
+
+  wj = top_w[j] / wsum
+  i = 0
+  tekrar i < 8
+    acc[i] = acc[i] + wj * eout[i]
+    i = i + 1
+  son
+  j = j + 1
+son
+
+# Dense baseline uses the same total parameters and the same expert weights,
+# but evaluates all 128 hidden rows instead of only the two selected experts.
+i = 0
+tekrar i < 128
+  g = 0.0
+  u = 0.0
+  k = 0
+  tekrar k < 8
+    g = g + x[k] * dg[i * 8 + k]
+    u = u + x[k] * du[i * 8 + k]
+    k = k + 1
+  son
+  dgate[i] = g
+  dup[i] = u
+  i = i + 1
+son
+silu_carp(dgate, dup, 128)
+
+i = 0
+tekrar i < 8
+  o = 0.0
+  k = 0
+  tekrar k < 128
+    o = o + dgate[k] * dd[i * 128 + k]
+    k = k + 1
+  son
+  dacc[i] = o
+  i = i + 1
+son
+
+dosya_yaz("moe_out.bin", acc, 32)
+dosya_yaz("dense_out.bin", dacc, 32)
+yaz(top_i[0])
+yaz(top_i[1])
+yaz(acc[0])
+yaz(acc[7])
+yaz(dacc[0])
+yaz(dacc[7])

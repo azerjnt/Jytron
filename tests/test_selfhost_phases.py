@@ -143,7 +143,12 @@ def build_program(d: str):
 
     libs = []
     for name in ("sys_ram.jy", "jq4k.jy", "stream_moe.jy", "gguf_bpe.jy"):
-        libs.append(open(os.path.join(REPO, "lib", name)).read())
+        lib = open(os.path.join(REPO, "lib", name)).read()
+        # Includes resolve beside this temporary concatenated driver, not lib/.
+        lib = lib.replace(
+            'include "joe.jy"', f'include "{os.path.join(REPO, "lib", "joe.jy")}"'
+        )
+        libs.append(lib)
 
     # Encode x_f32 write loop cleanly in driver
     x_inits = "\n".join(f"jq_out_f[{i}] = {x_f32[i]:.9f}" for i in range(cols))

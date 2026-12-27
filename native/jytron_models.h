@@ -34,16 +34,16 @@ typedef struct {
 static const JyModelEntry JY_MODEL_CATALOG[] = {
     {"smollm",        "smollm",   "bartowski/SmolLM2-135M-Instruct-GGUF",          "SmolLM2-135M-Instruct-Q4_0.gguf",          91893088ULL,   256,  "ultra-tiny fast (135M Q4_0)"},
     {"smollm:135m",   "smollm",   "bartowski/SmolLM2-135M-Instruct-GGUF",          "SmolLM2-135M-Instruct-Q4_0.gguf",          91893088ULL,   256,  "ultra-tiny fast (135M Q4_0)"},
-    {"smollm:q2",     "smollm",   "bartowski/SmolLM2-135M-Instruct-GGUF",          "SmolLM2-135M-Instruct-Q2_K.gguf",          88202080ULL,   220,  "smallest SmolLM2 (135M Q2_K)"},
+    {"smollm:q4k",    "smollm",   "bartowski/SmolLM2-135M-Instruct-GGUF",          "SmolLM2-135M-Instruct-Q4_K_M.gguf",       105454432ULL,   320,  "balanced SmolLM2 (135M Q4_K_M)"},
     {"smollm:q5",     "smollm",   "bartowski/SmolLM2-135M-Instruct-GGUF",          "SmolLM2-135M-Instruct-Q5_K_M.gguf",       112103776ULL,   320,  "higher-quality SmolLM2 (135M Q5_K_M)"},
     {"qwen:0.5b",     "qwen",     "bartowski/Qwen2.5-0.5B-Instruct-GGUF",          "Qwen2.5-0.5B-Instruct-Q4_0.gguf",         352972352ULL,   600,  "fast Qwen2.5 (0.5B Q4_0)"},
     {"qwen:0.5b-q4km","qwen",     "bartowski/Qwen2.5-0.5B-Instruct-GGUF",          "Qwen2.5-0.5B-Instruct-Q4_K_M.gguf",       398000000ULL,   680,  "higher-quality Qwen2.5 (0.5B Q4_K_M)"},
-    {"qwen:1.5b",     "qwen",     "bartowski/Qwen2.5-1.5B-Instruct-GGUF",          "Qwen2.5-1.5B-Instruct-Q2_K.gguf",         676304992ULL,   950,  "balanced Qwen2.5 (1.5B Q2_K)"},
-    {"qwen:3b",       "qwen",     "bartowski/Qwen2.5-3B-Instruct-GGUF",            "Qwen2.5-3B-Instruct-Q2_K.gguf",          1274756256ULL,  1700,  "strongest Qwen2.5 (3B Q2_K)"},
+    {"qwen:1.5b",     "qwen",     "bartowski/Qwen2.5-1.5B-Instruct-GGUF",          "Qwen2.5-1.5B-Instruct-Q4_K_M.gguf",      986048768ULL,  1400,  "balanced Qwen2.5 (1.5B Q4_K_M)"},
+    {"qwen:3b",       "qwen",     "bartowski/Qwen2.5-3B-Instruct-GGUF",            "Qwen2.5-3B-Instruct-Q4_K_M.gguf",       1929903264ULL,  2600,  "strongest Qwen2.5 (3B Q4_K_M)"},
     {"deepseek",      "deepseek", "bartowski/DeepSeek-R1-Distill-Qwen-1.5B-GGUF",  "DeepSeek-R1-Distill-Qwen-1.5B-IQ4_NL.gguf", 1067603552ULL, 1450, "reasoning distill (1.5B IQ4_NL)"},
     {"deepseek:1.5b", "deepseek", "bartowski/DeepSeek-R1-Distill-Qwen-1.5B-GGUF",  "DeepSeek-R1-Distill-Qwen-1.5B-IQ4_NL.gguf", 1067603552ULL, 1450, "reasoning distill (1.5B IQ4_NL)"},
-    {"olmoe",         "olmoe",    "bartowski/OLMoE-1B-7B-0924-Instruct-GGUF",      "OLMoE-1B-7B-0924-Instruct-Q2_K.gguf",    2562763584ULL,  1200,  "sparse MoE 1B active / 7B total (Q2_K)"},
-    {"olmoe:1b-7b",   "olmoe",    "bartowski/OLMoE-1B-7B-0924-Instruct-GGUF",      "OLMoE-1B-7B-0924-Instruct-Q2_K.gguf",    2562763584ULL,  1200,  "sparse MoE 1B active / 7B total (Q2_K)"},
+    {"olmoe",         "olmoe",    "bartowski/OLMoE-1B-7B-0924-Instruct-GGUF",      "OLMoE-1B-7B-0924-Instruct-Q4_K_M.gguf", 4213513024ULL,  4300,  "sparse MoE 1B active / 7B total (Q4_K_M)"},
+    {"olmoe:1b-7b",   "olmoe",    "bartowski/OLMoE-1B-7B-0924-Instruct-GGUF",      "OLMoE-1B-7B-0924-Instruct-Q4_K_M.gguf", 4213513024ULL,  4300,  "sparse MoE 1B active / 7B total (Q4_K_M)"},
     {NULL, NULL, NULL, NULL, 0, 0, NULL}
 };
 
@@ -63,6 +63,26 @@ static bool jm_safe_filename(const char *name) {
     }
     if (strstr(name, "..") != NULL) return false;
     return true;
+}
+
+/* Reject only Q2_K/Q2K model filenames, not unrelated names such as
+ * "Qwen2.5" or metadata containing the number 2.  This check also prevents
+ * cached legacy files from being selected implicitly. */
+static bool jm_is_q2_k_name(const char *s) {
+    if (!s) return false;
+    for (size_t i = 0; s[i]; i++) {
+        unsigned char a = (unsigned char)s[i];
+        unsigned char b = (unsigned char)s[i + 1];
+        if ((a == 'q' || a == 'Q') && b == '2') {
+            unsigned char c = (unsigned char)s[i + 2];
+            if (c == 'k' || c == 'K') return true;
+            if (c == '_' || c == '-') {
+                unsigned char d = (unsigned char)s[i + 3];
+                if (d == 'k' || d == 'K') return true;
+            }
+        }
+    }
+    return false;
 }
 
 static bool jm_mkdir_p(const char *dir) {
@@ -187,7 +207,7 @@ static const JyModelEntry *jm_find_catalog(const char *spec, const char *cache_d
         static const char *pref_hi[]  = {"qwen:3b", "qwen:1.5b", "qwen:0.5b", NULL};
         static const char *pref_mid[] = {"qwen:1.5b", "qwen:0.5b", "qwen:3b", NULL};
         static const char *pref_lo[]  = {"qwen:0.5b", "qwen:1.5b", "qwen:3b", NULL};
-        const char **prefs = (avail_mb >= 2200) ? pref_hi : ((avail_mb >= 1150) ? pref_mid : pref_lo);
+        const char **prefs = (avail_mb >= 2850) ? pref_hi : ((avail_mb >= 1650) ? pref_mid : pref_lo);
         /* Prefer an already-cached variant that fits current RAM */
         for (int p = 0; prefs[p]; p++) {
             const JyModelEntry *e = jm_find_catalog(prefs[p], cache_dir, avail_mb);
@@ -379,6 +399,7 @@ static int jm_run_argv_wait(char *const argv[]) {
 static bool jm_resolve_url_and_name(const char *spec, const char *cache_dir, uint64_t avail_mb,
                                     char *out_url, size_t ucap, char *out_name, size_t ncap,
                                     uint64_t *out_approx) {
+    if (jm_is_q2_k_name(spec)) return false;
     out_url[0] = '\0';
     out_name[0] = '\0';
     if (out_approx) *out_approx = 0;
@@ -446,6 +467,10 @@ static bool jm_resolve_url_and_name(const char *spec, const char *cache_dir, uin
 static bool jm_download_model(const char *url, const char *cache_dir, const char *filename,
                               uint64_t approx_bytes, const char *explicit_sha,
                               char *out_path, size_t pcap) {
+    if (jm_is_q2_k_name(url) || jm_is_q2_k_name(filename)) {
+        fprintf(stderr, "jytron: legacy two-bit K models are not supported\n");
+        return false;
+    }
     if (!jm_safe_filename(filename)) {
         fprintf(stderr, "jytron: unsafe filename '%s'\n", filename);
         return false;
@@ -575,6 +600,10 @@ static bool jm_download_model(const char *url, const char *cache_dir, const char
 static bool jm_resolve_model_path(const char *spec, const char *explicit_sha, bool allow_download,
                                   char *out_path, size_t pcap, uint64_t *out_sz) {
     uint64_t fsz = 0;
+    if (jm_is_q2_k_name(spec)) {
+        fprintf(stderr, "jytron: legacy two-bit K models are not supported\n");
+        return false;
+    }
     /* 1. Direct local file path */
     if (jm_file_exists_sz(spec, &fsz)) {
         char gerr[160];
@@ -876,7 +905,7 @@ static int run_models_run_cli(const char *argv0, int argc, char **argv, bool for
         fprintf(stderr, "  examples:\n");
         fprintf(stderr, "    jytron run qwen\n");
         fprintf(stderr, "    jytron ask qwen \"What is 2+2?\"\n");
-        fprintf(stderr, "    jytron run hf://bartowski/Qwen2.5-1.5B-Instruct-GGUF/Qwen2.5-1.5B-Instruct-Q2_K.gguf\n");
+        fprintf(stderr, "    jytron run hf://bartowski/Qwen2.5-1.5B-Instruct-GGUF/Qwen2.5-1.5B-Instruct-Q4_K_M.gguf\n");
         return 1;
     }
     const char *spec = NULL;

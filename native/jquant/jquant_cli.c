@@ -86,84 +86,6 @@ static void gen_qwen_like(float *w, float *xm, float *dimp, int rows, int cols, 
     free(imp);
 }
 
-/* Baseline Q2_K & Q8_0 SQNR */
-static void eval_baselines(const float *w, const float *xm, int rows, int cols, int n_tok) {
-    double se2 = 0, sw2 = 0, ye2 = 0, yr2 = 0;
-    for (int r = 0; r < rows; r++) {
-        for (int c0 = 0; c0 < cols; c0 += 256) {
-            float scs[16], mns[16], mxs = 0, mxm = 0;
-            for (int j = 0; j < 16; j++) {
-                float mn = 0, mx = -1e30f;
-                for (int k = 0; k < 16; k++) {
-                    float v = w[(size_t)r * cols + c0 + j * 16 + k];
-                    if (v < mn) mn = v;
-                    if (v > mx) mx = v;
-                }
-                scs[j] = (mx > mn) ? (mx - mn) / 3.0f : 0.0f;
-                mns[j] = -mn;
-                if (scs[j] > mxs) mxs = scs[j];
-                if (mns[j] > mxm) mxm = mns[j];
-            }
-            float dm = jtq_f16_rt(mxs / 15.0f), mm = jtq_f16_rt(mxm / 15.0f);
-            for (int j = 0; j < 16; j++) {
-                float dl = dm * (dm > 0 ? fminf(15.0f, fmaxf(0.0f, roundf(scs[j] / dm))) : 0);
-                float ml = mm * (mm > 0 ? fminf(15.0f, fmaxf(0.0f, roundf(mns[j] / mm))) : 0);
-                for (int k = 0; k < 16; k++) {
-                    float x = w[(size_t)r * cols + c0 + j * 16 + k];
-                    float q = dl > 0 ? fminf(3.0f, fmaxf(0.0f, roundf((x + ml) / dl))) : 0;
-                    float e = (dl * q - ml) - x;
-                    se2 += (double)e * e;
-                    sw2 += (double)x * x;
-                }
-            }
-        }
-    }
-    /* Activation SQNR for Q2_K */
-    float *wq = (float *)malloc((size_t)rows * cols * 4);
-    for (int r = 0; r < rows; r++) {
-        for (int c0 = 0; c0 < cols; c0 += 256) {
-            float scs[16], mns[16], mxs = 0, mxm = 0;
-            for (int j = 0; j < 16; j++) {
-                float mn = 0, mx = -1e30f;
-                for (int k = 0; k < 16; k++) {
-                    float v = w[(size_t)r * cols + c0 + j * 16 + k];
-                    if (v < mn) mn = v;
-                    if (v > mx) mx = v;
-                }
-                scs[j] = (mx > mn) ? (mx - mn) / 3.0f : 0.0f;
-                mns[j] = -mn;
-                if (scs[j] > mxs) mxs = scs[j];
-                if (mns[j] > mxm) mxm = mns[j];
-            }
-            float dm = jtq_f16_rt(mxs / 15.0f), mm = jtq_f16_rt(mxm / 15.0f);
-            for (int j = 0; j < 16; j++) {
-                float dl = dm * (dm > 0 ? fminf(15.0f, fmaxf(0.0f, roundf(scs[j] / dm))) : 0);
-                float ml = mm * (mm > 0 ? fminf(15.0f, fmaxf(0.0f, roundf(mns[j] / mm))) : 0);
-                for (int k = 0; k < 16; k++) {
-                    int idx = r * cols + c0 + j * 16 + k;
-                    float x = w[idx];
-                    float q = dl > 0 ? fminf(3.0f, fmaxf(0.0f, roundf((x + ml) / dl))) : 0;
-                    wq[idx] = dl * q - ml;
-                }
-            }
-        }
-    }
-    for (int t = 0; t < n_tok; t++) {
-        const float *x = xm + (size_t)t * cols;
-        for (int r = 0; r < rows; r++) {
-            double yr = 0, yq = 0;
-            for (int c = 0; c < cols; c++) {
-                yr += (double)w[(size_t)r * cols + c] * x[c];
-                yq += (double)wq[(size_t)r * cols + c] * x[c];
-            }
-            double e = yr - yq; ye2 += e * e; yr2 += yr * yr;
-        }
-    }
-    printf("BASE Q2_K (no-WLS)           |  2.625 | %6.2f | %6.2f | %6.4f |     -\n",
-           10.0 * log10(sw2 / se2), 10.0 * log10(yr2 / ye2), sqrt(ye2 / yr2));
-    free(wq);
-}
-
 typedef struct {
     const JTQ2Tensor *t;
     const int8_t *x_i8;
@@ -197,7 +119,6 @@ static int run_selftest(void) {
     printf("=== JTQ2 (J-Quant v2) FULL SELF-TEST (qwen_like %dx%d) ===\n", rows, cols);
     printf("%-28s | %6s | %6s | %6s | %6s | %s\n", "Format / Preset", "BPW", "wSQNR", "aSQNR", "ActErr", "1C-Speed");
     printf("-----------------------------+--------+--------+--------+--------+------------\n");
-    eval_baselines(w, xm, rows, cols, n_tok);
 
     const char *presets[] = { "j1.5", "j1.7", "j2", "j2.5", "j3", "j3.5", "j4", "j5", "j6" };
     int fails = 0;
@@ -472,9 +393,10 @@ static int run_bench(void) {
     size_t bytes = jtq_tensor_storage_bytes(&t);
     double bpw = (double)bytes * 8.0 / (double)n;
     printf("=== JTQ2 BENCH ON REAL 7B SHAPE (%dx%d = 12.8M params, preset j2) ===\n", rows, cols);
-    printf("  Encode time: %.3f s  |  Size: %.2f MiB (%.3f bpw vs Q2_K 4.02 MiB = %.1f%% smaller!)\n",
+    printf("  Encode time: %.3f s  |  Size: %.2f MiB (%.3f bpw vs F16 %.1f MiB = %.1f%% smaller!)\n",
            enc_s, (double)bytes / (1024.0 * 1024.0), bpw,
-           (1.0 - (double)bytes / ((double)n * 2.625 / 8.0)) * 100.0);
+           (double)n * 2.0 / (1024.0 * 1024.0),
+           (1.0 - (double)bytes / ((double)n * 2.0)) * 100.0);
 
     float *x_sc = (float *)malloc((size_t)cols * 4);
     int8_t *x_i8 = (int8_t *)malloc((size_t)cols);

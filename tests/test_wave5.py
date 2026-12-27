@@ -16,10 +16,13 @@ import tempfile
 import unittest
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if REPO not in sys.path:
+    sys.path.insert(0, REPO)
+from tests.jy_test_utils import transformer_stream_source
+
 JYTRON = os.path.join(REPO, "native", "jytron")
 JYTRONC = os.path.join(REPO, "native", "jytronc")
 JYTRON_JYT = os.path.join(REPO, "jytron", "jytron-jyt")
-TS_PATH = os.path.join(REPO, "lib", "transformer_stream.jy")
 
 
 def f16_bits(val: float) -> int:
@@ -196,8 +199,9 @@ print(arena_i64_read(p0 + 8))
             self.assertIn("circular", (rc.stdout + rc.stderr).lower())
 
     def test_w5b_transformer_stream_q5_q6_and_1layer(self):
-        with open(TS_PATH, "r", encoding="utf-8") as fp:
-            ts_src = fp.read()
+        # The driver is concatenated in a temporary directory; resolve lib includes
+        # relative to the repository rather than losing the original include semantics.
+        ts_src = transformer_stream_source(REPO)
         with tempfile.TemporaryDirectory() as td:
             q5_raw, q5_vals = make_q5_0_row(1, 256)
             q6_raw, q6_vals = make_q6_k_row(3, 256)

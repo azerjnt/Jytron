@@ -1,0 +1,93 @@
+# selfhost/tests/test_joe.jy — JoE routing semantics and capacity tests
+include "../../lib/joe.jy"
+
+array tj_status[1]
+f32 tj_sum[1]
+
+fn tj_check(cond)
+  if cond != 1
+    print("FAIL JoE")
+    tj_status[0] = 0
+  end
+  return 0
+end
+
+fn tj_near(a, b, tolerance)
+  d = a - b
+  if d < 0.0
+    d = 0.0 - d
+  end
+  if d > tolerance
+    return 0
+  end
+  return 1
+end
+
+tj_status[0] = 1
+
+# Full-softmax top-2 with selected-space renormalization.
+joe_logits[0] = 0.0
+joe_logits[1] = 1.0
+joe_logits[2] = 2.0
+joe_logits[3] = 3.0
+nk = joe_route(4, 2, 1)
+tj_check(nk == 2)
+tj_check(joe_ids[0] == 3)
+tj_check(joe_ids[1] == 2)
+tj_sum[0] = joe_weights[0] + joe_weights[1]
+tj_check(tj_near(tj_sum[0], 1.0, 0.0001) == 1)
+tj_check(tj_near(joe_weights[0], 0.7310586, 0.001) == 1)
+
+# Without renormalization the weights are full-softmax probabilities and their
+# selected sum is intentionally below one when other experts are present.
+nk = joe_route(4, 2, 0)
+tj_check(nk == 2)
+tj_sum[0] = joe_weights[0] + joe_weights[1]
+tj_check(tj_sum[0] < 1.0)
+tj_check(tj_near(joe_weights[0], 0.6439143, 0.001) == 1)
+tj_check(tj_near(joe_weights[1], 0.2368828, 0.001) == 1)
+
+# Equal logits use stable lowest-index tie breaking.
+i = 0
+while i < 4
+  joe_logits[i] = 0.0
+  i = i + 1
+end
+nk = joe_route(4, 2, 1)
+tj_check(nk == 2)
+tj_check(joe_ids[0] == 0)
+tj_check(joe_ids[1] == 1)
+tj_check(tj_near(joe_weights[0], 0.5, 0.0001) == 1)
+
+# Capacity limiting: token 0 takes expert 0; token 1 must take expert 1.
+joe_batch_logits[0] = 2.0
+joe_batch_logits[1] = 0.0
+joe_batch_logits[2] = 2.0
+joe_batch_logits[3] = 0.0
+nk = joe_batch_route(2, 2, 1, 1, 1)
+tj_check(nk == 2)
+tj_check(joe_batch_ids[0] == 0)
+tj_check(joe_batch_ids[8] == 1)
+tj_check(joe_load[0] == 1)
+tj_check(joe_load[1] == 1)
+tj_check(joe_stats[2] == 0)
+
+# If total capacity is insufficient, report an error instead of dropping a
+# token or exceeding the advertised capacity.
+nk = joe_batch_route(2, 2, 1, 1, 0)
+tj_check(nk == 2)
+nk = joe_batch_route(3, 2, 1, 1, 1)
+tj_check(nk < 0)
+tj_check(joe_stats[2] > 0)
+
+# Invalid shapes are rejected.
+tj_check(joe_route(0, 1, 1) < 0)
+tj_check(joe_route(4, 0, 1) < 0)
+tj_check(joe_route(4, 5, 1) < 0)
+
+if tj_status[0] == 1
+  print("TEST JOE ALL PASSED")
+  return 0
+end
+print("TEST JOE FAILED")
+return 1

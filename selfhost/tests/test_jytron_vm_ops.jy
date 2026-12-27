@@ -1,0 +1,276 @@
+# selfhost/tests/test_jytron_vm_ops.jy — canonical VM comparison/dot opcode parity
+include "../jytron_vm.jy"
+
+ok = 1
+array expected[8]
+expected[0] = 1
+expected[1] = 1
+expected[2] = 0
+expected[3] = 1
+expected[4] = 0
+expected[5] = 0
+expected[6] = 1
+expected[7] = 0
+
+# 65..68: INT_GT, INT_LE, INT_GE, INT_NE, including both true and false arms.
+vm_reset()
+vm_emit(1, 7)
+vm_emit(1, 3)
+vm_emit(65, 0)
+vm_emit(16, 0)
+vm_emit(1, 3)
+vm_emit(1, 7)
+vm_emit(66, 0)
+vm_emit(16, 0)
+vm_emit(1, 3)
+vm_emit(1, 7)
+vm_emit(67, 0)
+vm_emit(16, 0)
+vm_emit(1, 7)
+vm_emit(1, 3)
+vm_emit(68, 0)
+vm_emit(16, 0)
+vm_emit(1, 3)
+vm_emit(1, 7)
+vm_emit(65, 0)
+vm_emit(16, 0)
+vm_emit(1, 7)
+vm_emit(1, 3)
+vm_emit(66, 0)
+vm_emit(16, 0)
+vm_emit(1, 7)
+vm_emit(1, 3)
+vm_emit(67, 0)
+vm_emit(16, 0)
+vm_emit(1, 3)
+vm_emit(1, 3)
+vm_emit(68, 0)
+vm_emit(16, 0)
+vm_emit(0, 0)
+rc = vm_run(1000)
+if rc != 0
+  print("FAIL int comparison rc")
+  ok = 0
+else
+  i = 0
+  while i < 8
+    if vm_out[i] != expected[i]
+      print("FAIL int comparison index")
+      print(i)
+      print(vm_out[i])
+      ok = 0
+    end
+    i = i + 1
+  end
+end
+
+# 69..72: F64_GT, F64_LE, F64_GE, F64_NE.  NaN != NaN is true,
+# while all ordered comparisons with NaN are false.
+vm_reset()
+vm_emit(1, f64_bits(2.5))
+vm_emit(1, f64_bits(1.25))
+vm_emit(69, 0)
+vm_emit(16, 0)
+vm_emit(1, f64_bits(1.25))
+vm_emit(1, f64_bits(2.5))
+vm_emit(70, 0)
+vm_emit(16, 0)
+vm_emit(1, f64_bits(1.25))
+vm_emit(1, f64_bits(2.5))
+vm_emit(71, 0)
+vm_emit(16, 0)
+vm_emit(1, f64_bits(2.5))
+vm_emit(1, f64_bits(2.5))
+vm_emit(72, 0)
+vm_emit(16, 0)
+vm_emit(1, 0x7FF8000000000000)
+vm_emit(1, 0x7FF8000000000000)
+vm_emit(72, 0)
+vm_emit(16, 0)
+vm_emit(1, 0x7FF8000000000000)
+vm_emit(1, 0x7FF8000000000000)
+vm_emit(69, 0)
+vm_emit(16, 0)
+vm_emit(0, 0)
+rc = vm_run(1000)
+if rc != 0
+  print("FAIL f64 comparison rc")
+  ok = 0
+else
+  if vm_out[0] != 1
+    print("FAIL f64 gt")
+    ok = 0
+  end
+  if vm_out[1] != 1
+    print("FAIL f64 le")
+    ok = 0
+  end
+  if vm_out[2] != 0
+    print("FAIL f64 ge")
+    ok = 0
+  end
+  if vm_out[3] != 0
+    print("FAIL f64 ne equal")
+    ok = 0
+  end
+  if vm_out[4] != 1
+    print("FAIL f64 nan ne")
+    ok = 0
+  end
+  if vm_out[5] != 0
+    print("FAIL f64 nan ordered")
+    ok = 0
+  end
+end
+
+# Opcode 7 retains native C/Jytron truncation semantics for modulo.
+vm_reset()
+vm_emit(1, 0 - 7)
+vm_emit(1, 3)
+vm_emit(7, 0)
+vm_emit(16, 0)
+vm_emit(1, 7)
+vm_emit(1, 0 - 3)
+vm_emit(7, 0)
+vm_emit(16, 0)
+vm_emit(1, 7)
+vm_emit(1, 3)
+vm_emit(7, 0)
+vm_emit(16, 0)
+vm_emit(0, 0)
+rc = vm_run(100)
+if rc != 0
+  print("FAIL modulo rc")
+  ok = 0
+else
+  if vm_out[0] != (0 - 1)
+    print("FAIL modulo negative dividend")
+    ok = 0
+  end
+  if vm_out[1] != 1
+    print("FAIL modulo negative divisor")
+    ok = 0
+  end
+  if vm_out[2] != 1
+    print("FAIL modulo positive")
+    ok = 0
+  end
+end
+
+# 73..75: signed-int8 dot over vm_mem.  a=[1,-2,3,-4],
+# b=[5,6,-7,8], so the scalar result is -60.  MT and repeated MT
+# must preserve the same result; reps=3 gives -180.
+u8_write(vm_mem, 100, 1)
+u8_write(vm_mem, 101, 0 - 2)
+u8_write(vm_mem, 102, 3)
+u8_write(vm_mem, 103, 0 - 4)
+u8_write(vm_mem, 200, 5)
+u8_write(vm_mem, 201, 6)
+u8_write(vm_mem, 202, 0 - 7)
+u8_write(vm_mem, 203, 8)
+vm_reset()
+vm_emit(1, 100)
+vm_emit(1, 200)
+vm_emit(1, 4)
+vm_emit(73, 0)
+vm_emit(16, 0)
+vm_emit(1, 100)
+vm_emit(1, 200)
+vm_emit(1, 4)
+vm_emit(1, 2)
+vm_emit(74, 0)
+vm_emit(16, 0)
+vm_emit(1, 100)
+vm_emit(1, 200)
+vm_emit(1, 4)
+vm_emit(1, 2)
+vm_emit(1, 3)
+vm_emit(75, 0)
+vm_emit(16, 0)
+vm_emit(0, 0)
+rc = vm_run(1000)
+if rc != 0
+  print("FAIL dot opcode rc")
+  ok = 0
+else
+  if vm_out[0] != (0 - 60)
+    print("FAIL dot scalar")
+    print(vm_out[0])
+    ok = 0
+  end
+  if vm_out[1] != (0 - 60)
+    print("FAIL dot mt")
+    print(vm_out[1])
+    ok = 0
+  end
+  if vm_out[2] != (0 - 180)
+    print("FAIL dot mt rep")
+    print(vm_out[2])
+    ok = 0
+  end
+end
+
+# Thread counts are clamped by the language builtin, not used as an index.
+vm_reset()
+vm_emit(1, 100)
+vm_emit(1, 200)
+vm_emit(1, 4)
+vm_emit(1, 0)
+vm_emit(74, 0)
+vm_emit(16, 0)
+vm_emit(1, 100)
+vm_emit(1, 200)
+vm_emit(1, 4)
+vm_emit(1, 99)
+vm_emit(74, 0)
+vm_emit(16, 0)
+vm_emit(0, 0)
+rc = vm_run(1000)
+if rc != 0
+  print("FAIL dot thread clamp rc")
+  ok = 0
+else
+  if vm_out[0] != (0 - 60)
+    print("FAIL dot zero thread clamp")
+    ok = 0
+  end
+  if vm_out[1] != (0 - 60)
+    print("FAIL dot large thread clamp")
+    ok = 0
+  end
+end
+
+# Invalid ranges and stack underflow are status 2, never wrapped offsets.
+vm_reset()
+vm_emit(1, 16383)
+vm_emit(1, 0)
+vm_emit(1, 2)
+vm_emit(73, 0)
+vm_emit(0, 0)
+if vm_run(100) != 2
+  print("FAIL dot range trap")
+  ok = 0
+end
+vm_reset()
+vm_emit(1, 0)
+vm_emit(1, 0)
+vm_emit(1, 0 - 1)
+vm_emit(73, 0)
+vm_emit(0, 0)
+if vm_run(100) != 2
+  print("FAIL dot negative length trap")
+  ok = 0
+end
+vm_reset()
+vm_emit(73, 0)
+vm_emit(0, 0)
+if vm_run(100) != 2
+  print("FAIL dot underflow trap")
+  ok = 0
+end
+
+if ok == 1
+  print("TEST JYTRON VM OPS ALL PASSED")
+else
+  print("TEST JYTRON VM OPS FAILED")
+end

@@ -1,0 +1,211 @@
+# Full JoE router + F32/F16 SwiGLU expert FFN test with an independent
+# two-dimensional reference case.  The fixture is generated in pure Jytron.
+include "../../lib/joe_expert.jy"
+
+pack8 jet_data[256]
+pack8 jet_path[64]
+array jet_status[1]
+jet_status[0] = 1
+
+fn jet_check(cond)
+  if cond != 1
+    jet_status[0] = 0
+    print("FAIL JoE expert")
+  end
+  return 0
+end
+
+fn jet_near(a, b, tolerance)
+  d = a - b
+  if d < 0.0
+    d = 0.0 - d
+  end
+  if d > tolerance
+    return 0
+  end
+  return 1
+end
+
+fn jet_zero()
+  i = 0
+  while i < 256
+    u8_write(jet_data, i, 0)
+    i = i + 1
+  end
+  return 0
+end
+
+fn jet_f32_at(index, value)
+  u32_write(jet_data, index * 4, jtq_f64_to_f32_bits(value))
+  return 0
+end
+
+fn jet_f16_at(index, value)
+  h = jtq_f64_to_f16(value)
+  u8_write(jet_data, index * 2, h & 255)
+  u8_write(jet_data, index * 2 + 1, (h >> 8) & 255)
+  return 0
+end
+
+# One expert, d=2, ffn=3.  Gate rows are [1,0], [0,1], [1,1];
+# every up row is [1,0].  Down rows are [1,0,0] and [0,1,1].
+fn jet_make_weights(is_f16)
+  jet_zero()
+  r = 0
+  while r < 3
+    c = 0
+    while c < 2
+      v = 0.0
+      if r == 2
+        v = 1.0
+      else
+        if r == c
+          v = 1.0
+        end
+      end
+      if is_f16 == 1
+        jet_f16_at(r * 2 + c, v)
+      else
+        jet_f32_at(r * 2 + c, v)
+      end
+      c = c + 1
+    end
+    # Up tensor starts after all gate rows.
+    if is_f16 == 1
+      jet_f16_at(6 + r * 2, 1.0)
+      jet_f16_at(6 + r * 2 + 1, 0.0)
+    else
+      jet_f32_at(6 + r * 2, 1.0)
+      jet_f32_at(6 + r * 2 + 1, 0.0)
+    end
+    r = r + 1
+  end
+  # Down tensor starts after gate and up (12 F32 values / 6 F16 values).
+  # Both representations contain six gate and six up values; dbase is an
+  # element index, not a byte offset.
+  dbase = 12
+  r = 0
+  while r < 2
+    c = 0
+    while c < 3
+      v = 0.0
+      if r == 0
+        if c == 0
+          v = 1.0
+        end
+      else
+        if c > 0
+          v = 1.0
+        end
+      end
+      if is_f16 == 1
+        jet_f16_at(dbase + r * 3 + c, v)
+      else
+        jet_f32_at(dbase + r * 3 + c, v)
+      end
+      c = c + 1
+    end
+    r = r + 1
+  end
+  return 0
+end
+
+fn jet_write_fixture(is_f16)
+  jet_make_weights(is_f16)
+  if is_f16 == 1
+    pl = str_put(jet_path, 0, "/tmp/joe_expert_f16.bin")
+    bytes = 36
+  else
+    pl = str_put(jet_path, 0, "/tmp/joe_expert_f32.bin")
+    bytes = 72
+  end
+  fd = file_open_wr(jet_path, pl)
+  if fd < 0
+    return -1
+  end
+  rc = file_write_at(jet_data, fd, 0, bytes)
+  file_close(fd)
+  if rc != bytes
+    return -2
+  end
+  return 0
+end
+
+fn jet_run(is_f16)
+  if is_f16 == 1
+    pl = str_put(jet_path, 0, "/tmp/joe_expert_f16.bin")
+  else
+    pl = str_put(jet_path, 0, "/tmp/joe_expert_f32.bin")
+  end
+  fd = file_open(jet_path, pl)
+  if fd < 0
+    return -1
+  end
+  je_cfg[0] = fd
+  je_cfg[1] = 2
+  je_cfg[2] = 3
+  je_cfg[3] = 0
+  if is_f16 == 1
+    je_cfg[4] = 0
+    je_cfg[5] = 1
+    je_cfg[6] = 12
+    je_cfg[7] = 12
+    je_cfg[8] = 1
+    je_cfg[9] = 12
+    je_cfg[10] = 24
+    je_cfg[11] = 1
+    je_cfg[12] = 12
+  else
+    je_cfg[4] = 0
+    je_cfg[5] = 0
+    je_cfg[6] = 24
+    je_cfg[7] = 24
+    je_cfg[8] = 0
+    je_cfg[9] = 24
+    je_cfg[10] = 48
+    je_cfg[11] = 0
+    je_cfg[12] = 24
+  end
+  je_x[0] = 0.5
+  je_x[1] = 0.0 - 0.25
+  joe_logits[0] = 0.0
+  rc = joe_moe_forward(1, 1, 1)
+  jet_check(rc == 1)
+  # Independent reference: h0=0.1556148328, h1=-0.0547279374,
+  # h2=0.0702720626; output=[h0,h1+h2].
+  jet_check(jet_near(je_acc[0], 0.1556148328, 0.002) == 1)
+  jet_check(jet_near(je_acc[1], 0.0155441252, 0.003) == 1)
+  file_close(fd)
+  return 0
+end
+
+jet_check(jet_write_fixture(0) == 0)
+jet_check(jet_write_fixture(1) == 0)
+jet_run(0)
+jet_run(1)
+# Malformed descriptors fail closed instead of aliasing packed/input layouts.
+pl = str_put(jet_path, 0, "/tmp/joe_expert_f16.bin")
+fd = file_open(jet_path, pl)
+jet_check(fd >= 0)
+je_cfg[0] = fd
+je_cfg[15] = 0
+jet_check(joe_matvec_expert(0, 1, 0, 3, 0, 1, 2, 0 - 1) < 0)
+je_cfg[15] = 2
+jet_check(joe_matvec_expert(0, 1, 0, 3, 0, 1, 2, 0) < 0)
+je_cfg[15] = 0
+# A short/out-of-range file read is an error, not a valid -1 dot product.
+jet_check(joe_matvec_expert(1000000, 1, 0, 3, 0, 1, 2, 0) < 0)
+file_close(fd)
+# Unsupported formats fail explicitly rather than being aliased.  In
+# particular, JTQ2/VQ2D type 100 is not silently treated as JTQ1.
+je_cfg[5] = 100
+jet_check(joe_expert_ffn() < 0)
+je_cfg[5] = 10
+jet_check(joe_expert_ffn() < 0)
+
+if jet_status[0] == 1
+  print("TEST JOE EXPERT ALL PASSED")
+  return 0
+end
+print("TEST JOE EXPERT FAILED")
+return 1

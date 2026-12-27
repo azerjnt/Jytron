@@ -1,0 +1,325 @@
+# lib/joe.jy — Jytron-native Mixture-of-Experts router (JoE)
+# JoE is a new implementation, not a rename of stream_moe.jy.
+#
+# Routing semantics are deliberately explicit:
+#   1. softmax is computed over ALL experts;
+#   2. top-k expert IDs are selected by logit (equivalently probability);
+#   3. when renormalize != 0, weights are normalized over the selected experts;
+#      otherwise the original full-softmax probabilities are retained.
+#
+# The optional batch capacity is a per-expert token limit.  A full expert is
+# skipped for subsequent tokens; if no candidate remains, routing fails rather
+# than silently dropping a token.  This is token-centered routing suitable for
+# autoregressive decoding, not an assumption that future tokens are known.
+
+# Maximum shapes match the existing streaming MoE scratch buffers.
+f32 joe_logits[64]
+f32 joe_probs[64]
+array joe_ids[8]
+f32 joe_weights[8]
+array joe_load[64]
+# Selection bitmap avoids the old O(k^2*n) duplicate scan while preserving
+# deterministic lowest-index tie breaking.
+array joe_used[64]
+f32 joe_batch_logits[512]
+array joe_batch_ids[4096]
+f32 joe_batch_weights[4096]
+array joe_stats[8]
+
+# Deterministic exp(x) for x <= 0.  This is the same ln(2) range reduction
+# and Taylor evaluation used by the streaming transformer, so JoE and the
+# legacy routing reference have matching floating-point behavior without a
+# libm dependency.
+fn joe_pow2(exp)
+  if exp >= 0
+    v = 1.0
+    i = 0
+    while i < exp
+      v = v * 2.0
+      i = i + 1
+    end
+    return v
+  end
+  v = 1.0
+  i = 0
+  n = 0 - exp
+  while i < n
+    v = v * 0.5
+    i = i + 1
+  end
+  return v
+end
+
+fn joe_exp_neg(x)
+  if x < (0.0 - 80.0)
+    return 0.0
+  end
+  if x > 0.0
+    x = 0.0
+  end
+  ln2 = 0.6931471805599453
+  ax = 0.0 - x
+  k = int(ax / ln2 + 0.5)
+  r = ax - float(k) * ln2
+  term = 1.0
+  s = 1.0
+  i = 1
+  while i <= 16
+    term = term * r / float(i)
+    s = s + term
+    i = i + 1
+  end
+  p = s * joe_pow2(k)
+  if p <= 0.0
+    return 0.0
+  end
+  return 1.0 / p
+end
+
+fn joe_valid_shape(n_experts, k)
+  if n_experts < 1
+    return 0
+  end
+  if n_experts > 64
+    return 0
+  end
+  if k < 1
+    return 0
+  end
+  if k > 8
+    return 0
+  end
+  if k > n_experts
+    return 0
+  end
+  return 1
+end
+
+# Route the logits currently in joe_logits[0..n_experts-1].
+# Outputs are joe_ids[0..k-1] and joe_weights[0..k-1].
+fn joe_route(n_experts, k, renormalize)
+  if joe_valid_shape(n_experts, k) == 0
+    return 0 - 1
+  end
+  i = 1
+  mx = joe_logits[0]
+  while i < n_experts
+    if joe_logits[i] > mx
+      mx = joe_logits[i]
+    end
+    i = i + 1
+  end
+  total = 0.0
+  i = 0
+  while i < n_experts
+    p = joe_exp_neg(joe_logits[i] - mx)
+    joe_probs[i] = p
+    total = total + p
+    i = i + 1
+  end
+  if total <= 0.0
+    return 0 - 2
+  end
+  inv_total = 1.0 / total
+  i = 0
+  while i < n_experts
+    joe_probs[i] = joe_probs[i] * inv_total
+    i = i + 1
+  end
+
+  # Select top-k without modifying joe_logits or joe_probs.  Strict '>' gives
+  # deterministic lowest-index tie breaking.  The bitmap makes each selection
+  # O(n), rather than rescanning all previously selected IDs.
+  i = 0
+  while i < n_experts
+    joe_used[i] = 0
+    i = i + 1
+  end
+  selected = 0
+  selected_sum = 0.0
+  while selected < k
+    best = 0 - 1
+    best_v = 0.0 - bits_f64(0x47efffffe0000000)
+    i = 0
+    while i < n_experts
+      if joe_used[i] == 0
+        if joe_logits[i] > best_v
+          best_v = joe_logits[i]
+          best = i
+        end
+      end
+      i = i + 1
+    end
+    if best < 0
+      return 0 - 3
+    end
+    joe_used[best] = 1
+    joe_ids[selected] = best
+    w = joe_probs[best]
+    joe_weights[selected] = w
+    selected_sum = selected_sum + w
+    selected = selected + 1
+  end
+  if renormalize != 0
+    if selected_sum <= 0.0
+      return 0 - 4
+    end
+    inv_selected = 1.0 / selected_sum
+    i = 0
+    while i < k
+      joe_weights[i] = joe_weights[i] * inv_selected
+      i = i + 1
+    end
+  end
+  return k
+end
+
+# Reset per-expert load counters used by capacity-limited batch routing.
+fn joe_reset_load(n_experts)
+  if n_experts < 1
+    return 0 - 1
+  end
+  if n_experts > 64
+    return 0 - 1
+  end
+  i = 0
+  while i < n_experts
+    joe_load[i] = 0
+    i = i + 1
+  end
+  joe_stats[0] = 0
+  joe_stats[1] = 0
+  joe_stats[2] = 0
+  joe_stats[3] = 0
+  joe_stats[4] = 0
+  return 0
+end
+
+# Route a batch stored as joe_batch_logits[t*n_experts+e].
+# capacity == 0 means unlimited; otherwise each expert accepts at most
+# capacity tokens in this batch.  Outputs use eight slots per token:
+# joe_batch_ids[t*8+j] and joe_batch_weights[t*8+j].
+fn joe_batch_route(n_tokens, n_experts, k, renormalize, capacity)
+  if n_tokens < 1
+    return 0 - 1
+  end
+  if joe_valid_shape(n_experts, k) == 0
+    return 0 - 2
+  end
+  if n_tokens > 512
+    return 0 - 3
+  end
+  if n_tokens * n_experts > 512
+    return 0 - 3
+  end
+  if capacity < 0
+    return 0 - 4
+  end
+  if joe_reset_load(n_experts) != 0
+    return 0 - 5
+  end
+  joe_stats[3] = renormalize
+  t = 0
+  while t < n_tokens
+    base = t * n_experts
+    e = 0
+    while e < n_experts
+      joe_logits[e] = joe_batch_logits[base + e]
+      e = e + 1
+    end
+    if joe_valid_shape(n_experts, k) == 0
+      return 0 - 6
+    end
+    # Compute full-softmax probabilities once per token.
+    i = 1
+    mx = joe_logits[0]
+    while i < n_experts
+      if joe_logits[i] > mx
+        mx = joe_logits[i]
+      end
+      i = i + 1
+    end
+    total = 0.0
+    i = 0
+    while i < n_experts
+      p = joe_exp_neg(joe_logits[i] - mx)
+      joe_probs[i] = p
+      total = total + p
+      i = i + 1
+    end
+    if total <= 0.0
+      joe_stats[2] = joe_stats[2] + 1
+      return 0 - 7
+    end
+    inv_total = 1.0 / total
+    i = 0
+    while i < n_experts
+      joe_probs[i] = joe_probs[i] * inv_total
+      i = i + 1
+    end
+    i = 0
+    while i < n_experts
+      joe_used[i] = 0
+      i = i + 1
+    end
+    selected = 0
+    selected_sum = 0.0
+    while selected < k
+      best = 0 - 1
+      best_v = 0.0 - bits_f64(0x47efffffe0000000)
+      i = 0
+      while i < n_experts
+        if joe_used[i] == 0
+          if capacity == 0
+            if joe_logits[i] > best_v
+              best_v = joe_logits[i]
+              best = i
+            end
+          else
+            if joe_load[i] < capacity
+              if joe_logits[i] > best_v
+                best_v = joe_logits[i]
+                best = i
+              end
+            end
+          end
+        end
+        i = i + 1
+      end
+      if best < 0
+        joe_stats[2] = joe_stats[2] + 1
+        return 0 - 8
+      end
+      joe_used[best] = 1
+      joe_ids[selected] = best
+      w = joe_probs[best]
+      joe_weights[selected] = w
+      selected_sum = selected_sum + w
+      joe_load[best] = joe_load[best] + 1
+      selected = selected + 1
+    end
+    if renormalize != 0
+      if selected_sum <= 0.0
+        return 0 - 9
+      end
+      inv_selected = 1.0 / selected_sum
+      i = 0
+      while i < k
+        joe_weights[i] = joe_weights[i] * inv_selected
+        i = i + 1
+      end
+    end
+    out_base = t * 8
+    i = 0
+    while i < k
+      joe_batch_ids[out_base + i] = joe_ids[i]
+      joe_batch_weights[out_base + i] = joe_weights[i]
+      i = i + 1
+    end
+    joe_stats[0] = joe_stats[0] + 1
+    joe_stats[1] = joe_stats[1] + k
+    joe_stats[4] = k
+    t = t + 1
+  end
+  return n_tokens
+end
