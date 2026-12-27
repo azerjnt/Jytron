@@ -69,7 +69,7 @@ class Jytron2Tests(unittest.TestCase):
     def test_cli_and_english_repl(self) -> None:
         v = subprocess.run([JY, "--version"], capture_output=True, text=True)
         self.assertEqual(v.returncode, 0)
-        self.assertIn("2.4.1", v.stdout)
+        self.assertIn("2.4.2", v.stdout)
 
         vc = subprocess.run([JYC, "--version"], capture_output=True, text=True)
         self.assertEqual(vc.returncode, 0)
@@ -244,6 +244,38 @@ print(sha256_block())
                 rc, aout = _run_aot_emu(out, d)
                 self.assertEqual(rc, 0)
                 self.assertEqual(aout.strip(), "42")
+
+    def test_selfhost_sha256_multiblock_batch(self) -> None:
+        data = bytes((i * 37 + 11) & 255 for i in range(200))
+        expected = hashlib.sha256(data).hexdigest()
+        code = f"""include "selfhost/sha256.jy"
+sh_init()
+i = 0
+while i < 200
+  u8_write(sh_io, i, (i * 37 + 11) & 255)
+  i = i + 1
+end
+sh_update_buffer(0, 200)
+sh_final()
+if str_eq(sh_hex, 0, 64, "{expected}") == 1
+  print("PASS")
+else
+  print("FAIL")
+end
+"""
+        with tempfile.TemporaryDirectory() as d:
+            module = Path(d) / "selfhost"
+            module.mkdir()
+            shutil.copy(ROOT / "selfhost" / "sha256.jy", module / "sha256.jy")
+            vr = _run_vm(code, d)
+            self.assertEqual(vr.returncode, 0, vr.stderr)
+            self.assertEqual(vr.stdout.strip(), "PASS")
+            cr, out = _compile_aot(code, d)
+            self.assertEqual(cr.returncode, 0, cr.stderr)
+            if HAS_EMU:
+                rc, aout = _run_aot_emu(out, d)
+                self.assertEqual(rc, 0)
+                self.assertEqual(aout.strip(), "PASS")
 
     def test_transformer_ops_parity(self) -> None:
         K, R = 64, 8
