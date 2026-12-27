@@ -12,15 +12,20 @@
 #include "sha256.h"
 
 #if defined(__x86_64__) && defined(__GNUC__) && __GNUC__ >= 8
+#include <cpuid.h>
 #include <immintrin.h>
 #define JYTRON_SHA256_X86_AVAILABLE 1
 #define JYTRON_SHA256_TARGET __attribute__((target("sha,ssse3,sse4.1")))
 
 static inline int jy_sha256_x86_supported(void) {
-    __builtin_cpu_init();
-    return __builtin_cpu_supports("sha") &&
-           __builtin_cpu_supports("ssse3") &&
-           __builtin_cpu_supports("sse4.1");
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    /* GCC 10 does not accept __builtin_cpu_supports("sha").  Read the
+     * architectural feature bits directly so older manylinux toolchains can
+     * build the runtime while retaining the scalar fallback. */
+    if (!__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx) ||
+        (ebx & (1u << 29)) == 0) return 0; /* SHA extensions */
+    if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx)) return 0;
+    return (ecx & (1u << 9)) != 0 && (ecx & (1u << 19)) != 0; /* SSSE3, SSE4.1 */
 }
 
 /* Two SHA256RNDS2 instructions perform four rounds.  The message schedule is
