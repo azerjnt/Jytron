@@ -27,14 +27,25 @@ fn tm_main()
     print("FAIL safe smollm")
     fails = fails + 1
   end
-  # Test "olmoe" -> 10
-  u8_write(mdl_q, 0, 111)
-  u8_write(mdl_q, 1, 108)
-  u8_write(mdl_q, 2, 109)
-  u8_write(mdl_q, 3, 111)
-  u8_write(mdl_q, 4, 101)
-  if mdl_find_alias(5) != 10
-    print("FAIL alias olmoe")
+  # Test "joe" -> 10
+  u8_write(mdl_q, 0, 106)
+  u8_write(mdl_q, 1, 111)
+  u8_write(mdl_q, 2, 101)
+  if mdl_find_alias(3) != 10
+    print("FAIL alias joe")
+    fails = fails + 1
+  end
+  # Test device-aware JTQ recommendation
+  if mdl_jtq_recommend(1500, 3090, 0) != 2
+    print("FAIL tight JTQ recommend != 2")
+    fails = fails + 1
+  end
+  if mdl_jtq_recommend(8000, 1540, 0) != 4
+    print("FAIL roomy JTQ recommend != 4")
+    fails = fails + 1
+  end
+  if mdl_jtq_fit_mask(8000, 1540, 0) != 15
+    print("FAIL roomy JTQ fit mask != 15")
     fails = fails + 1
   end
   # Test path traversal rejected: "a/../b"

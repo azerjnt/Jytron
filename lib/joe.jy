@@ -1,0 +1,923 @@
+# lib/joe.jy — JoE (Jytron-optimized Experts): Pure-Jytron Expert Engine (Zero C, Zero Python, Zero Libc)
+#
+# Replaces classic MoE runtime flaws from first principles in pure Jytron:
+#   1. Two-tier HOT + STAGE contiguous arena (fixes OOM memory bloat on 6 GB phones)
+#      - Fixed-size zero-pointer SoA arena; never loads all experts at once.
+#      - HOT tier uses scan-resistant score (stamp + freq * bonus) with hysteresis pinning
+#        so frequent experts survive 1-shot cold scans (inspired by Mira 2026 / MoEpic 2025).
+#      - STAGE tier holds speculatively prefetched cold experts without evicting HOT experts.
+#   2. Predictive / speculative prefetch engine (fixes random UFS/disk stalls)
+#      - Online decayed transition table joe_trans[src*n_exp + dst] learns co-activation
+#        across consecutive layers/tokens without external training.
+#      - APEX-style confidence-scaled extra-prefetch budget (delta grows only when uncertain).
+#      - Correctness-preserving mode OR stall-free fallback substitution on thin logit margin.
+#   3. Adaptive top-K confidence routing (fixes fixed top-K compute waste on simple tokens)
+#      - Exact max-shifted softmax over router logits.
+#      - Stops early (e.g. K=1..2 instead of K=8) when top-1 margin or cumulative probability
+#        mass exceeds threshold; expands up to k_max only on uncertain/fragile tokens.
+#   4. Zero-pointer contiguous arena layout (fixes pointer-chasing L1/L2 cache misses)
+#      - All expert payloads live sequentially in pack8 joe_arena[16384].
+#      - All metadata lives in parallel flat SoA arrays (no malloc, no heap fragmentation).
+#   5. Hybrid precision role guard (fixes router shift & low-bit collapse)
+#      - JOE_ROLE_ROUTER (0): ALWAYS >= JTQ16 (FP16). Rejects JTQ2/JTQ4/JTQ8 router configs!
+#      - JOE_ROLE_SHARED (1): ALWAYS >= JTQ8 (heavy-tailed always-active shared experts).
+#      - JOE_ROLE_EDGE   (2): Recommended +1 tier upgrade over middle layers.
+#      - JOE_ROLE_ROUTED (3): Safe down to JTQ2 (symmetric -7..+7 / VQ2D).
+#   6. Anti-collapse load health monitor (detects dead experts & hot-expert skew in real time).
+
+# ---- Constants ----
+# Tiers (bit width label): 2 = JTQ2, 4 = JTQ4, 8 = JTQ8, 16 = JTQ16 (FP16 lossless)
+# Roles: 0 = ROUTER, 1 = SHARED_EXPERT, 2 = EDGE_ROUTED, 3 = MIDDLE_ROUTED
+# Cache slot states: 0 = EMPTY, 1 = HOT, 2 = STAGE
+
+# ---- Zero-Pointer Contiguous Arena & SoA Metadata ----
+pack8 joe_arena[16384]
+pack8 joe_tmp[4096]
+
+# Slot table (max 16 slots total = hot_slots + stage_slots)
+array joe_slot_key[16]
+array joe_slot_state[16]
+array joe_slot_stamp[16]
+array joe_slot_freq[16]
+array joe_slot_pin[16]
+array joe_slot_layer[16]
+
+# Config & telemetry
+# joe_cfg:
+#   0: hot_slots, 1: stage_slots, 2: total_slots, 3: slot_bytes,
+#   4: clock, 5: bonus, 6: pin_thresh, 7: stall_free_mode
+array joe_cfg[8]
+# joe_stats:
+#   0: hot_hits, 1: stage_hits, 2: misses, 3: evictions,
+#   4: bytes_read, 5: pinned_saves, 6: prefetch_issued, 7: prefetch_hits,
+#   8: prefetch_wasted, 9: stall_free_subs, 10: total_tokens, 11: total_experts_run
+array joe_stats[12]
+
+# Router / adaptive top-K scratch (up to 64 experts, top-8 active)
+f32 joe_logits[64]
+f32 joe_probs[64]
+array joe_sel_ids[8]
+f32 joe_sel_w[8]
+array joe_last_k[1]
+array joe_last_conf_pm[1]
+
+# Speculative prefetch plan & transition predictor (max 32x32 flat table = 1024 entries)
+array joe_trans[1024]
+array joe_trans_n[1]
+array joe_prefetch_ids[8]
+array joe_prefetch_src[8]
+array joe_prefetch_cnt[1]
+array joe_pf_seen[32]
+array joe_last_sub[1]
+array joe_last_disp_k[1]
+
+# Anti-collapse load monitor (up to 64 experts)
+array joe_exp_load[64]
+
+# ---- 1. Device Budget Helper (prevents loading all experts / OOM) ----
+# Returns safe expert-cache RAM budget in MiB given available RAM (MiB) and model size (MiB).
+fn joe_auto_budget_mb(avail_mb, total_experts_mb)
+  if avail_mb <= 512
+    return 64
+  end
+  # Reserve 512 MiB for OS + KV cache + activations
+  usable = avail_mb - 512
+  # Cap expert cache at 45% of usable RAM so dense layers/KV never trigger OOM
+  budget = (usable * 45) / 100
+  if budget < 64
+    budget = 64
+  end
+  if total_experts_mb > 0
+    if budget > total_experts_mb
+      budget = total_experts_mb
+    end
+  end
+  # Hard phone safety cap: 1200 MiB for hot/stage expert arena unless device is huge
+  if avail_mb < 7000
+    if budget > 1200
+      budget = 1200
+    end
+  end
+  return budget
+end
+
+# ---- 2. Arena Initialization ----
+fn joe_init(hot_slots, stage_slots, slot_bytes, bonus, pin_thresh)
+  total = hot_slots + stage_slots
+  if hot_slots < 1
+    return 0 - 1
+  end
+  if stage_slots < 0
+    return 0 - 1
+  end
+  if total > 16
+    return 0 - 1
+  end
+  if slot_bytes < 1
+    return 0 - 1
+  end
+  if slot_bytes > 4096
+    return 0 - 1
+  end
+  if total * slot_bytes > 16384
+    return 0 - 1
+  end
+  if bonus < 0
+    bonus = 0
+  end
+  if pin_thresh < 2
+    pin_thresh = 2
+  end
+
+  joe_cfg[0] = hot_slots
+  joe_cfg[1] = stage_slots
+  joe_cfg[2] = total
+  joe_cfg[3] = slot_bytes
+  joe_cfg[4] = 0
+  joe_cfg[5] = bonus
+  joe_cfg[6] = pin_thresh
+  joe_cfg[7] = 0
+
+  i = 0
+  while i < 12
+    joe_stats[i] = 0
+    i = i + 1
+  end
+  i = 0
+  while i < 16
+    joe_slot_key[i] = 0 - 1
+    joe_slot_state[i] = 0
+    joe_slot_stamp[i] = 0
+    joe_slot_freq[i] = 0
+    joe_slot_pin[i] = 0
+    joe_slot_layer[i] = 0
+    i = i + 1
+  end
+  i = 0
+  while i < 64
+    joe_exp_load[i] = 0
+    i = i + 1
+  end
+  i = 0
+  while i < 1024
+    joe_trans[i] = 0
+    i = i + 1
+  end
+  joe_trans_n[0] = 0
+  joe_prefetch_cnt[0] = 0
+  joe_last_k[0] = 0
+  joe_last_conf_pm[0] = 0
+  joe_last_sub[0] = 0
+  joe_last_disp_k[0] = 0
+  return 0
+end
+
+fn joe_set_stall_free(enabled)
+  if enabled != 0
+    joe_cfg[7] = 1
+  else
+    joe_cfg[7] = 0
+  end
+  return joe_cfg[7]
+end
+
+# ---- 3. Hybrid Precision Role Guard (Router ALWAYS >= JTQ16!) ----
+# Returns 1 if (role, tier) is allowed, 0 if rejected (protects router & shared experts).
+fn joe_check_tier(role, tier)
+  valid = 0
+  if tier == 2
+    valid = 1
+  elif tier == 4
+    valid = 1
+  elif tier == 8
+    valid = 1
+  elif tier == 16
+    valid = 1
+  end
+  if valid == 0
+    return 0
+  end
+  # ROLE_ROUTER (0): NEVER allow below JTQ16 (FP16 lossless)!
+  if role == 0
+    if tier < 16
+      return 0
+    end
+    return 1
+  end
+  # ROLE_SHARED (1): heavy-tailed always-active expert -> floor JTQ8!
+  if role == 1
+    if tier < 8
+      return 0
+    end
+    return 1
+  end
+  # ROLE_EDGE (2) & ROLE_ROUTED (3): allow JTQ2..JTQ16
+  return 1
+end
+
+# Recommends optimal JTQ tier for a given role, base device tier, and layer position.
+fn joe_recommend_tier(role, base_tier, layer_idx, n_layers)
+  if role == 0
+    return 16
+  end
+  if role == 1
+    if base_tier < 8
+      return 8
+    end
+    return base_tier
+  end
+  # Edge layers (first 2 and last 2) get +1 tier upgrade when base_tier < 8
+  is_edge = 0
+  if n_layers >= 4
+    if layer_idx < 2
+      is_edge = 1
+    end
+    if layer_idx >= n_layers - 2
+      is_edge = 1
+    end
+  end
+  if role == 2
+    is_edge = 1
+  end
+  if is_edge == 1
+    if base_tier == 2
+      return 4
+    end
+    if base_tier == 4
+      return 8
+    end
+  end
+  return base_tier
+end
+
+# ---- 4. Two-Tier HOT + STAGE Cache Lookup & Streaming ----
+# Returns byte offset inside joe_arena, or -1 on read error.
+fn joe_find_slot(key)
+  total = joe_cfg[2]
+  i = 0
+  while i < total
+    if joe_slot_key[i] == key
+      return i
+    end
+    i = i + 1
+  end
+  return 0 - 1
+end
+
+fn joe_pick_hot_victim()
+  hot_n = joe_cfg[0]
+  bonus = joe_cfg[5]
+  victim = 0
+  lru_victim = 0
+  found_empty = 0
+  has_unpinned = 0
+  min_score = 0
+  min_lru = 0
+  i = 0
+  while i < hot_n
+    if found_empty == 0
+      if joe_slot_key[i] < 0
+        victim = i
+        found_empty = 1
+      else
+        if joe_slot_pin[i] == 0
+          sc = joe_slot_stamp[i] + joe_slot_freq[i] * bonus
+          if has_unpinned == 0
+            min_score = sc
+            victim = i
+            min_lru = joe_slot_stamp[i]
+            lru_victim = i
+            has_unpinned = 1
+          else
+            if joe_slot_stamp[i] < min_lru
+              min_lru = joe_slot_stamp[i]
+              lru_victim = i
+            end
+            if sc < min_score
+              min_score = sc
+              victim = i
+            end
+          end
+        end
+      end
+    end
+    i = i + 1
+  end
+  # If every HOT slot was pinned, fall back to lowest-score overall (prevents deadlock)
+  if found_empty == 0
+    if has_unpinned == 0
+      min_score = joe_slot_stamp[0] + joe_slot_freq[0] * bonus
+      victim = 0
+      i = 1
+      while i < hot_n
+        sc = joe_slot_stamp[i] + joe_slot_freq[i] * bonus
+        if sc < min_score
+          min_score = sc
+          victim = i
+        end
+        i = i + 1
+      end
+    else
+      if victim != lru_victim
+        joe_stats[5] = joe_stats[5] + 1
+      end
+    end
+  end
+  return victim
+end
+
+fn joe_promote_stage_to_hot(stage_idx)
+  hot_n = joe_cfg[0]
+  slot_bytes = joe_cfg[3]
+  hv = joe_pick_hot_victim()
+  if joe_slot_key[hv] >= 0
+    joe_stats[3] = joe_stats[3] + 1
+  end
+  # Copy staged expert payload into contiguous HOT slot
+  buf_copy(joe_arena, joe_arena, hv * slot_bytes, stage_idx * slot_bytes, slot_bytes)
+  joe_slot_key[hv] = joe_slot_key[stage_idx]
+  joe_slot_state[hv] = 1
+  joe_slot_stamp[hv] = joe_slot_stamp[stage_idx]
+  joe_slot_freq[hv] = joe_slot_freq[stage_idx]
+  joe_slot_layer[hv] = joe_slot_layer[stage_idx]
+  if joe_slot_freq[hv] >= joe_cfg[6]
+    joe_slot_pin[hv] = 1
+  else
+    joe_slot_pin[hv] = 0
+  end
+  # Clear STAGE slot
+  joe_slot_key[stage_idx] = 0 - 1
+  joe_slot_state[stage_idx] = 0
+  joe_slot_stamp[stage_idx] = 0
+  joe_slot_freq[stage_idx] = 0
+  joe_slot_pin[stage_idx] = 0
+  return hv
+end
+
+# Load expert into STAGE tier (non-destructive: never evicts HOT experts!)
+fn joe_stage_expert(fd, key, layer, file_off, read_bytes)
+  hot_n = joe_cfg[0]
+  stage_n = joe_cfg[1]
+  slot_bytes = joe_cfg[3]
+  if stage_n <= 0
+    return 0 - 1
+  end
+  if file_off < 0
+    return 0 - 1
+  end
+  if read_bytes <= 0
+    return 0 - 1
+  end
+  if read_bytes > slot_bytes
+    return 0 - 1
+  end
+  # Already resident in HOT or STAGE? Do nothing.
+  existing = joe_find_slot(key)
+  if existing >= 0
+    return existing * slot_bytes
+  end
+  # Pick empty or oldest STAGE slot
+  sv = hot_n
+  min_st = joe_slot_stamp[hot_n]
+  found_empty = 0
+  i = hot_n
+  while i < hot_n + stage_n
+    if found_empty == 0
+      if joe_slot_key[i] < 0
+        sv = i
+        found_empty = 1
+      else
+        if joe_slot_stamp[i] < min_st
+          min_st = joe_slot_stamp[i]
+          sv = i
+        end
+      end
+    end
+    i = i + 1
+  end
+  if found_empty == 0
+    # Evicting an unused staged expert counts as wasted prefetch
+    joe_stats[8] = joe_stats[8] + 1
+  end
+  got = file_read_at(joe_tmp, fd, file_off, read_bytes)
+  if got != read_bytes
+    return 0 - 1
+  end
+  buf_copy(joe_arena, joe_tmp, sv * slot_bytes, 0, read_bytes)
+  # Zero tail bytes so recycled slots never leak previous expert data
+  zi = read_bytes
+  zbase = sv * slot_bytes
+  while zi < slot_bytes
+    u8_write(joe_arena, zbase + zi, 0)
+    zi = zi + 1
+  end
+  joe_cfg[4] = joe_cfg[4] + 1
+  joe_slot_key[sv] = key
+  joe_slot_state[sv] = 2
+  joe_slot_stamp[sv] = joe_cfg[4]
+  joe_slot_freq[sv] = 0
+  joe_slot_pin[sv] = 0
+  joe_slot_layer[sv] = layer
+  joe_stats[4] = joe_stats[4] + read_bytes
+  joe_stats[6] = joe_stats[6] + 1
+  return sv * slot_bytes
+end
+
+# Main hot-path expert fetch (zero pointer, O(total_slots <= 16) scan in L1 cache)
+fn joe_get_expert(fd, key, layer, file_off, read_bytes)
+  slot_bytes = joe_cfg[3]
+  if file_off < 0
+    return 0 - 1
+  end
+  if read_bytes <= 0
+    return 0 - 1
+  end
+  if read_bytes > slot_bytes
+    return 0 - 1
+  end
+  joe_cfg[4] = joe_cfg[4] + 1
+  clk = joe_cfg[4]
+
+  si = joe_find_slot(key)
+  if si >= 0
+    joe_slot_stamp[si] = clk
+    joe_slot_freq[si] = joe_slot_freq[si] + 1
+    if joe_slot_state[si] == 1
+      # HOT hit
+      joe_stats[0] = joe_stats[0] + 1
+      if joe_slot_freq[si] >= joe_cfg[6]
+        joe_slot_pin[si] = 1
+      end
+      return si * slot_bytes
+    end
+    # STAGE hit (speculative prefetch succeeded!) -> promote to HOT if hot enough
+    joe_stats[1] = joe_stats[1] + 1
+    joe_stats[7] = joe_stats[7] + 1
+    if joe_slot_freq[si] >= 2
+      hv = joe_promote_stage_to_hot(si)
+      return hv * slot_bytes
+    end
+    return si * slot_bytes
+  end
+
+  # Full cache miss -> stream directly via pread64 into HOT victim
+  joe_stats[2] = joe_stats[2] + 1
+  hv = joe_pick_hot_victim()
+  if joe_slot_key[hv] >= 0
+    joe_stats[3] = joe_stats[3] + 1
+  end
+  got = file_read_at(joe_tmp, fd, file_off, read_bytes)
+  if got != read_bytes
+    return 0 - 1
+  end
+  buf_copy(joe_arena, joe_tmp, hv * slot_bytes, 0, read_bytes)
+  # Zero tail bytes so recycled slots never leak previous expert data
+  zi = read_bytes
+  zbase = hv * slot_bytes
+  while zi < slot_bytes
+    u8_write(joe_arena, zbase + zi, 0)
+    zi = zi + 1
+  end
+  joe_slot_key[hv] = key
+  joe_slot_state[hv] = 1
+  joe_slot_stamp[hv] = clk
+  joe_slot_freq[hv] = 1
+  joe_slot_pin[hv] = 0
+  joe_slot_layer[hv] = layer
+  joe_stats[4] = joe_stats[4] + read_bytes
+  return hv * slot_bytes
+end
+
+fn joe_hit_rate_permille()
+  hits = joe_stats[0] + joe_stats[1]
+  tot = hits + joe_stats[2]
+  if tot <= 0
+    return 0
+  end
+  return (hits * 1000) / tot
+end
+
+fn joe_prefetch_acc_permille()
+  iss = joe_stats[6]
+  if iss <= 0
+    return 0
+  end
+  return (joe_stats[7] * 1000) / iss
+end
+
+# ---- 5. Adaptive Top-K Confidence Router (fixes fixed Top-K waste) ----
+# Safe exp(x) for x <= 0 using range-halving (x/16)^16 (zero libm)
+fn joe_exp_neg(x)
+  if x >= 0.0
+    return 1.0
+  end
+  if x < (0.0 - 20.0)
+    return 0.0
+  end
+  t = x * 0.0625
+  s = 1.0 + t * (1.0 + t * (0.5 + t * (0.166667 + t * 0.041667)))
+  if s < 0.0
+    s = 0.0
+  end
+  s = s * s
+  s = s * s
+  s = s * s
+  s = s * s
+  return s
+end
+
+# Dynamic confidence-aware top-K routing over joe_logits[0..n_exp-1].
+# - k_min: minimum active experts (1..8)
+# - k_max: maximum active experts (k_min..8)
+# - conf_mass_pm: stop early once cumulative probability mass >= conf_mass_pm/1000 (e.g. 850)
+# - margin_thresh: if (top1_logit - top2_logit) >= margin_thresh, immediately exit with k_min!
+# - norm_w: 1 = renormalize selected weights to sum 1.0, 0 = raw softmax (OLMoE compatible)
+# Returns actual number of selected experts k_act.
+fn joe_adaptive_topk(n_exp, k_min, k_max, conf_mass_pm, margin_thresh, norm_w)
+  if n_exp < 1
+    return 0
+  end
+  if n_exp > 64
+    n_exp = 64
+  end
+  if k_min < 1
+    k_min = 1
+  end
+  if k_max > 8
+    k_max = 8
+  end
+  if k_max > n_exp
+    k_max = n_exp
+  end
+  if k_min > k_max
+    k_min = k_max
+  end
+
+  # 1. Max-shifted full softmax over all n_exp logits (exact confidence mass!)
+  mx = joe_logits[0]
+  i = 1
+  while i < n_exp
+    if joe_logits[i] > mx
+      mx = joe_logits[i]
+    end
+    i = i + 1
+  end
+  se = 0.0
+  i = 0
+  while i < n_exp
+    ev = joe_exp_neg(joe_logits[i] - mx)
+    joe_probs[i] = ev
+    se = se + ev
+    i = i + 1
+  end
+  if se > 0.0
+    inv_se = 1.0 / se
+    i = 0
+    while i < n_exp
+      joe_probs[i] = joe_probs[i] * inv_se
+      i = i + 1
+    end
+  end
+
+  # 2. Pick top k_max candidates in descending probability order
+  sel = 0
+  top1_l = 0.0
+  top2_l = 0.0
+  while sel < k_max
+    best_i = 0 - 1
+    best_p = 0.0 - 1.0
+    i = 0
+    while i < n_exp
+      used = 0
+      j = 0
+      while j < sel
+        if joe_sel_ids[j] == i
+          used = 1
+        end
+        j = j + 1
+      end
+      if used == 0
+        if joe_probs[i] > best_p
+          best_p = joe_probs[i]
+          best_i = i
+        end
+      end
+      i = i + 1
+    end
+    joe_sel_ids[sel] = best_i
+    joe_sel_w[sel] = best_p
+    if sel == 0
+      top1_l = joe_logits[best_i]
+    end
+    if sel == 1
+      top2_l = joe_logits[best_i]
+    end
+    sel = sel + 1
+  end
+
+  # 3. Decide dynamic k_act using margin fast-exit + cumulative probability mass
+  if conf_mass_pm < 0
+    conf_mass_pm = 0
+  end
+  if conf_mass_pm > 1000
+    conf_mass_pm = 1000
+  end
+  k_act = k_max
+  target_mass = float(conf_mass_pm) * 0.001
+  if k_max >= 2
+    fast_exit = 0
+    if margin_thresh > 0.0
+      if (top1_l - top2_l) >= margin_thresh
+        fast_exit = 1
+      end
+    end
+    if fast_exit == 1
+      k_act = k_min
+    else
+      cum = 0.0
+      c = 0
+      decided = 0
+      while c < k_max
+        cum = cum + joe_sel_w[c]
+        if decided == 0
+          if c + 1 >= k_min
+            if cum >= target_mass
+              k_act = c + 1
+              decided = 1
+            end
+          end
+        end
+        c = c + 1
+      end
+    end
+  end
+
+  # Store confidence permille (probability mass covered by top-1 * 1000)
+  joe_last_k[0] = k_act
+  joe_last_conf_pm[0] = int(joe_sel_w[0] * 1000.0)
+
+  # 4. Update telemetry & anti-collapse load counters
+  joe_stats[10] = joe_stats[10] + 1
+  joe_stats[11] = joe_stats[11] + k_act
+  j = 0
+  while j < k_act
+    eid = joe_sel_ids[j]
+    joe_exp_load[eid] = joe_exp_load[eid] + 1
+    j = j + 1
+  end
+
+  # 5. Optional weight renormalization (norm_w=1 standard, norm_w=0 raw OLMoE-style)
+  if norm_w != 0
+    ws = 0.0
+    j = 0
+    while j < k_act
+      ws = ws + joe_sel_w[j]
+      j = j + 1
+    end
+    if ws > 0.0
+      inv_w = 1.0 / ws
+      j = 0
+      while j < k_act
+        joe_sel_w[j] = joe_sel_w[j] * inv_w
+        j = j + 1
+      end
+    end
+  end
+  return k_act
+end
+
+# ---- 6. Predictive Co-Activation Transition Table & APEX Prefetch Plan ----
+fn joe_trans_init(n_exp)
+  if n_exp < 1
+    return 0 - 1
+  end
+  if n_exp > 32
+    return 0 - 1
+  end
+  joe_trans_n[0] = n_exp
+  i = 0
+  while i < n_exp * n_exp
+    joe_trans[i] = 0
+    i = i + 1
+  end
+  return 0
+end
+
+# Update online transition count src_exp -> dst_exp (saturating + periodic halving decay)
+fn joe_trans_update(src_exp, dst_exp)
+  n = joe_trans_n[0]
+  if n <= 0
+    return 0 - 1
+  end
+  if src_exp < 0
+    return 0 - 1
+  end
+  if src_exp >= n
+    return 0 - 1
+  end
+  if dst_exp < 0
+    return 0 - 1
+  end
+  if dst_exp >= n
+    return 0 - 1
+  end
+  idx = src_exp * n + dst_exp
+  v = joe_trans[idx] + 2
+  if v > 256
+    # Mild exponential decay across the source row keeps predictor adaptive to topic shifts
+    j = 0
+    rb = src_exp * n
+    while j < n
+      joe_trans[rb + j] = joe_trans[rb + j] >> 1
+      j = j + 1
+    end
+    v = (v >> 1) + 1
+  end
+  joe_trans[idx] = v
+  return v
+end
+
+# Predict next expert(s) from src_exp, skipping experts already resident in HOT/STAGE.
+# APEX-style budget: when conf_pm < 600 (uncertain), prefetch up to max_pf + 1 candidates.
+fn joe_prefetch_plan_apex(src_exp, max_pf)
+  n = joe_trans_n[0]
+  joe_prefetch_cnt[0] = 0
+  if n <= 0
+    return 0
+  end
+  if src_exp < 0
+    return 0
+  end
+  if src_exp >= n
+    return 0
+  end
+  budget = max_pf
+  if joe_last_conf_pm[0] < 600
+    budget = budget + 1
+  end
+  if budget > 8
+    budget = 8
+  end
+  i = 0
+  while i < n
+    joe_pf_seen[i] = 0
+    i = i + 1
+  end
+  rb = src_exp * n
+  cnt = 0
+  while cnt < budget
+    best_e = 0 - 1
+    best_c = 0
+    e = 0
+    while e < n
+      if joe_pf_seen[e] == 0
+        c = joe_trans[rb + e]
+        if c > best_c
+          best_c = c
+          best_e = e
+        end
+      end
+      e = e + 1
+    end
+    if best_e < 0
+      return cnt
+    end
+    joe_pf_seen[best_e] = 1
+    # Only queue experts NOT already resident in HOT or STAGE; keep scanning lower-ranked cold candidates!
+    if joe_find_slot(best_e) < 0
+      joe_prefetch_ids[cnt] = best_e
+      joe_prefetch_src[cnt] = best_c
+      cnt = cnt + 1
+      joe_prefetch_cnt[0] = cnt
+    end
+  end
+  return cnt
+end
+
+# ---- 7. Stall-Free Borderline Substitution (arXiv:2608.26612 insight) ----
+# When stall_free_mode == 1 and target_exp is NOT resident, if (target_prob <= max_sub_prob),
+# substitute the highest-probability already-resident expert instead of stalling on disk I/O!
+# Sets joe_last_sub[0] = 1 when substitution happened, 0 otherwise.
+fn joe_stall_free_resolve(target_exp, n_exp, max_sub_p)
+  joe_last_sub[0] = 0
+  if joe_find_slot(target_exp) >= 0
+    return target_exp
+  end
+  if joe_cfg[7] == 0
+    return target_exp
+  end
+  if target_exp >= 0
+    if target_exp < n_exp
+      if joe_probs[target_exp] > max_sub_p
+        return target_exp
+      end
+    end
+  end
+  best_e = target_exp
+  best_p = 0.0 - 1.0
+  total = joe_cfg[2]
+  i = 0
+  while i < total
+    ek = joe_slot_key[i]
+    if ek >= 0
+      if ek < n_exp
+        if joe_probs[ek] > best_p
+          best_p = joe_probs[ek]
+          best_e = ek
+        end
+      end
+    end
+    i = i + 1
+  end
+  if best_e != target_exp
+    joe_stats[9] = joe_stats[9] + 1
+    joe_last_sub[0] = 1
+  end
+  return best_e
+end
+
+# Resolve ALL k_act selected experts in joe_sel_ids/joe_sel_w, merging duplicates after
+# stall-free substitution and renormalizing weights so total mass stays 1.0!
+# Returns compacted active expert count (<= k_act).
+fn joe_stall_free_dispatch(k_act, n_exp, max_sub_p)
+  if k_act <= 0
+    joe_last_disp_k[0] = 0
+    return 0
+  end
+  out_k = 0
+  i = 0
+  while i < k_act
+    orig = joe_sel_ids[i]
+    ow = joe_sel_w[i]
+    res = joe_stall_free_resolve(orig, n_exp, max_sub_p)
+    # Merge weight if substituted expert is already present in compacted list
+    merged = 0
+    j = 0
+    while j < out_k
+      if joe_sel_ids[j] == res
+        joe_sel_w[j] = joe_sel_w[j] + ow
+        merged = 1
+      end
+      j = j + 1
+    end
+    if merged == 0
+      joe_sel_ids[out_k] = res
+      joe_sel_w[out_k] = ow
+      out_k = out_k + 1
+    end
+    i = i + 1
+  end
+  # Renormalize compacted weights to exact unit sum
+  ws = 0.0
+  j = 0
+  while j < out_k
+    ws = ws + joe_sel_w[j]
+    j = j + 1
+  end
+  if ws > 0.0
+    inv_w = 1.0 / ws
+    j = 0
+    while j < out_k
+      joe_sel_w[j] = joe_sel_w[j] * inv_w
+      j = j + 1
+    end
+  end
+  joe_last_disp_k[0] = out_k
+  return out_k
+end
+
+# ---- 8. Anti-Collapse Load Health Monitor (0..1000 permille) ----
+# Higher is healthier: penalizes dead (unused) experts and extreme max/mean skew.
+fn joe_health_score_permille(n_exp)
+  if n_exp <= 0
+    return 0
+  end
+  if n_exp > 64
+    n_exp = 64
+  end
+  tot = 0
+  active = 0
+  mx = 0
+  i = 0
+  while i < n_exp
+    c = joe_exp_load[i]
+    tot = tot + c
+    if c > 0
+      active = active + 1
+    end
+    if c > mx
+      mx = c
+    end
+    i = i + 1
+  end
+  if tot <= 0
+    return 1000
+  end
+  cov_pm = (active * 1000) / n_exp
+  # Ideal mx = tot / n_exp; skew ratio = (mx * n_exp) / tot (>= 1)
+  bal_pm = (tot * 1000) / (mx * n_exp)
+  if bal_pm > 1000
+    bal_pm = 1000
+  end
+  return (cov_pm + bal_pm) / 2
+end

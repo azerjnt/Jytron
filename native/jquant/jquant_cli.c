@@ -447,6 +447,64 @@ static int run_selftest(void) {
         printf("VQ2D all-zero (64x64): %s\n", zok ? "OK" : "FAIL");
         if (!zok) fails++;
         jtq_free_tensor(&tv_z);
+
+        /* Fast zero-entropy SIMD block tiers: JTQ4-fast (VQ4 4.50 bpw) & JTQ8-fast (IQ8 8.50 bpw) */
+        printf("\n=== JTQ4-FAST (VQ4) & JTQ8-FAST (IQ8) ZERO-ENTROPY TIERS (%dx%d) ===\n", rows, cols);
+        {
+            uint32_t nb = ((uint32_t)cols + 31u) / 32u;
+            JTQ4Blk32 *b4 = (JTQ4Blk32 *)malloc((size_t)rows * nb * sizeof(JTQ4Blk32));
+            JTQ8Blk32 *b8 = (JTQ8Blk32 *)malloc((size_t)rows * nb * sizeof(JTQ8Blk32));
+            double se4 = 0, se8 = 0, sw = 0, fe4 = 0, fe8 = 0, fy = 0;
+            double t0 = now_s();
+            for (int r = 0; r < rows; r++) jtq4_encode_row(b4 + (size_t)r * nb, w + (size_t)r * cols, (uint32_t)cols);
+            for (int r = 0; r < rows; r++) jtq8_encode_row(b8 + (size_t)r * nb, w + (size_t)r * cols, (uint32_t)cols);
+            (void)t0;
+            float *rw = (float *)malloc((size_t)cols * 4);
+            for (int r = 0; r < rows; r++) {
+                jtq4_dequant_row(b4 + (size_t)r * nb, rw, (uint32_t)cols);
+                double yd = 0, yr = 0;
+                for (int c = 0; c < cols; c++) {
+                    double ww = w[(size_t)r * cols + c];
+                    double d = ww - rw[c];
+                    se4 += d * d; sw += ww * ww;
+                    yr += (double)rw[c] * xm[c];
+                }
+                yd = jtq4_dot_row(b4 + (size_t)r * nb, xm, (uint32_t)cols);
+                fe4 += (yr - yd) * (yr - yd); fy += yr * yr;
+            }
+            for (int r = 0; r < rows; r++) {
+                jtq8_dequant_row(b8 + (size_t)r * nb, rw, (uint32_t)cols);
+                double yd = 0, yr = 0;
+                for (int c = 0; c < cols; c++) {
+                    double d = (double)w[(size_t)r * cols + c] - rw[c];
+                    se8 += d * d;
+                    yr += (double)rw[c] * xm[c];
+                }
+                yd = jtq8_dot_row(b8 + (size_t)r * nb, xm, (uint32_t)cols);
+                fe8 += (yr - yd) * (yr - yd);
+            }
+            double t4a = now_s(); volatile float sink4 = 0;
+            for (int rp = 0; rp < 64; rp++)
+                for (int r = 0; r < rows; r++) sink4 += jtq4_dot_row(b4 + (size_t)r * nb, xm, (uint32_t)cols);
+            double t4b = now_s();
+            double t8a = now_s(); volatile float sink8 = 0;
+            for (int rp = 0; rp < 64; rp++)
+                for (int r = 0; r < rows; r++) sink8 += jtq8_dot_row(b8 + (size_t)r * nb, xm, (uint32_t)cols);
+            double t8b = now_s();
+            double mw4 = (double)n * 64.0 / ((t4b - t4a) * 1e6);
+            double mw8 = (double)n * 64.0 / ((t8b - t8a) * 1e6);
+            double wsnr4 = 10.0 * log10(sw / (se4 + 1e-30));
+            double wsnr8 = 10.0 * log10(sw / (se8 + 1e-30));
+            double psnr4 = 10.0 * log10(fy / (fe4 + 1e-30));
+            double psnr8 = 10.0 * log10(fy / (fe8 + 1e-30));
+            printf("JTQ4-fast VQ4 (sub32)   |  4.500 bpw | wSQNR=%6.2f dB | dot_par=%5.1f dB | %.0f Mw/s\n", wsnr4, psnr4, mw4);
+            printf("JTQ8-fast IQ8 (sub32)   |  8.500 bpw | wSQNR=%6.2f dB | dot_par=%5.1f dB | %.0f Mw/s\n", wsnr8, psnr8, mw8);
+            if (wsnr4 < 17.0 || wsnr8 < 38.0 || psnr4 < 90.0 || psnr8 < 90.0) {
+                printf("FAST TIERS FAIL\n"); fails++;
+            }
+            (void)sink4; (void)sink8;
+            free(rw); free(b4); free(b8);
+        }
     }
 
     free(w); free(wq); free(xm); free(dimp);

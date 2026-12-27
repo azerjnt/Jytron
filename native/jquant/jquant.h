@@ -8,10 +8,14 @@
  *   3. Optional D_imp diagonal channel scaling vector (folded once/token into x' = x/D):
  *      flattens outlier channels -> +16.98 dB free gain on INT8 activation quant!
  *   4. Optional damped Cholesky GPTQ error feedback (held-out validated!)
- *   5. 4-row-lockstep tiled 2-symbol packed tANS (FSE TL=11, 8 KB L1 table)
- *      with DUAL independent bitstreams (rows 0,1 on A; rows 2,3 on B):
- *      ZERO multiply, ZERO RAM decode buffer, lock-free multi-threading,
- *      >1,100M weights/s on 1 scalar core!
+ *   5. Fast SIMD / tANS dual path:
+ *      - JTQ2 / JTQ2+ (VQ2D-K16, JTQ2_FLAG_VQ2D): SIMD/SDOT-native 2-bit vector
+ *        quantization (2.188 / 2.409 bpw) — measured 13.9x faster than scalar
+ *        tANS and 1.67x faster than Q2_K SDOT on ARM64!
+ *      - JTQ4 / JTQ8 (j4 / j6, tANS): entropy-coded high-rate compression
+ *        (3.845 bpw / 22.87 dB, 6.213 bpw / 36.82 dB).
+ *      - VQ4 / IQ8 (jquant_fast_tiers.h): zero-entropy SIMD/SDOT 4-bit & 8-bit
+ *        block tiers (4.50 / 8.50 bpw) for maximum decode throughput.
  *   6. Exact inline rare-pair + FP16 super-weight escapes (99.9%+ branch-predicted;
  *      zero clipping from 1.2 bpw up to >6.5 bpw beating Q8_0!).
  *
@@ -46,6 +50,8 @@ extern "C" {
 #define JTQ2_FLAG_VQ2D  8u          /* v3 SIMD/SDOT-native 4-bit 2D VQ (TBL1+SDOT!) */
 #define JTQ2_FLAG_ESC   16u         /* VQ2D sparse FP16 outlier residual list */
 #define JTQ2_FLAG_SUB16 32u         /* VQ2D sub_sz=16 (74 B/256) instead of sub_sz=32 (70 B/256) */
+#define JTQ2_FLAG_VQ4   64u         /* Fast zero-entropy SIMD 4-bit block tier (JTQ4-fast) */
+#define JTQ2_FLAG_IQ8   128u        /* Fast zero-entropy SIMD 8-bit block tier (JTQ8-fast) */
 
 /* ==================== FP16 helpers ==================== */
 static inline uint16_t jtq_f32_to_f16(float f) {
@@ -1000,6 +1006,7 @@ static inline int jtq_write_mmap_tensor(FILE *f, const JTQ2Tensor *t) {
 }
 
 #include "jquant_vq2d.h"
+#include "jquant_fast_tiers.h"
 
 #ifdef __cplusplus
 }

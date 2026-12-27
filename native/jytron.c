@@ -4816,6 +4816,67 @@ static void vm_run_from(VM *vm, size_t start_pc) {
                             die(2, "jtq2_matvec_mmap: bad vq2d tensor");
                         }
                         vm_push(vm, val_int(rows));
+                    } else if (j_flags & 64u) {
+                        /* Fast zero-entropy JTQ4 (VQ4, 18 B/32 weights = 4.500 bpw) */
+                        uint32_t nb = j_cpad / 32u;
+                        size_t row_b = (size_t)nb * 18u;
+                        if ((int64_t)j_rows < rows || (int64_t)j_cols != cols ||
+                            aoff + 0x28 + (int64_t)rows * (int64_t)row_b > sz) {
+                            die(2, "jtq2_matvec_mmap: bad vq4 tensor");
+                        }
+                        const float *xp = (const float *)xa->data;
+                        float *outp = (float *)outa->data;
+                        const uint8_t *bp0 = base + 0x28;
+                        for (int64_t r = 0; r < rows; r++) {
+                            const uint8_t *rp = bp0 + (size_t)r * row_b;
+                            float acc = 0.0f;
+                            for (uint32_t b = 0; b < nb; b++) {
+                                const uint8_t *bp = rp + (size_t)b * 18u;
+                                uint16_t df; memcpy(&df, bp, 2);
+                                float d = jy_f16_to_f32(df);
+                                uint32_t cbase = b * 32u;
+                                float s = 0.0f;
+                                for (uint32_t i = 0; i < 16u; i++) {
+                                    uint8_t pv = bp[2u + i];
+                                    if (cbase + i < (uint32_t)cols)
+                                        s += (float)((int)(pv & 0xFu) - 8) * xp[cbase + i];
+                                    if (cbase + 16u + i < (uint32_t)cols)
+                                        s += (float)((int)(pv >> 4) - 8) * xp[cbase + 16u + i];
+                                }
+                                acc += d * s;
+                            }
+                            outp[r] = acc;
+                        }
+                        vm_push(vm, val_int(rows));
+                    } else if (j_flags & 128u) {
+                        /* Fast zero-entropy JTQ8 (IQ8, 34 B/32 weights = 8.500 bpw) */
+                        uint32_t nb = j_cpad / 32u;
+                        size_t row_b = (size_t)nb * 34u;
+                        if ((int64_t)j_rows < rows || (int64_t)j_cols != cols ||
+                            aoff + 0x28 + (int64_t)rows * (int64_t)row_b > sz) {
+                            die(2, "jtq2_matvec_mmap: bad iq8 tensor");
+                        }
+                        const float *xp = (const float *)xa->data;
+                        float *outp = (float *)outa->data;
+                        const uint8_t *bp0 = base + 0x28;
+                        for (int64_t r = 0; r < rows; r++) {
+                            const uint8_t *rp = bp0 + (size_t)r * row_b;
+                            float acc = 0.0f;
+                            for (uint32_t b = 0; b < nb; b++) {
+                                const uint8_t *bp = rp + (size_t)b * 34u;
+                                uint16_t df; memcpy(&df, bp, 2);
+                                float d = jy_f16_to_f32(df);
+                                uint32_t cbase = b * 32u;
+                                float s = 0.0f;
+                                for (uint32_t i = 0; i < 32u; i++) {
+                                    if (cbase + i < (uint32_t)cols)
+                                        s += (float)((int8_t)bp[2u + i]) * xp[cbase + i];
+                                }
+                                acc += d * s;
+                            }
+                            outp[r] = acc;
+                        }
+                        vm_push(vm, val_int(rows));
                     } else {
                     if (aoff + 0x2028 > sz) die(2, "jtq2_matvec_mmap: out of bounds");
                     if ((int64_t)j_rows < rows || (int64_t)j_cols != cols) {
@@ -5901,13 +5962,16 @@ int main(int argc, char **argv) {
         return run_models_run_cli(argv[0], argc - 2, argv + 2, true);
     }
     if (argc >= 2 && strcmp(argv[1], "pull") == 0) {
-        return run_models_pull_cli(argc - 2, argv + 2);
+        return run_models_pull_cli(argv[0], argc - 2, argv + 2);
     }
     if (argc >= 2 && (strcmp(argv[1], "models") == 0 || strcmp(argv[1], "list") == 0)) {
         return run_models_list_cli();
     }
     if (argc >= 2 && strcmp(argv[1], "rm") == 0) {
         return run_models_rm_cli(argc - 2, argv + 2);
+    }
+    if (argc >= 2 && strcmp(argv[1], "jtq-plan") == 0) {
+        return run_jtq_plan_cli(argc - 2, argv + 2);
     }
     if (argc >= 2 && strcmp(argv[1], "build") == 0) {
         return run_compiler_cli(argc - 2, argv + 2);

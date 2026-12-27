@@ -4654,10 +4654,11 @@ static inline void jc_emit_instr(JcCtx *c, size_t pc, const Instr *ins) {
                 if (mv_mode == 31) {
                     /* Verify zero-copy JTQ2 (v3 VQ2D or legacy tANS) fits inside mmap */
                     int jbid = c->lbl_seq++;
-                    char l_vq[40], l_ok[40];
+                    char l_vq[40], l_fb[40], l_ok[40];
                     snprintf(l_vq, sizeof(l_vq), "j2b_vq_%d", jbid);
+                    snprintf(l_fb, sizeof(l_fb), "j2b_fb_%d", jbid);
                     snprintf(l_ok, sizeof(l_ok), "j2b_ok_%d", jbid);
-                    ja_load_u64(a, 13, 0x48ULL);
+                    ja_load_u64(a, 13, 0x28ULL);
                     ja_e(a, ja_cmp_r(13, 11)); ja_bcond(a, JA_GT, "jc_oob");
                     ja_e(a, ja_add_r(1, 12, 9));
                     ja_e(a, ja_ldr_w_o(14, 1, 0x00)); /* j_rows */
@@ -4673,6 +4674,12 @@ static inline void jc_emit_instr(JcCtx *c, size_t pc, const Instr *ins) {
                     ja_e(a, ja_lsr_i(17, 16, 3));
                     ja_e(a, ja_and_1(17, 17));
                     ja_cbnz(a, 17, l_vq);
+                    ja_e(a, ja_lsr_i(17, 16, 6));
+                    ja_e(a, ja_and_1(17, 17));
+                    ja_cbnz(a, 17, l_fb);
+                    ja_e(a, ja_lsr_i(17, 16, 7));
+                    ja_e(a, ja_and_1(17, 17));
+                    ja_cbnz(a, 17, l_fb);
                     /* Legacy tANS layout check */
                     ja_load_u64(a, 13, 0x2028ULL);
                     ja_e(a, ja_cmp_r(13, 11)); ja_bcond(a, JA_GT, "jc_oob");
@@ -4688,10 +4695,23 @@ static inline void jc_emit_instr(JcCtx *c, size_t pc, const Instr *ins) {
                     ja_e(a, ja_sub_r(17, 11, 13));
                     ja_e(a, ja_cmp_r(6, 17)); ja_bcond(a, JA_HI, "jc_oob");
                     ja_b(a, l_ok);
-                    /* VQ2D v3 layout check */
+                    /* VQ2D v3 layout check (0x48 hdr+codebooks, cols_pad % 256 == 0) */
                     ja_label(a, l_vq);
+                    ja_load_u64(a, 13, 0x48ULL);
+                    ja_e(a, ja_cmp_r(13, 11)); ja_bcond(a, JA_GT, "jc_oob");
                     ja_cbz(a, 15, "jc_oob");
                     ja_e(a, ja_and_ff(17, 15)); ja_cbnz(a, 17, "jc_oob");
+                    ja_e(a, ja_cmp_r(15, 5)); ja_bcond(a, JA_LT, "jc_oob");
+                    ja_e(a, ja_cmp_r(14, 4)); ja_bcond(a, JA_LT, "jc_oob");
+                    ja_e(a, ja_sub_r(17, 11, 13));
+                    ja_e(a, ja_cmp_r(6, 17)); ja_bcond(a, JA_HI, "jc_oob");
+                    ja_b(a, l_ok);
+                    /* Fast zero-entropy VQ4/IQ8 layout check (0x28 hdr, cols_pad % 32 == 0) */
+                    ja_label(a, l_fb);
+                    ja_cbz(a, 15, "jc_oob");
+                    ja_e(a, ja_movz(17, 31, 0));
+                    ja_e(a, 0x8A1101F1U); /* and x17, x15, x17 */
+                    ja_cbnz(a, 17, "jc_oob");
                     ja_e(a, ja_cmp_r(15, 5)); ja_bcond(a, JA_LT, "jc_oob");
                     ja_e(a, ja_cmp_r(14, 4)); ja_bcond(a, JA_LT, "jc_oob");
                     ja_e(a, ja_sub_r(17, 11, 13));
@@ -9250,6 +9270,12 @@ static inline int jytronc_compile_prog(const Prog *pr, const char *out_path, cha
         ja_e(a, ja_lsr_i(7, 6, 3));
         ja_e(a, ja_and_1(7, 7));
         ja_cbnz(a, 7, "jc_jtq2_vq2d_prep_x");
+        ja_e(a, ja_lsr_i(7, 6, 6));
+        ja_e(a, ja_and_1(7, 7));
+        ja_cbnz(a, 7, "j2p_fast_ret");
+        ja_e(a, ja_lsr_i(7, 6, 7));
+        ja_e(a, ja_and_1(7, 7));
+        ja_cbnz(a, 7, "j2p_fast_ret");
         ja_e(a, ja_and_1(6, 6));               /* flags & 1 (D_imp) */
         ja_e(a, ja_add_i_lsl12(7, 1, 2));
         ja_e(a, ja_add_i(7, 7, 0x28));         /* w_ptr + 0x2028 */
@@ -9830,6 +9856,166 @@ static inline int jytronc_compile_prog(const Prog *pr, const char *out_path, cha
         ja_e(a, ja_add_i(31, 31, 160));
         ja_e(a, JA_RET);
 
+        /* ---- Fast no-op prep_x return for zero-entropy VQ4/IQ8 ---- */
+        ja_label(a, "j2p_fast_ret");
+        ja_e(a, JA_RET);
+
+        /* ---- JTQ4 fast zero-entropy 4-row tile kernel (18 B/32 weights = 4.500 bpw) ----
+         * x0=out, x1=w_ptr, x4=rows, x5=ti, x6=orig_x */
+        ja_label(a, "jc_jtq4_vq4_4tile");
+        ja_e(a, ja_sub_i(31, 31, 80));
+        ja_e(a, ja_stp_x(19, 20, 31, 0));
+        ja_e(a, ja_stp_x(21, 22, 31, 16));
+        ja_e(a, ja_stp_x(23, 24, 31, 32));
+        ja_e(a, ja_stp_x(25, 26, 31, 48));
+        ja_e(a, ja_stp_x(27, 30, 31, 64));
+        ja_e(a, ja_mov(19, 0));
+        ja_e(a, ja_add_i(20, 1, 0x28));
+        ja_e(a, ja_ldr_w_o(21, 1, 0x04));      /* cols */
+        ja_e(a, ja_ldr_w_o(22, 1, 0x0C));      /* cols_pad */
+        ja_e(a, ja_lsr_i(22, 22, 5));          /* nb = cols_pad / 32 */
+        ja_e(a, ja_lsl_i(23, 5, 2));           /* row = ti * 4 */
+        ja_e(a, ja_add_i(24, 23, 4));
+        ja_e(a, ja_cmp_r(24, 4));
+        ja_e(a, 0x9A84B318U);                  /* csel x24, x24, x4, lt */
+        ja_e(a, ja_mov(25, 6));                /* orig_x */
+        ja_e(a, ja_movz(26, 18, 0));
+        ja_e(a, ja_mul(26, 22, 26));           /* row_bytes = nb * 18 */
+        ja_label(a, "j4v_row");
+        ja_e(a, ja_cmp_r(23, 24)); ja_bcond(a, JA_GE, "j4v_done");
+        ja_e(a, ja_mul(9, 23, 26));
+        ja_e(a, ja_add_r(9, 20, 9));           /* rp = bp0 + row * row_bytes */
+        ja_e(a, ja_fmov_sw(0, 31));            /* acc = 0.0f */
+        ja_e(a, ja_movz(10, 0, 0));            /* b = 0 */
+        ja_label(a, "j4v_blk");
+        ja_e(a, ja_cmp_r(10, 22)); ja_bcond(a, JA_GE, "j4v_st");
+        ja_e(a, ja_movz(11, 18, 0));
+        ja_e(a, ja_mul(11, 10, 11));
+        ja_e(a, ja_add_r(11, 9, 11));          /* bp */
+        ja_e(a, ja_movz(13, 0, 0));
+        ja_e(a, ja_ldrh_s(12, 11, 13));        /* d_f16 */
+        ja_e(a, ja_fmov_sw(1, 12));
+        ja_e(a, ja_fcvts_h(1, 1));             /* s1 = d */
+        ja_e(a, ja_fmov_sw(2, 31));            /* s2 = bs = 0.0f */
+        ja_e(a, ja_lsl_i(14, 10, 5));          /* cbase = b * 32 */
+        ja_e(a, ja_movz(15, 0, 0));            /* i = 0 */
+        ja_label(a, "j4v_i");
+        ja_e(a, ja_cmp_i(15, 16)); ja_bcond(a, JA_GE, "j4v_bnxt");
+        ja_e(a, ja_add_i(13, 15, 2));
+        ja_e(a, ja_ldrb_r(12, 11, 13));        /* pv = bp[2 + i] */
+        ja_e(a, ja_add_r(13, 14, 15));         /* c0 = cbase + i */
+        ja_e(a, ja_cmp_r(13, 21)); ja_bcond(a, JA_GE, "j4v_hi");
+        ja_e(a, ja_movz(16, 15, 0));
+        ja_e(a, 0x8A100190U);                  /* and x16, x12, x16 (#0xf) */
+        ja_e(a, ja_sub_i(16, 16, 8));          /* q0 = (pv & 0xf) - 8 */
+        ja_e(a, ja_scvtf_sw(3, 16));
+        ja_e(a, ja_lsl_i(17, 13, 2));
+        ja_e(a, ja_ldr_s_r(4, 25, 17));
+        ja_e(a, ja_fmul_s(3, 3, 4));
+        ja_e(a, ja_fadd_s(2, 2, 3));
+        ja_label(a, "j4v_hi");
+        ja_e(a, ja_add_i(13, 13, 16));         /* c1 = cbase + 16 + i */
+        ja_e(a, ja_cmp_r(13, 21)); ja_bcond(a, JA_GE, "j4v_inxt");
+        ja_e(a, ja_lsr_i(16, 12, 4));          /* lsr x16, x12, #4 */
+        ja_e(a, ja_sub_i(16, 16, 8));          /* q1 = (pv >> 4) - 8 */
+        ja_e(a, ja_scvtf_sw(3, 16));
+        ja_e(a, ja_lsl_i(17, 13, 2));
+        ja_e(a, ja_ldr_s_r(4, 25, 17));
+        ja_e(a, ja_fmul_s(3, 3, 4));
+        ja_e(a, ja_fadd_s(2, 2, 3));
+        ja_label(a, "j4v_inxt");
+        ja_e(a, ja_add_i(15, 15, 1));
+        ja_b(a, "j4v_i");
+        ja_label(a, "j4v_bnxt");
+        ja_e(a, ja_fmul_s(2, 1, 2));
+        ja_e(a, ja_fadd_s(0, 0, 2));
+        ja_e(a, ja_add_i(10, 10, 1));
+        ja_b(a, "j4v_blk");
+        ja_label(a, "j4v_st");
+        ja_e(a, ja_lsl_i(13, 23, 2));
+        ja_e(a, ja_str_s_r(0, 19, 13));
+        ja_e(a, ja_add_i(23, 23, 1));
+        ja_b(a, "j4v_row");
+        ja_label(a, "j4v_done");
+        ja_e(a, ja_ldp_x(27, 30, 31, 64));
+        ja_e(a, ja_ldp_x(25, 26, 31, 48));
+        ja_e(a, ja_ldp_x(23, 24, 31, 32));
+        ja_e(a, ja_ldp_x(21, 22, 31, 16));
+        ja_e(a, ja_ldp_x(19, 20, 31, 0));
+        ja_e(a, ja_add_i(31, 31, 80));
+        ja_e(a, JA_RET);
+
+        /* ---- JTQ8 fast zero-entropy 4-row tile kernel (34 B/32 weights = 8.500 bpw) ----
+         * x0=out, x1=w_ptr, x4=rows, x5=ti, x6=orig_x */
+        ja_label(a, "jc_jtq8_iq8_4tile");
+        ja_e(a, ja_sub_i(31, 31, 80));
+        ja_e(a, ja_stp_x(19, 20, 31, 0));
+        ja_e(a, ja_stp_x(21, 22, 31, 16));
+        ja_e(a, ja_stp_x(23, 24, 31, 32));
+        ja_e(a, ja_stp_x(25, 26, 31, 48));
+        ja_e(a, ja_stp_x(27, 30, 31, 64));
+        ja_e(a, ja_mov(19, 0));
+        ja_e(a, ja_add_i(20, 1, 0x28));
+        ja_e(a, ja_ldr_w_o(21, 1, 0x04));      /* cols */
+        ja_e(a, ja_ldr_w_o(22, 1, 0x0C));      /* cols_pad */
+        ja_e(a, ja_lsr_i(22, 22, 5));          /* nb = cols_pad / 32 */
+        ja_e(a, ja_lsl_i(23, 5, 2));           /* row = ti * 4 */
+        ja_e(a, ja_add_i(24, 23, 4));
+        ja_e(a, ja_cmp_r(24, 4));
+        ja_e(a, 0x9A84B318U);                  /* csel x24, x24, x4, lt */
+        ja_e(a, ja_mov(25, 6));                /* orig_x */
+        ja_e(a, ja_movz(26, 34, 0));
+        ja_e(a, ja_mul(26, 22, 26));           /* row_bytes = nb * 34 */
+        ja_label(a, "j8v_row");
+        ja_e(a, ja_cmp_r(23, 24)); ja_bcond(a, JA_GE, "j8v_done");
+        ja_e(a, ja_mul(9, 23, 26));
+        ja_e(a, ja_add_r(9, 20, 9));           /* rp */
+        ja_e(a, ja_fmov_sw(0, 31));            /* acc = 0.0f */
+        ja_e(a, ja_movz(10, 0, 0));            /* b = 0 */
+        ja_label(a, "j8v_blk");
+        ja_e(a, ja_cmp_r(10, 22)); ja_bcond(a, JA_GE, "j8v_st");
+        ja_e(a, ja_movz(11, 34, 0));
+        ja_e(a, ja_mul(11, 10, 11));
+        ja_e(a, ja_add_r(11, 9, 11));          /* bp */
+        ja_e(a, ja_movz(13, 0, 0));
+        ja_e(a, ja_ldrh_s(12, 11, 13));        /* d_f16 */
+        ja_e(a, ja_fmov_sw(1, 12));
+        ja_e(a, ja_fcvts_h(1, 1));             /* s1 = d */
+        ja_e(a, ja_fmov_sw(2, 31));            /* s2 = bs = 0.0f */
+        ja_e(a, ja_lsl_i(14, 10, 5));          /* cbase = b * 32 */
+        ja_e(a, ja_movz(15, 0, 0));            /* i = 0 */
+        ja_label(a, "j8v_i");
+        ja_e(a, ja_cmp_i(15, 32)); ja_bcond(a, JA_GE, "j8v_bnxt");
+        ja_e(a, ja_add_r(13, 14, 15));         /* c0 = cbase + i */
+        ja_e(a, ja_cmp_r(13, 21)); ja_bcond(a, JA_GE, "j8v_bnxt");
+        ja_e(a, ja_add_i(16, 15, 2));
+        ja_e(a, ja_ldrsb_r(12, 11, 16));       /* q = (int8_t)bp[2 + i] */
+        ja_e(a, ja_scvtf_sw(3, 12));
+        ja_e(a, ja_lsl_i(17, 13, 2));
+        ja_e(a, ja_ldr_s_r(4, 25, 17));
+        ja_e(a, ja_fmul_s(3, 3, 4));
+        ja_e(a, ja_fadd_s(2, 2, 3));
+        ja_e(a, ja_add_i(15, 15, 1));
+        ja_b(a, "j8v_i");
+        ja_label(a, "j8v_bnxt");
+        ja_e(a, ja_fmul_s(2, 1, 2));
+        ja_e(a, ja_fadd_s(0, 0, 2));
+        ja_e(a, ja_add_i(10, 10, 1));
+        ja_b(a, "j8v_blk");
+        ja_label(a, "j8v_st");
+        ja_e(a, ja_lsl_i(13, 23, 2));
+        ja_e(a, ja_str_s_r(0, 19, 13));
+        ja_e(a, ja_add_i(23, 23, 1));
+        ja_b(a, "j8v_row");
+        ja_label(a, "j8v_done");
+        ja_e(a, ja_ldp_x(27, 30, 31, 64));
+        ja_e(a, ja_ldp_x(25, 26, 31, 48));
+        ja_e(a, ja_ldp_x(23, 24, 31, 32));
+        ja_e(a, ja_ldp_x(21, 22, 31, 16));
+        ja_e(a, ja_ldp_x(19, 20, 31, 0));
+        ja_e(a, ja_add_i(31, 31, 80));
+        ja_e(a, JA_RET);
+
         /* ---- JTQ2 4-row lockstep dual-bitstream tANS tile kernel ----
          * x0=out, x1=w_ptr, x2=act_i8, x3=xsc_ptr, x4=rows, x5=ti, x6=orig_x, x7=hwcap
          * Preserves x28 (global runtime ptr) and uses only caller-saved s0..s7! */
@@ -9838,6 +10024,12 @@ static inline int jytronc_compile_prog(const Prog *pr, const char *out_path, cha
         ja_e(a, ja_lsr_i(10, 9, 3));
         ja_e(a, ja_and_1(10, 10));
         ja_cbnz(a, 10, "jc_jtq2_vq2d_4tile");
+        ja_e(a, ja_lsr_i(10, 9, 6));
+        ja_e(a, ja_and_1(10, 10));
+        ja_cbnz(a, 10, "jc_jtq4_vq4_4tile");
+        ja_e(a, ja_lsr_i(10, 9, 7));
+        ja_e(a, ja_and_1(10, 10));
+        ja_cbnz(a, 10, "jc_jtq8_iq8_4tile");
         ja_e(a, ja_sub_i(31, 31, 192));
         ja_e(a, ja_stp_x(19, 20, 31, 0));
         ja_e(a, ja_stp_x(21, 22, 31, 16));

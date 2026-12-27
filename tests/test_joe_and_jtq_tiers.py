@@ -1,0 +1,455 @@
+"""Tests for JoE (lib/joe.jy), JTQ2/JTQ4/JTQ8/JTQ16 role protection, and device-aware auto-JTQ."""
+from __future__ import annotations
+
+import os
+import struct
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+JYTRON_BIN = str(ROOT / "native" / "jytron")
+JYTRONC_BIN = str(ROOT / "native" / "jytronc")
+GGUF2JTQ2_BIN = str(ROOT / "native" / "gguf2jtq2")
+
+GGML_TYPE_F32 = 0
+GGML_TYPE_F16 = 1
+GGML_TYPE_Q2_K = 10
+GGML_TYPE_JTQ2 = 100
+
+
+def _write_gguf_v3(path: Path, tensors: list[tuple[str, tuple[int, ...], int, bytes]]) -> None:
+    def _s(text: str) -> bytes:
+        b = text.encode("utf-8")
+        return struct.pack("<Q", len(b)) + b
+
+    buf = bytearray(struct.pack("<IIQQ", 0x46554747, 3, len(tensors), 1))
+    buf += _s("general.architecture") + struct.pack("<I", 8) + _s("olmoe")
+    align = 32
+    off = 0
+    payload = bytearray()
+    for name, dims, gtype, data in tensors:
+        pad = (align - (off % align)) % align
+        payload += b"\x00" * pad
+        off += pad
+        buf += _s(name) + struct.pack("<I", len(dims))
+        for d in dims:
+            buf += struct.pack("<Q", d)
+        buf += struct.pack("<IQ", gtype, off)
+        payload += data
+        off += len(data)
+    pad = (align - (len(buf) % align)) % align
+    buf += b"\x00" * pad
+    buf += payload
+    path.write_bytes(bytes(buf))
+
+
+def _read_gguf_tensor_types(path: Path) -> dict[str, int]:
+    data = path.read_bytes()
+    magic, ver, nt, nkv = struct.unpack_from("<IIQQ", data, 0)
+    assert magic == 0x46554747 and ver in (2, 3)
+    pos = 24
+    for _ in range(nkv):
+        kl = struct.unpack_from("<Q", data, pos)[0]
+        pos += 8 + kl
+        vt = struct.unpack_from("<I", data, pos)[0]
+        pos += 4
+        assert vt == 8  # string (matches fixture)
+        vl = struct.unpack_from("<Q", data, pos)[0]
+        pos += 8 + vl
+    out: dict[str, int] = {}
+    for _ in range(nt):
+        nl = struct.unpack_from("<Q", data, pos)[0]
+        pos += 8
+        name = data[pos : pos + nl].decode("utf-8")
+        pos += nl
+        nd = struct.unpack_from("<I", data, pos)[0]
+        pos += 4 + 8 * nd
+        gtype = struct.unpack_from("<I", data, pos)[0]
+        pos += 12
+        out[name] = gtype
+    return out
+
+
+def _make_q2k_bytes(rows: int, cols: int) -> bytes:
+    assert cols % 256 == 0
+    return (b"\x01\x00" + b"\x00" * 82) * (rows * (cols // 256))
+
+
+def _make_f32_bytes(n: int) -> bytes:
+    return struct.pack(f"<{n}f", *[((i % 17) - 8) * 0.01 for i in range(n)])
+
+
+class TestJoEAndJtqTiers(unittest.TestCase):
+    def test_joe_pure_jytron_vm_and_arm64_aot(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "joe_test.jy"
+            src.write_text(
+                (ROOT / "lib" / "joe.jy").read_text(encoding="utf-8")
+                + "\n"
+                + (ROOT / "selfhost" / "tests" / "test_joe.jy").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            fix = Path(td) / "experts.bin"
+            fix.write_bytes(bytes([10] * 16 + [20] * 16 + [30] * 16 + [40] * 16))
+
+            vm = subprocess.run([JYTRON_BIN, str(src), str(fix)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(vm.returncode, 0, vm.stdout + vm.stderr)
+            self.assertIn("JOE TEST ALL PASSED", vm.stdout)
+
+            elf = Path(td) / "joe_test.elf"
+            cc = subprocess.run([JYTRONC_BIN, str(src), "-o", str(elf)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(cc.returncode, 0, cc.stdout + cc.stderr)
+            self.assertTrue(elf.is_file() and elf.stat().st_size > 0)
+
+            emu = subprocess.run(
+                ["python3", str(ROOT / "tests" / "run_arm64_emu.py"), str(elf), str(fix)],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(emu.returncode, 0, emu.stdout + emu.stderr)
+            self.assertIn("JOE TEST ALL PASSED", emu.stdout)
+
+    def test_gguf2jtq2_router_protection_shared_floor_and_zero_q2k(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            in_gguf = Path(td) / "in_moe.gguf"
+            # Router deliberately stored as Q2_K to verify it gets promoted to JTQ16/F16!
+            _write_gguf_v3(
+                in_gguf,
+                [
+                    ("blk.0.attn_norm.weight", (256,), GGML_TYPE_F32, _make_f32_bytes(256)),
+                    ("blk.0.ffn_gate_inp.weight", (256, 8), GGML_TYPE_Q2_K, _make_q2k_bytes(8, 256)),
+                    ("blk.0.ffn_gate_shexp.weight", (256, 16), GGML_TYPE_F32, _make_f32_bytes(16 * 256)),
+                    ("blk.0.ffn_gate_exps.weight", (256, 16), GGML_TYPE_Q2_K, _make_q2k_bytes(16, 256)),
+                    ("blk.0.attn_q.weight", (256, 16), GGML_TYPE_F32, _make_f32_bytes(16 * 256)),
+                ],
+            )
+            for tier, expect_dense in [
+                ("JTQ2", GGML_TYPE_JTQ2),
+                ("JTQ4", GGML_TYPE_JTQ2),
+                ("JTQ8", GGML_TYPE_JTQ2),
+                ("JTQ16", GGML_TYPE_F16),
+            ]:
+                out_gguf = Path(td) / f"out_{tier}.gguf"
+                res = subprocess.run(
+                    [GGUF2JTQ2_BIN, str(in_gguf), str(out_gguf), "--preset", tier, "--threads", "2"],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                types = _read_gguf_tensor_types(out_gguf)
+                # ZERO Q2_K tensors may survive conversion in ANY tier!
+                self.assertNotIn(GGML_TYPE_Q2_K, types.values(), f"{tier} leaked Q2_K: {types}")
+                # Norm stays F32
+                self.assertEqual(types["blk.0.attn_norm.weight"], GGML_TYPE_F32)
+                # Router MUST be promoted to F16 (JTQ16), NEVER quantized down!
+                self.assertEqual(types["blk.0.ffn_gate_inp.weight"], GGML_TYPE_F16)
+                # Dense & routed expert match target tier
+                self.assertEqual(types["blk.0.ffn_gate_exps.weight"], expect_dense)
+                self.assertEqual(types["blk.0.attn_q.weight"], expect_dense)
+                # Shared expert is upgraded to JTQ8 (JTQ2 container) or F16 (for JTQ16)
+                self.assertEqual(types["blk.0.ffn_gate_shexp.weight"], expect_dense)
+                self.assertIn("protected routers=1", res.stdout)
+
+    def test_device_aware_jtq_plan_and_no_user_facing_q2k(self) -> None:
+        models = subprocess.run([JYTRON_BIN, "models"], capture_output=True, text=True, timeout=15)
+        self.assertEqual(models.returncode, 0, models.stderr)
+        self.assertNotIn("Q2_K", models.stdout)
+        self.assertIn("joe", models.stdout)
+
+        # Tight/constrained device -> auto-selects JTQ2
+        tight = subprocess.run(
+            [JYTRON_BIN, "jtq-plan", "qwen:3b", "--ram-mb", "1500"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(tight.returncode, 0, tight.stdout + tight.stderr)
+        self.assertIn("SELECTED=JTQ2", tight.stdout)
+        self.assertIn("constrained device", tight.stderr)
+
+        # Roomy device -> lists multiple options and picks JTQ4 by default
+        roomy = subprocess.run(
+            [JYTRON_BIN, "jtq-plan", "qwen:1.5b", "--ram-mb", "8000"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(roomy.returncode, 0, roomy.stdout + roomy.stderr)
+        self.assertIn("SELECTED=JTQ4", roomy.stdout)
+        for t in ("JTQ2", "JTQ4", "JTQ8", "JTQ16"):
+            self.assertIn(t, roomy.stderr)
+
+        # Sparse JoE streaming -> fits within phone-class 4 GB RAM
+        joe_plan = subprocess.run(
+            [JYTRON_BIN, "jtq-plan", "joe", "--ram-mb", "4000"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(joe_plan.returncode, 0, joe_plan.stdout + joe_plan.stderr)
+        self.assertIn("SPARSE_JOE=1", joe_plan.stdout)
+        self.assertIn("JTQ2", joe_plan.stderr)
+
+    def test_edge_boost_and_gptq_tans(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            in_gguf = Path(td) / "six_layer.gguf"
+            tensors = []
+            for l in range(6):
+                tensors.append((f"blk.{l}.attn_q.weight", (256, 16), GGML_TYPE_F32, _make_f32_bytes(16 * 256)))
+            _write_gguf_v3(in_gguf, tensors)
+            out_eb = Path(td) / "six_eb.gguf"
+            res = subprocess.run(
+                [GGUF2JTQ2_BIN, str(in_gguf), str(out_eb), "--preset", "JTQ2", "--edge-boost", "--threads", "2"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("edge_boost=4", res.stdout)
+            self.assertIn("[edge-boost]", res.stdout)
+
+            out_gptq = Path(td) / "six_gptq.gguf"
+            rg = subprocess.run(
+                [GGUF2JTQ2_BIN, str(in_gguf), str(out_gptq), "--preset", "JTQ4", "--gptq", "--threads", "2"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(rg.returncode, 0, rg.stdout + rg.stderr)
+            self.assertEqual(_read_gguf_tensor_types(out_gptq)["blk.0.attn_q.weight"], GGML_TYPE_JTQ2)
+
+    def test_selfhost_models_and_gguf2jtq2_router_guard(self) -> None:
+        models_txt = (ROOT / "selfhost" / "models.jy").read_text(encoding="utf-8")
+        for forbidden in ("Q2_K", "Q4_K", "Q8_K", "Q16_K", "Q4_0", "Q5_K_M", "IQ4_NL", "olmoe"):
+            self.assertNotIn(forbidden, models_txt, f"selfhost/models.jy still contains {forbidden}")
+        tm = subprocess.run(
+            [JYTRON_BIN, str(ROOT / "selfhost" / "tests" / "test_models.jy")],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(tm.returncode, 0, tm.stdout + tm.stderr)
+        self.assertIn("TEST MODELS ALL PASSED", tm.stdout)
+
+        with tempfile.TemporaryDirectory() as td:
+            in_gguf = Path(td) / "in_sh.gguf"
+            out_gguf = Path(td) / "out_sh.gguf"
+            _write_gguf_v3(
+                in_gguf,
+                [
+                    ("blk.0.attn_norm.weight", (256,), GGML_TYPE_F32, _make_f32_bytes(256)),
+                    ("blk.0.ffn_gate_inp.weight", (256, 8), GGML_TYPE_F32, _make_f32_bytes(8 * 256)),
+                    ("blk.0.ffn_gate_exps.weight", (256, 16), GGML_TYPE_F32, _make_f32_bytes(16 * 256)),
+                ],
+            )
+            sh = subprocess.run(
+                [
+                    JYTRON_BIN,
+                    str(ROOT / "selfhost" / "jquant" / "gguf2jtq2.jy"),
+                    str(in_gguf),
+                    str(out_gguf),
+                    "--preset",
+                    "JTQ2",
+                    "--edge-boost",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(sh.returncode, 0, sh.stdout + sh.stderr)
+            types = _read_gguf_tensor_types(out_gguf)
+            self.assertEqual(types["blk.0.attn_norm.weight"], GGML_TYPE_F32)
+            # Router MUST stay F32 (never quantized by selfhost gguf2jtq2.jy either!)
+            self.assertEqual(types["blk.0.ffn_gate_inp.weight"], GGML_TYPE_F32)
+            self.assertEqual(types["blk.0.ffn_gate_exps.weight"], GGML_TYPE_JTQ2)
+
+    def test_pull_local_single_step_jtq(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "demo.gguf"
+            _write_gguf_v3(
+                src,
+                [
+                    ("blk.0.ffn_gate_inp.weight", (256, 8), GGML_TYPE_Q2_K, _make_q2k_bytes(8, 256)),
+                    ("blk.0.attn_q.weight", (256, 16), GGML_TYPE_Q2_K, _make_q2k_bytes(16, 256)),
+                ],
+            )
+            res = subprocess.run(
+                [JYTRON_BIN, "pull", str(src), "--jtq", "JTQ2"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            out_path = Path(res.stdout.strip().splitlines()[-1])
+            self.assertTrue(out_path.name.endswith(".JTQ2.jtq.gguf"))
+            self.assertTrue(out_path.is_file())
+            types = _read_gguf_tensor_types(out_path)
+            self.assertNotIn(GGML_TYPE_Q2_K, types.values())
+            self.assertEqual(types["blk.0.ffn_gate_inp.weight"], GGML_TYPE_F16)
+
+    def test_vq4_iq8_vm_and_arm64_aot_parity_odd_rows(self) -> None:
+        """Verify JTQ4 (VQ4) & JTQ8 (IQ8) emit fast flags (64/128) and match exactly between VM & ARM64 AOT."""
+        with tempfile.TemporaryDirectory() as td:
+            in_gguf = Path(td) / "odd_rows.gguf"
+            rows, cols = 13, 256  # non-multiple-of-4 rows!
+            _write_gguf_v3(
+                in_gguf,
+                [("w.weight", (cols, rows), GGML_TYPE_F32, _make_f32_bytes(rows * cols))],
+            )
+            for tier, expect_flag in (("JTQ4", 64), ("JTQ8", 128)):
+                out_gguf = Path(td) / f"odd_{tier}.gguf"
+                res = subprocess.run(
+                    [GGUF2JTQ2_BIN, str(in_gguf), str(out_gguf), "--preset", tier, "--threads", "1"],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                raw = out_gguf.read_bytes()
+                # Locate aligned data start (single tensor, KV has 1 string, align=32)
+                magic, ver, nt, nkv = struct.unpack_from("<IIQQ", raw, 0)
+                self.assertEqual((magic, ver, nt, nkv), (0x46554747, 3, 1, 1))
+                pos = 24
+                kl = struct.unpack_from("<Q", raw, pos)[0]; pos += 8 + kl + 4
+                vl = struct.unpack_from("<Q", raw, pos)[0]; pos += 8 + vl
+                nl = struct.unpack_from("<Q", raw, pos)[0]; pos += 8 + nl
+                nd = struct.unpack_from("<I", raw, pos)[0]; pos += 4 + 8 * nd + 12
+                data_start = (pos + 31) & ~31
+                flag = struct.unpack_from("<I", raw, data_start + 0x10)[0]
+                self.assertEqual(flag, expect_flag, f"{tier}: expected flag {expect_flag}, got {flag}")
+
+                prog = Path(td) / f"mv_{tier}.jy"
+                prog.write_text(
+                    f"""
+pack8 pbuf[512]
+array mm[4]
+f32 x[{cols}]
+f32 out[{rows}]
+fn main_mv()
+  pl = argv(pbuf, 1)
+  sz = file_mmap_open(pbuf, mm, pl)
+  if sz < 0
+    return 1
+  end
+  i = 0
+  while i < {cols}
+    x[i] = float((i % 13) - 6) * 0.1
+    i = i + 1
+  end
+  rc = jtq2_matvec_mmap(out, mm, x, {data_start}, {rows}, {cols}, 1)
+  if rc != {rows}
+    return 2
+  end
+  i = 0
+  while i < {rows}
+    print(out[i])
+    i = i + 1
+  end
+  file_mmap_close(mm)
+  return 0
+end
+m_rc = main_mv()
+""",
+                    encoding="utf-8",
+                )
+                vm = subprocess.run([JYTRON_BIN, str(prog), str(out_gguf)], capture_output=True, text=True, timeout=30)
+                self.assertEqual(vm.returncode, 0, vm.stdout + vm.stderr)
+                vm_vals = [float(ln) for ln in vm.stdout.strip().splitlines()]
+                self.assertEqual(len(vm_vals), rows)
+
+                elf = Path(td) / f"mv_{tier}.elf"
+                cc = subprocess.run([JYTRONC_BIN, str(prog), "-o", str(elf)], capture_output=True, text=True, timeout=30)
+                self.assertEqual(cc.returncode, 0, cc.stdout + cc.stderr)
+                emu = subprocess.run(
+                    ["python3", str(ROOT / "tests" / "run_arm64_emu.py"), str(elf), str(out_gguf)],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(emu.returncode, 0, emu.stdout + emu.stderr)
+                emu_vals = [float(ln) for ln in emu.stdout.strip().splitlines()]
+                self.assertEqual(len(emu_vals), rows)
+                max_err = max(abs(a - b) for a, b in zip(vm_vals, emu_vals))
+                self.assertLess(max_err, 1e-4, f"{tier} VM vs ARM64 AOT drift: {max_err}")
+
+    def test_jtq_mirror_publish_build_and_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "tiny.gguf"
+            mdir = Path(td) / "mirror"
+            _write_gguf_v3(
+                src,
+                [
+                    ("blk.0.ffn_gate_inp.weight", (256, 8), GGML_TYPE_Q2_K, _make_q2k_bytes(8, 256)),
+                    ("blk.0.attn_q.weight", (256, 16), GGML_TYPE_F32, _make_f32_bytes(16 * 256)),
+                ],
+            )
+            res = subprocess.run(
+                [
+                    "python3",
+                    str(ROOT / "tools" / "jtq_mirror_publish.py"),
+                    "build",
+                    "--in",
+                    str(src),
+                    "--out",
+                    str(mdir),
+                    "--tiers",
+                    "JTQ2,JTQ4,JTQ8,JTQ16",
+                    "--threads",
+                    "1",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            import json
+            mf = json.loads((mdir / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(mf["format"], "jtq-mirror-v1")
+            for t in ("JTQ2", "JTQ4", "JTQ8", "JTQ16"):
+                fn = f"tiny.{t}.jtq.gguf"
+                self.assertIn(fn, mf["files"])
+                self.assertTrue((mdir / fn).is_file())
+                types = _read_gguf_tensor_types(mdir / fn)
+                self.assertNotIn(GGML_TYPE_Q2_K, types.values())
+                self.assertEqual(types["blk.0.ffn_gate_inp.weight"], GGML_TYPE_F16)
+
+    def test_transformer_stream_joe_integration_compiles(self) -> None:
+        """Verify lib/transformer_stream.jy with integrated JoE parses & compiles to ARM64 ELF64."""
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "ts_joe_check.jy"
+            src.write_text(
+                (ROOT / "lib" / "transformer_stream.jy").read_text(encoding="utf-8")
+                + """
+fn joe_int_main()
+  ts_joe_reset()
+  ts_joe_load[0] = 5
+  ts_joe_load[1] = 5
+  ts_joe_load[2] = 5
+  ts_joe_load[3] = 5
+  h = ts_joe_health_pm(4)
+  if h != 1000
+    print("FAIL health")
+    return 1
+  end
+  print("TS JOE OK")
+  return 0
+end
+jrc = joe_int_main()
+""",
+                encoding="utf-8",
+            )
+            vm = subprocess.run([JYTRON_BIN, str(src)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(vm.returncode, 0, vm.stdout + vm.stderr)
+            self.assertIn("TS JOE OK", vm.stdout)
+            elf = Path(td) / "ts_joe_check.elf"
+            cc = subprocess.run([JYTRONC_BIN, str(src), "-o", str(elf)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(cc.returncode, 0, cc.stdout + cc.stderr)
+            self.assertTrue(elf.is_file() and elf.stat().st_size > 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
