@@ -37,7 +37,7 @@ def find_cc() -> str | None:
 def build_native(build_lib_pkg: Path | None = None) -> Path:
     if os.name == "nt":
         raise SystemExit(
-            "jytron 2.4.2 requires a POSIX C11 toolchain (Linux, macOS, Termux, or WSL). "
+            "jytron 2.5.0 requires a POSIX C11 toolchain (Linux, macOS, Termux, or WSL). "
             "Native Windows support is not yet implemented."
         )
     cc = find_cc()
