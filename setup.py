@@ -37,13 +37,13 @@ def find_cc() -> str | None:
 def build_native(build_lib_pkg: Path | None = None) -> Path:
     if os.name == "nt":
         raise SystemExit(
-            "jytron 2.6.1 requires a POSIX C11 toolchain (Linux, macOS, Termux, or WSL). "
+            "jytron 2.7.0 requires a POSIX C11 toolchain (Linux, macOS, Termux, or WSL). "
             "Native Windows support is not yet implemented."
         )
     cc = find_cc()
     if not cc:
         raise SystemExit(
-            "jytron 2.6.1 requires a C11 compiler (cc/gcc/clang) to build the standalone runtime.\n"
+            "jytron 2.7.0 requires a C11 compiler (cc/gcc/clang) to build the standalone runtime.\n"
             "  Termux:        pkg install clang\n"
             "  Debian/Ubuntu: sudo apt install gcc libc6-dev\n"
             "  macOS:         xcode-select --install\n"
@@ -58,6 +58,7 @@ def build_native(build_lib_pkg: Path | None = None) -> Path:
     out_exe = dst_bin_dir / "jytron"
     dispatch_exe = dst_bin_dir / "jytronc"
     streaming_exe = dst_bin_dir / "jytron-jyt"
+    gguf2jtq2_exe = dst_bin_dir / "gguf2jtq2"
     commands = [
         [
             cc, "-O2", "-std=c11", "-Wall", "-Wextra", "-Wshadow",
@@ -73,8 +74,14 @@ def build_native(build_lib_pkg: Path | None = None) -> Path:
             "-Wno-unused-function", "-I", str(ROOT / "native"), "-o",
             str(streaming_exe), str(ROOT / "jytron" / "jytron_jyt.c"),
         ],
+        [
+            cc, "-O3", "-std=gnu99", "-Wall", "-Wextra",
+            "-Wno-unused-function", "-pthread", "-o",
+            str(gguf2jtq2_exe), str(ROOT / "native" / "jquant" / "gguf2jtq2.c"),
+            "-lm", "-pthread",
+        ],
     ]
-    for cmd, exe in zip(commands, (out_exe, dispatch_exe, streaming_exe)):
+    for cmd, exe in zip(commands, (out_exe, dispatch_exe, streaming_exe, gguf2jtq2_exe)):
         print("jytron: building standalone native C11 binary:", " ".join(cmd), file=sys.stderr)
         res = subprocess.run(cmd, cwd=str(ROOT))
         if res.returncode != 0:

@@ -470,6 +470,110 @@ jrc = joe_int_main()
             self.assertEqual(cc.returncode, 0, cc.stdout + cc.stderr)
             self.assertTrue(elf.is_file() and elf.stat().st_size > 0)
 
+    def test_virtual_jtq_pull_interactive_and_mirror(self) -> None:
+        """Virtual *-JTQ.gguf URL plans by RAM, prompts all 4 JTQ tiers, and pulls cleanly from mirror."""
+        spec_7b = "hf://bartowski/Qwen2.5-7B-Instruct-GGUF/Qwen2.5-7B-Instruct-JTQ.gguf"
+        weak = subprocess.run(
+            [JYTRON_BIN, "jtq-plan", spec_7b, "--ram-mb", "3500"],
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(weak.returncode, 0, weak.stdout + weak.stderr)
+        self.assertIn("PARAMS_M=7000", weak.stdout)
+        self.assertIn("SELECTED=JTQ2", weak.stdout)
+        for bad in ("Q2_K", "Q4_K", "Q4_0", "Q8_0", "IQ4_NL"):
+            self.assertNotIn(bad, weak.stdout + weak.stderr)
+
+        strong = subprocess.run(
+            [JYTRON_BIN, "jtq-plan", spec_7b, "--ram-mb", "12000"],
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(strong.returncode, 0, strong.stdout + strong.stderr)
+        self.assertIn("PARAMS_M=7000", strong.stdout)
+        self.assertIn("SELECTED=JTQ4", strong.stdout)
+        self.assertIn("[recommended]", strong.stderr)
+        for bad in ("Q2_K", "Q4_K", "Q4_0", "Q8_0", "IQ4_NL"):
+            self.assertNotIn(bad, strong.stdout + strong.stderr)
+
+        # End-to-end interactive PTY prompt + live local JTQ mirror HTTP serve
+        import os, pty, select, socket, time
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "tiny.gguf"
+            mdir = Path(td) / "mirror"
+            cache = Path(td) / "cache"
+            _write_gguf_v3(
+                src,
+                [
+                    ("blk.0.ffn_gate_inp.weight", (256, 8), GGML_TYPE_Q8_0, _make_q8_0_bytes(8, 256)),
+                    ("blk.0.attn_q.weight", (256, 16), GGML_TYPE_F32, _make_f32_bytes(16 * 256)),
+                ],
+            )
+            bld = subprocess.run(
+                [
+                    sys.executable, str(ROOT / "tools" / "jtq_mirror_publish.py"),
+                    "build", "--in", str(src), "--out", str(mdir),
+                    "--tiers", "JTQ2,JTQ4,JTQ8,JTQ16", "--threads", "1",
+                ],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(bld.returncode, 0, bld.stdout + bld.stderr)
+            with socket.socket() as s:
+                s.bind(("127.0.0.1", 0))
+                port = s.getsockname()[1]
+            srv = subprocess.Popen(
+                [
+                    sys.executable, str(ROOT / "tools" / "jtq_mirror_publish.py"),
+                    "serve", "--dir", str(mdir), "--host", "127.0.0.1", "--port", str(port), "--quiet",
+                ],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            try:
+                for _ in range(30):
+                    try:
+                        with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                            break
+                    except OSError:
+                        time.sleep(0.05)
+                env = dict(os.environ)
+                env["JYTRON_MODEL_DIR"] = str(cache)
+                env["JYTRON_JTQ_MIRROR"] = f"http://127.0.0.1:{port}"
+                master, slave = pty.openpty()
+                proc = subprocess.Popen(
+                    [JYTRON_BIN, "pull", "hf://example/repo/tiny-JTQ.gguf"],
+                    stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True,
+                )
+                os.close(slave)
+                out_buf = bytearray()
+                sent = False
+                deadline = time.time() + 20
+                while time.time() < deadline:
+                    r, _, _ = select.select([master], [], [], 0.1)
+                    if r:
+                        try:
+                            chunk = os.read(master, 4096)
+                        except OSError:
+                            break
+                        if not chunk:
+                            break
+                        out_buf += chunk
+                        if not sent and b"Select JTQ tier" in out_buf:
+                            os.write(master, b"JTQ2\n")
+                            sent = True
+                    elif proc.poll() is not None:
+                        break
+                os.close(master)
+                rc = proc.wait(timeout=10)
+                text = out_buf.decode("utf-8", errors="replace")
+                self.assertEqual(rc, 0, text)
+                self.assertTrue(sent, f"did not prompt user for JTQ tier:\n{text}")
+                for t in ("JTQ2", "JTQ4", "JTQ8", "JTQ16", "[recommended]"):
+                    self.assertIn(t, text)
+                for bad in ("Q2_K", "Q4_K", "Q4_0", "Q8_0", "IQ4_NL"):
+                    self.assertNotIn(bad, text)
+                self.assertTrue((cache / "tiny.JTQ2.jtq.gguf").is_file())
+            finally:
+                srv.terminate()
+                srv.wait(timeout=5)
+
 
 if __name__ == "__main__":
     unittest.main()
