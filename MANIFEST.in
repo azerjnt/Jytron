@@ -10,6 +10,7 @@ include native/jytron_models.h
 include native/jy_iq3_tables.h
 include native/jyasm.h
 include native/sha256.h
+include native/sha256_x86.h
 include native/jquant/Makefile
 include native/jquant/README.md
 include native/jquant/jquant.h

@@ -45,8 +45,9 @@
 #endif
 
 #include "sha256.h"
+#include "sha256_x86.h"
 
-#define JYTRON_VERSION "2.4.1"
+#define JYTRON_VERSION "2.4.2"
 
 static int g_prog_argc = 0;
 static int g_cpu_spin_budget = 64;
@@ -3258,8 +3259,7 @@ static void vm_run_from(VM *vm, size_t start_pc) {
                         memset(&ctx, 0, sizeof(ctx));
                         for (int i = 0; i < 8; i++)
                             ctx.state[i] = read_u32_le((const uint8_t *)state->data + i * 4);
-                        for (int64_t bi = 0; bi < count; bi++)
-                            jy_sha256_transform(&ctx, (const uint8_t *)block->data + bi * 64);
+                        jy_sha256_transform_batch(&ctx, (const uint8_t *)block->data, (size_t)count);
                         for (int i = 0; i < 8; i++)
                             write_u32_le((uint8_t *)state->data + i * 4, ctx.state[i]);
                         vm_push(vm, val_int(0));

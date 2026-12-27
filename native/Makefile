@@ -9,7 +9,7 @@ SHAREDIR ?= $(PREFIX)/share/jytron
 
 all: jytron jytronc jytron-jyt
 
-jytron: jytron.c jytronc.h jyasm.h sha256.h jytron_models.h
+jytron: jytron.c jytronc.h jyasm.h sha256.h sha256_x86.h jytron_models.h
 	$(CC) $(CFLAGS) -o $@ jytron.c $(LDFLAGS)
 
 # jytronc is the unified frontend, not a symlink to the legacy .jy compiler.
