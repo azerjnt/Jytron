@@ -20,6 +20,10 @@
 #   61=READ_FILE (path_off,path_len,dst_off,max_n),
 #   62=WRITE_FILE (path_off,path_len,src_off,n),
 #   63=SUM_I64 (heap_base,n), 64=DOT_I64 (a_base,b_base,n)
+#   65=INT_GT, 66=INT_LE, 67=INT_GE, 68=INT_NE,
+#   69=F64_GT, 70=F64_LE, 71=F64_GE, 72=F64_NE,
+#   73=DOT_I8 (a_off,b_off,n), 74=DOT_I8_MT (a_off,b_off,n,threads),
+#   75=DOT_I8_MT_REP (a_off,b_off,n,threads,reps)
 #   String/file offsets address vm_mem.  File errors return -1; invalid
 #   bytecode offsets/lengths trap with status 2.  SUM_I64/DOT_I64 are the
 #   integer counterparts of the native sum/dot builtins (no implicit f64 tag).
@@ -347,6 +351,117 @@ end
 # Execute opcodes 51..64 outside the main dispatch loop.  Keeping the ABI in
 # one function makes the stack order explicit and avoids changing the existing
 # numeric/memory opcode behavior.
+# Integer and IEEE-754 comparisons use the same operand order as the other
+# binary opcodes: the right operand is popped first.  Keeping these operations
+# in the standard dispatcher makes the opcode ABI explicit and testable.
+fn vm_std_cmp_int(op)
+  b = vm_pop()
+  a = vm_pop()
+  if vm_meta[5] != 0
+    return 2
+  end
+  if op == 65
+    if a > b
+      vm_push(1)
+    else
+      vm_push(0)
+    end
+  elif op == 66
+    if a <= b
+      vm_push(1)
+    else
+      vm_push(0)
+    end
+  elif op == 67
+    if a >= b
+      vm_push(1)
+    else
+      vm_push(0)
+    end
+  else
+    if a != b
+      vm_push(1)
+    else
+      vm_push(0)
+    end
+  end
+  return 0
+end
+
+fn vm_std_cmp_f64(op)
+  b = vm_pop()
+  a = vm_pop()
+  if vm_meta[5] != 0
+    return 2
+  end
+  fa = bits_f64(a)
+  fb = bits_f64(b)
+  if op == 69
+    if fa > fb
+      vm_push(1)
+    else
+      vm_push(0)
+    end
+  elif op == 70
+    if fa <= fb
+      vm_push(1)
+    else
+      vm_push(0)
+    end
+  elif op == 71
+    if fa >= fb
+      vm_push(1)
+    else
+      vm_push(0)
+    end
+  else
+    if fa != fb
+      vm_push(1)
+    else
+      vm_push(0)
+    end
+  end
+  return 0
+end
+
+# Execute the memory dot family.  The bytecode-visible memory is a pack8
+# buffer, so the language's dot builtins provide the same signed-int8 semantics
+# as native/jytron.c.  In an AOT build those builtins lower to the ARM64 kernel;
+# in the source VM they use the native VM kernel.  No Python or runtime C
+# compiler is involved in either path.
+fn vm_std_dot_exec(op)
+  reps = 0
+  nt = 1
+  if op == 75
+    reps = vm_pop()
+  end
+  if op >= 74
+    nt = vm_pop()
+  end
+  n = vm_pop()
+  b = vm_pop()
+  a = vm_pop()
+  if vm_meta[5] != 0
+    return 2
+  end
+  if vm_std_range(a, n, 16384) == 0
+    vm_meta[5] = 2
+    return 2
+  end
+  if vm_std_range(b, n, 16384) == 0
+    vm_meta[5] = 2
+    return 2
+  end
+  if op == 73
+    vm_push(dot_i8(vm_mem, vm_mem, a, b, n))
+  elif op == 74
+    vm_push(dot_i8_mt(vm_mem, vm_mem, a, b, n, nt))
+  else
+    vm_push(dot_i8_mt_rep(vm_mem, vm_mem, a, b, n, nt, reps))
+  end
+  return 0
+end
+
 fn vm_std_exec(op)
   if op == 51
     n = vm_pop()
@@ -590,6 +705,17 @@ fn vm_std_exec(op)
     end
     vm_push(vm_std_dot_i64(a, b, n))
     return 0
+  end
+  if op >= 65
+    if op <= 68
+      return vm_std_cmp_int(op)
+    end
+    if op <= 72
+      return vm_std_cmp_f64(op)
+    end
+    if op <= 75
+      return vm_std_dot_exec(op)
+    end
   end
   vm_meta[5] = 3
   return 3

@@ -10,6 +10,7 @@ import tempfile
 import unittest
 
 from tests.run_arm64_emu import LinuxAArch64Emu
+from tests.jy_test_utils import transformer_stream_source
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 JYTRON = os.path.join(ROOT, "native", "jytron")
@@ -279,8 +280,7 @@ print(mm_free(m))
             gp = os.path.join(td, "iq3.gguf")
             with open(gp, "wb") as f:
                 f.write(gguf_bytes)
-            with open(os.path.join(ROOT, "lib", "transformer_stream.jy")) as f:
-                lib_src = f.read()
+            lib_src = transformer_stream_source(ROOT)
             src = (
                 lib_src
                 + f"""
@@ -316,8 +316,7 @@ tmp = ts_close()
             gp = os.path.join(td, "long.gguf")
             with open(gp, "wb") as f:
                 f.write(gguf_bytes)
-            with open(os.path.join(ROOT, "lib", "transformer_stream.jy")) as f:
-                lib_src = f.read()
+            lib_src = transformer_stream_source(ROOT)
             src = (
                 lib_src
                 + f"""
@@ -376,8 +375,7 @@ tmp = ts_close()
             gp = os.path.join(td, "chat.gguf")
             with open(gp, "wb") as f:
                 f.write(gguf_bytes)
-            with open(os.path.join(ROOT, "lib", "transformer_stream.jy")) as f:
-                lib_src = f.read()
+            lib_src = transformer_stream_source(ROOT)
             src = (
                 lib_src
                 + f"""
@@ -482,8 +480,7 @@ tmp = ts_close()
             gp = os.path.join(td, "punct_chat.gguf")
             with open(gp, "wb") as f:
                 f.write(gguf_bytes)
-            with open(os.path.join(ROOT, "lib", "transformer_stream.jy")) as f:
-                lib_src = f.read()
+            lib_src = transformer_stream_source(ROOT)
             src = (
                 lib_src
                 + f"""
@@ -738,8 +735,7 @@ tmp = ts_close()
             gp = os.path.join(td, "olmoe_qkn.gguf")
             with open(gp, "wb") as f:
                 f.write(buf)
-            with open(os.path.join(ROOT, "lib", "transformer_stream.jy")) as f:
-                lib_src = f.read()
+            lib_src = transformer_stream_source(ROOT)
             src = (
                 lib_src
                 + f"""

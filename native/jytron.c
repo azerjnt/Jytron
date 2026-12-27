@@ -47,10 +47,11 @@
 #include "sha256.h"
 #include "sha256_x86.h"
 
-#define JYTRON_VERSION "2.4.2"
+#define JYTRON_VERSION "2.6.0"
 
 static int g_prog_argc = 0;
 static int g_cpu_spin_budget = 64;
+#define JY_CALL_SHA256_ALIAS 0x40
 
 static int64_t jy_detect_cpu_caps(void) {
     int64_t caps = 0;
@@ -336,7 +337,6 @@ static int jy_ttype_info(int ttype, int *blk_n, int *blk_b) {
         case 6:  *blk_n = 32;  *blk_b = 22;  return 1; /* Q5_0 */
         case 7:  *blk_n = 32;  *blk_b = 24;  return 1; /* Q5_1 */
         case 8:  *blk_n = 32;  *blk_b = 34;  return 1; /* Q8_0 */
-        case 10: *blk_n = 256; *blk_b = 84;  return 1; /* Q2_K */
         case 11: *blk_n = 256; *blk_b = 110; return 1; /* Q3_K */
         case 12: *blk_n = 256; *blk_b = 144; return 1; /* Q4_K */
         case 13: *blk_n = 256; *blk_b = 176; return 1; /* Q5_K */
@@ -404,24 +404,6 @@ static void jy_dequant_blk_f32(int ttype, const uint8_t *bp, float *wb) {
             uint8_t bv = bp[2 + j];
             wb[j]      = d * (float)kv_iq4nl[bv & 15U];
             wb[j + 16] = d * (float)kv_iq4nl[bv >> 4];
-        }
-    } else if (ttype == 10) { /* Q2_K */
-        const uint8_t *scales = bp;
-        const uint8_t *qs = bp + 16;
-        float d = jy_f16_to_f32((uint16_t)bp[80] | ((uint16_t)bp[81] << 8));
-        float dmin = jy_f16_to_f32((uint16_t)bp[82] | ((uint16_t)bp[83] << 8));
-        int is = 0, wo = 0;
-        for (int n = 0; n < 2; n++) {
-            const uint8_t *qp = qs + n * 32;
-            for (int shift = 0; shift < 8; shift += 2) {
-                uint8_t sc = scales[is++];
-                float dl = d * (float)(sc & 15U), ml = dmin * (float)(sc >> 4);
-                for (int l = 0; l < 16; l++) wb[wo + l] = dl * (float)((qp[l] >> shift) & 3U) - ml;
-                sc = scales[is++];
-                dl = d * (float)(sc & 15U); ml = dmin * (float)(sc >> 4);
-                for (int l = 0; l < 16; l++) wb[wo + 16 + l] = dl * (float)((qp[16 + l] >> shift) & 3U) - ml;
-                wo += 32;
-            }
         }
     } else if (ttype == 11) { /* Q3_K */
         const uint8_t *hm = bp;
@@ -994,7 +976,6 @@ static const TrSpec TR_EXPRS[] = {
     {"q5_0_matvec_mmap", 0, 3, 4},
     {"q6_k_matvec_mmap", 0, 3, 4},
     {"q4_0_matvec_mmap", 0, 3, 4},
-    {"q2_k_matvec_mmap", 0, 3, 4},
     {"q3_k_matvec_mmap", 0, 3, 4},
     {"iq4_xs_matvec_mmap", 0, 3, 4},
     {"iq4_nl_matvec_mmap", 0, 3, 4},
@@ -1217,6 +1198,12 @@ typedef struct {
     char *s1;
     char **names;
     size_t n_names;
+    /* VM-only lookup cache; ignored by the AOT compiler. */
+    void *cache_arr;
+    uint64_t cache_arr_gen;
+    void *cache_env;
+    void *cache_var;
+    uint64_t cache_env_gen;
 } Instr;
 
 typedef struct {
@@ -1448,6 +1435,18 @@ static void p_atom(Parser *ps) {
                 Instr ins = {0};
                 ins.op = OP_DOT4;
                 ins.s0 = w; ins.s1 = x;
+                prog_emit(ps->pr, ins);
+            } else if (strcmp(t.text, "sha256_block_native") == 0 &&
+                       p_is_sym(p_peek(ps, 0), ")")) {
+                /* Reserved zero-argument intrinsic used by the internal
+                   batch wrapper.  Other arities remain ordinary calls. */
+                p_expect_sym(ps, ")");
+                Instr ins = {0};
+                ins.op = OP_CALL;
+                ins.n_arg = 0;
+                ins.flags = 1 | JY_CALL_SHA256_ALIAS;
+                ins.s0 = xstrdup("sha256_block_native");
+                ins.s1 = xstrdup("sha256_block");
                 prog_emit(ps->pr, ins);
             } else {
                 const TrSpec *sp = find_tr_expr(t.text);
@@ -2075,8 +2074,8 @@ static Vec *vec_new(size_t n) {
     return v;
 }
 
-static Val val_int(int64_t i) { Val v = {0}; v.kind = VAL_INT; v.i = i; return v; }
-static Val val_flt(double f)  { Val v = {0}; v.kind = VAL_FLT; v.f = f; return v; }
+static inline Val val_int(int64_t i) { Val v = {0}; v.kind = VAL_INT; v.i = i; return v; }
+static inline Val val_flt(double f)  { Val v = {0}; v.kind = VAL_FLT; v.f = f; return v; }
 static Val val_vec(Vec *vc)   { Val v = {0}; v.kind = VAL_VEC; v.v = vc; return v; }
 
 static Val val_retain(Val x) {
@@ -2084,7 +2083,7 @@ static Val val_retain(Val x) {
     return x;
 }
 
-static void val_release(Val x) {
+static inline void val_release(Val x) {
     if (x.kind == VAL_VEC && x.v) {
         x.v->refs--;
         if (x.v->refs <= 0) {
@@ -2102,7 +2101,7 @@ static double val_as_dbl(Val x) {
     return 0.0;
 }
 
-static int64_t val_as_i64(Val x) {
+static inline int64_t val_as_i64(Val x) {
     if (x.kind == VAL_INT) return x.i;
     die(2, "expected integer value");
     return 0;
@@ -2124,31 +2123,40 @@ typedef struct {
     size_t len, cap;
 } Env;
 
-static VarEntry *env_find(Env *e, const char *name) {
+static uint64_t g_env_generation = 1;
+
+static inline VarEntry *env_find(Env *e, const char *name) {
     for (size_t i = 0; i < e->len; i++) {
         if (strcmp(e->items[i].name, name) == 0) return &e->items[i];
     }
     return NULL;
 }
 
-static void env_set(Env *e, const char *name, Val v) {
+static inline void env_assign(VarEntry *ve, Val v) {
+    Val old = ve->val;
+    ve->val = v.kind == VAL_VEC ? val_retain(v) : v;
+    if (old.kind == VAL_VEC) val_release(old);
+}
+
+static VarEntry *env_set(Env *e, const char *name, Val v) {
     VarEntry *ve = env_find(e, name);
     if (ve) {
-        Val old = ve->val;
-        ve->val = val_retain(v);
-        val_release(old);
-        return;
+        env_assign(ve, v);
+        return ve;
     }
     if (e->len == e->cap) {
         e->cap = e->cap ? e->cap * 2 : 16;
         e->items = xrealloc(e->items, e->cap * sizeof(VarEntry));
     }
     e->items[e->len].name = xstrdup(name);
-    e->items[e->len].val = val_retain(v);
+    e->items[e->len].val = v.kind == VAL_VEC ? val_retain(v) : v;
     e->len++;
+    g_env_generation++;
+    return &e->items[e->len - 1];
 }
 
 static void env_free(Env *e) {
+    g_env_generation++;
     for (size_t i = 0; i < e->len; i++) {
         free(e->items[i].name);
         val_release(e->items[i].val);
@@ -2190,6 +2198,7 @@ typedef struct {
     int exit_status; /* top-level return <status> */
     ArrayBuf *arrs;
     size_t arr_len, arr_cap;
+    uint64_t arr_generation;
     int quality; /* 1 = lossless (default), 0 = fast */
     /* Metrics */
     uint64_t m_w_read, m_w_skip, m_s_read, m_s_skip, m_a_read, m_a_write;
@@ -2215,7 +2224,7 @@ static void vm_bump(VM *vm, const char *name) {
     vm->kcalls[vm->kc_len++] = (KernelCall){name, 1};
 }
 
-static void vm_push(VM *vm, Val v) {
+static inline void vm_push(VM *vm, Val v) {
     if (vm->st_len == vm->st_cap) {
         vm->st_cap = vm->st_cap ? vm->st_cap * 2 : 64;
         vm->st = xrealloc(vm->st, vm->st_cap * sizeof(Val));
@@ -2223,12 +2232,12 @@ static void vm_push(VM *vm, Val v) {
     vm->st[vm->st_len++] = v;
 }
 
-static Val vm_pop(VM *vm) {
+static inline Val vm_pop(VM *vm) {
     if (vm->st_len == 0) die(2, "stack underflow");
     return vm->st[--vm->st_len];
 }
 
-static ArrayBuf *vm_find_arr(VM *vm, const char *name) {
+static inline ArrayBuf *vm_find_arr(VM *vm, const char *name) {
     for (size_t i = 0; i < vm->arr_len; i++) {
         if (strcmp(vm->arrs[i].name, name) == 0) return &vm->arrs[i];
     }
@@ -2259,12 +2268,59 @@ static void vm_alloc_arr(VM *vm, const char *name, ArrKind kind, int64_t len) {
         vm->arrs = xrealloc(vm->arrs, vm->arr_cap * sizeof(ArrayBuf));
     }
     vm->arrs[vm->arr_len++] = (ArrayBuf){xstrdup(name), kind, len, nb, mem};
+    vm->arr_generation++;
 }
 
 static ArrayBuf *vm_req_arr(VM *vm, const char *name, ArrKind kind, const char *ctx) {
     ArrayBuf *a = vm_find_arr(vm, name);
     if (!a || a->kind != kind) die(2, "%s: invalid buffer '%s'", ctx, name);
     return a;
+}
+
+static inline ArrayBuf *vm_cached_arr(VM *vm, Instr *ins) {
+    if (ins->cache_arr && ins->cache_arr_gen == vm->arr_generation)
+        return (ArrayBuf *)ins->cache_arr;
+    ArrayBuf *a = vm_find_arr(vm, ins->s0);
+    if (a) {
+        ins->cache_arr = a;
+        ins->cache_arr_gen = vm->arr_generation;
+    }
+    return a;
+}
+
+static inline VarEntry *vm_cached_load(VM *vm, Instr *ins) {
+    Env *e = vm->cur_env;
+    if (ins->cache_var && ins->cache_env_gen == g_env_generation &&
+        ins->cache_env == e)
+        return (VarEntry *)ins->cache_var;
+    VarEntry *ve = env_find(e, ins->s0);
+    Env *found = e;
+    if (!ve && e != &vm->glob) {
+        ve = env_find(&vm->glob, ins->s0);
+        found = &vm->glob;
+    }
+    if (ve) {
+        ins->cache_env = found;
+        ins->cache_var = ve;
+        ins->cache_env_gen = g_env_generation;
+    }
+    return ve;
+}
+
+static inline void vm_cached_store(VM *vm, Instr *ins, Val v) {
+    Env *e = vm->cur_env;
+    VarEntry *ve = NULL;
+    if (ins->cache_var && ins->cache_env_gen == g_env_generation &&
+        ins->cache_env == e)
+        ve = (VarEntry *)ins->cache_var;
+    if (ve) {
+        env_assign(ve, v);
+    } else {
+        ve = env_set(e, ins->s0, v);
+        ins->cache_env = e;
+        ins->cache_var = ve;
+        ins->cache_env_gen = g_env_generation;
+    }
 }
 
 /* ---------------- Binary / File Helpers ---------------- */
@@ -2430,6 +2486,31 @@ static Val bc_op(enum Op op, Val a, Val b) {
         return val_vec(o);
     }
     return scalar_op(op, a, b);
+}
+
+
+/* Fast integer path for the VM's hot scalar operations.  Vector and mixed
+   numeric values retain the existing generic semantics. */
+static inline bool scalar_int_op(enum Op op, int64_t a, int64_t b, int64_t *out) {
+    switch (op) {
+        case OP_ADD: *out = (int64_t)((uint64_t)a + (uint64_t)b); return true;
+        case OP_SUB: *out = (int64_t)((uint64_t)a - (uint64_t)b); return true;
+        case OP_MUL: *out = (int64_t)((uint64_t)a * (uint64_t)b); return true;
+        case OP_DIV: *out = idiv_i64(a, b); return true;
+        case OP_MOD: *out = imod_i64(a, b); return true;
+        case OP_SHL: *out = (int64_t)((uint64_t)a << (b & 63)); return true;
+        case OP_SHR: *out = (int64_t)((uint64_t)a >> (b & 63)); return true;
+        case OP_BAND: *out = a & b; return true;
+        case OP_BXOR: *out = a ^ b; return true;
+        case OP_BOR: *out = a | b; return true;
+        case OP_LT: *out = a < b; return true;
+        case OP_GT: *out = a > b; return true;
+        case OP_EQ: *out = a == b; return true;
+        case OP_LE: *out = a <= b; return true;
+        case OP_GE: *out = a >= b; return true;
+        case OP_NE: *out = a != b; return true;
+        default: return false;
+    }
 }
 
 static int64_t cmp_val(enum Op op, Val a, Val b) {
@@ -3156,30 +3237,80 @@ static void vm_run_from(VM *vm, size_t start_pc) {
     vm->pc = start_pc;
     vm_prezero_globals(vm, start_pc);
     while (vm->pc < pr->code_len) {
-        const Instr *ins = &pr->code[vm->pc++];
+        Instr *ins = &pr->code[vm->pc++];
         switch (ins->op) {
-            case OP_PUSH:
+            case OP_PUSH: {
+                if (!ins->is_flt && pr->code_len - vm->pc >= 2) {
+                    Instr *second = &pr->code[vm->pc];
+                    Instr *arith = &pr->code[vm->pc + 1];
+                    int64_t ri;
+                    if (second->op == OP_PUSH && !second->is_flt &&
+                        scalar_int_op(arith->op, ins->ival, second->ival, &ri)) {
+                        vm_push(vm, val_int(ri));
+                        vm->pc += 2;
+                        break;
+                    }
+                    if (second->op == OP_LOAD) {
+                        VarEntry *ve = vm_cached_load(vm, second);
+                        if (ve && ve->val.kind == VAL_INT &&
+                            scalar_int_op(arith->op, ins->ival, ve->val.i, &ri)) {
+                            vm_push(vm, val_int(ri));
+                            vm->pc += 2;
+                            break;
+                        }
+                    }
+                }
                 vm_push(vm, ins->is_flt ? val_flt(ins->fval) : val_int(ins->ival));
                 break;
+            }
             case OP_LOAD: {
-                VarEntry *ve = env_find(vm->cur_env, ins->s0);
-                if (!ve && vm->cur_env != &vm->glob) ve = env_find(&vm->glob, ins->s0);
+                VarEntry *ve = vm_cached_load(vm, ins);
                 if (!ve) die(2, "undefined variable '%s'", ins->s0);
-                vm_push(vm, val_retain(ve->val));
+                /* Fuse integer LOAD/constant/load pairs without changing
+                   bytecode.  Other value types retain the generic path. */
+                if (pr->code_len - vm->pc >= 2) {
+                    Instr *second = &pr->code[vm->pc];
+                    Instr *arith = &pr->code[vm->pc + 1];
+                    int64_t ri;
+                    if (second->op == OP_LOAD && ve->val.kind == VAL_INT) {
+                        VarEntry *ve2 = vm_cached_load(vm, second);
+                        if (ve2 && ve2->val.kind == VAL_INT &&
+                            scalar_int_op(arith->op, ve->val.i, ve2->val.i, &ri)) {
+                            vm_push(vm, val_int(ri));
+                            vm->pc += 2;
+                            break;
+                        }
+                    }
+                    if (second->op == OP_PUSH && !second->is_flt && ve->val.kind == VAL_INT &&
+                        scalar_int_op(arith->op, ve->val.i, second->ival, &ri)) {
+                        vm_push(vm, val_int(ri));
+                        vm->pc += 2;
+                        break;
+                    }
+                }
+                Val v = ve->val;
+                vm_push(vm, v.kind == VAL_VEC ? val_retain(v) : v);
                 break;
             }
             case OP_STORE: {
                 Val v = vm_pop(vm);
-                env_set(vm->cur_env, ins->s0, v);
-                val_release(v);
+                vm_cached_store(vm, ins, v);
+                if (v.kind == VAL_VEC) val_release(v);
                 break;
             }
             case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV:
             case OP_MOD: case OP_SHL: case OP_SHR: case OP_BAND: case OP_BXOR: case OP_BOR: {
                 Val b = vm_pop(vm), a = vm_pop(vm);
-                Val r = bc_op(ins->op, a, b);
-                val_release(a); val_release(b);
-                vm_push(vm, r);
+                int64_t ri;
+                if (a.kind == VAL_INT && b.kind == VAL_INT &&
+                    scalar_int_op(ins->op, a.i, b.i, &ri)) {
+                    vm_push(vm, val_int(ri));
+                } else {
+                    Val r = bc_op(ins->op, a, b);
+                    if (a.kind == VAL_VEC) val_release(a);
+                    if (b.kind == VAL_VEC) val_release(b);
+                    vm_push(vm, r);
+                }
                 break;
             }
             case OP_POP: {
@@ -3208,9 +3339,13 @@ static void vm_run_from(VM *vm, size_t start_pc) {
             }
             case OP_NEG: {
                 Val a = vm_pop(vm);
-                Val r = bc_op(OP_MUL, a, val_int(-1));
-                val_release(a);
-                vm_push(vm, r);
+                if (a.kind == VAL_INT) {
+                    vm_push(vm, val_int((int64_t)(0ULL - (uint64_t)a.i)));
+                } else {
+                    Val r = bc_op(OP_MUL, a, val_int(-1));
+                    val_release(a);
+                    vm_push(vm, r);
+                }
                 break;
             }
             case OP_VEC: {
@@ -3222,9 +3357,23 @@ static void vm_run_from(VM *vm, size_t start_pc) {
             }
             case OP_LT: case OP_GT: case OP_EQ: case OP_LE: case OP_GE: case OP_NE: {
                 Val b = vm_pop(vm), a = vm_pop(vm);
-                int64_t r = cmp_val(ins->op, a, b);
-                val_release(a); val_release(b);
-                vm_push(vm, val_int(r));
+                if (a.kind == VAL_INT && b.kind == VAL_INT) {
+                    int64_t r;
+                    switch (ins->op) {
+                        case OP_LT: r = a.i < b.i; break;
+                        case OP_GT: r = a.i > b.i; break;
+                        case OP_EQ: r = a.i == b.i; break;
+                        case OP_LE: r = a.i <= b.i; break;
+                        case OP_GE: r = a.i >= b.i; break;
+                        default: r = a.i != b.i; break;
+                    }
+                    vm_push(vm, val_int(r));
+                } else {
+                    int64_t r = cmp_val(ins->op, a, b);
+                    if (a.kind == VAL_VEC) val_release(a);
+                    if (b.kind == VAL_VEC) val_release(b);
+                    vm_push(vm, val_int(r));
+                }
                 break;
             }
             case OP_JMP:
@@ -3239,44 +3388,65 @@ static void vm_run_from(VM *vm, size_t start_pc) {
             }
             case OP_CALL: {
                 int n = (int)ins->n_arg;
-                /* Internal SHA module hook.  The parser marks only calls
-                   from selfhost/sha256.jy; same-named user functions use
-                   the ordinary fallback below.  sh_meta[2] is the number
-                   of contiguous 64-byte blocks in sh_block. */
-                if ((ins->flags & 1) && n == 0 && strcmp(ins->s0, "sha256_block") == 0) {
+                /* Internal SHA hook.  A marked call or the explicit reserved
+                   alias uses the native transform only when its target is a
+                   real zero-argument function and the contract is valid.
+                   Otherwise the ordinary call (including its errors) is kept;
+                   sh_meta[2] is the contiguous block count in sh_block. */
+                const char *call_name = ins->s0;
+                if (n == 0 && (ins->flags & 1) && ins->s0 &&
+                    (strcmp(ins->s0, "sha256_block") == 0 ||
+                     ((ins->flags & JY_CALL_SHA256_ALIAS) && ins->s1 &&
+                      strcmp(ins->s0, "sha256_block_native") == 0 &&
+                      strcmp(ins->s1, "sha256_block") == 0))) {
+                    bool sha_alias = (ins->flags & JY_CALL_SHA256_ALIAS) &&
+                        strcmp(ins->s0, "sha256_block_native") == 0;
+                    bool sha_marked = strcmp(ins->s0, "sha256_block") == 0;
+                    FuncDef *sha_user_alias = sha_alias ? prog_find_func(pr, ins->s0) : NULL;
+                    FuncDef *sha_fallback = sha_alias ? prog_find_func(pr, ins->s1) : NULL;
+                    bool sha_alias_fallback = sha_alias && !sha_user_alias && sha_fallback;
+                    FuncDef *sha_target = sha_alias_fallback ? sha_fallback :
+                        (sha_marked ? prog_find_func(pr, ins->s0) : NULL);
                     ArrayBuf *state = vm_find_arr(vm, "sh_state_buf");
                     ArrayBuf *block = vm_find_arr(vm, "sh_block");
                     ArrayBuf *meta = vm_find_arr(vm, "sh_meta");
-                    int64_t count = 1;
-                    if (meta && meta->kind == ARR_I64 && meta->len >= 3) {
-                        count = ((const int64_t *)meta->data)[2];
-                        if (count <= 0) count = 1;
+                    bool sha_arrays_ok = state && block && meta &&
+                        meta->kind == ARR_I64 && meta->len >= 3 &&
+                        state->kind == ARR_PAK8 && block->kind == ARR_PAK8 &&
+                        state->nbytes >= 32 && block->nbytes >= 64;
+                    bool sha_native_call = sha_target && sha_target->n_params == 0 && sha_arrays_ok;
+                    if (sha_native_call) {
+                        int64_t count = 1;
+                        if (meta && meta->kind == ARR_I64 && meta->len >= 3) {
+                            count = ((const int64_t *)meta->data)[2];
+                            if (count <= 0) count = 1;
+                        }
+                        if (count > 0 &&
+                            (uint64_t)count <= (uint64_t)(block->nbytes / 64)) {
+                            JySha256 ctx;
+                            memset(&ctx, 0, sizeof(ctx));
+                            for (int i = 0; i < 8; i++)
+                                ctx.state[i] = read_u32_le((const uint8_t *)state->data + i * 4);
+                            jy_sha256_transform_batch(&ctx, (const uint8_t *)block->data, (size_t)count);
+                            for (int i = 0; i < 8; i++)
+                                write_u32_le((uint8_t *)state->data + i * 4, ctx.state[i]);
+                            vm_push(vm, val_int(0));
+                            break;
+                        }
                     }
-                    if (state && block && state->kind == ARR_PAK8 && block->kind == ARR_PAK8 &&
-                        state->nbytes >= 32 && block->nbytes >= 64 && count > 0 &&
-                        (uint64_t)count <= (uint64_t)(block->nbytes / 64)) {
-                        JySha256 ctx;
-                        memset(&ctx, 0, sizeof(ctx));
-                        for (int i = 0; i < 8; i++)
-                            ctx.state[i] = read_u32_le((const uint8_t *)state->data + i * 4);
-                        jy_sha256_transform_batch(&ctx, (const uint8_t *)block->data, (size_t)count);
-                        for (int i = 0; i < 8; i++)
-                            write_u32_le((uint8_t *)state->data + i * 4, ctx.state[i]);
-                        vm_push(vm, val_int(0));
-                        break;
-                    }
+                    if (sha_alias_fallback) call_name = ins->s1;
                 }
                 Val *args = n ? xcalloc((size_t)n, sizeof(Val)) : NULL;
                 for (int i = n - 1; i >= 0; i--) args[i] = vm_pop(vm);
-                if (is_builtin_name(ins->s0)) {
-                    vm_exec_builtin(vm, ins->s0, args, n);
+                if (is_builtin_name(call_name)) {
+                    vm_exec_builtin(vm, call_name, args, n);
                     for (int i = 0; i < n; i++) val_release(args[i]);
                     free(args);
                     break;
                 }
-                FuncDef *fd = prog_find_func(pr, ins->s0);
-                if (!fd) die(2, "undefined function '%s'", ins->s0);
-                if ((int)fd->n_params != n) die(2, "function '%s' expects %zu arguments, got %d", ins->s0, fd->n_params, n);
+                FuncDef *fd = prog_find_func(pr, call_name);
+                if (!fd) die(2, "undefined function '%s'", call_name);
+                if ((int)fd->n_params != n) die(2, "function '%s' expects %zu arguments, got %d", call_name, fd->n_params, n);
                 if (vm->fr_len > 500) die(2, "cok derin ozyineleme");
                 if (vm->fr_len == vm->fr_cap) {
                     vm->fr_cap = vm->fr_cap ? vm->fr_cap * 2 : 32;
@@ -3334,7 +3504,7 @@ static void vm_run_from(VM *vm, size_t start_pc) {
             case OP_P8DIM: vm_alloc_arr(vm, ins->s0, ARR_PAK8, ins->ival); break;
             case OP_ALOAD: {
                 int64_t idx = val_as_i64(vm_pop(vm));
-                ArrayBuf *a = vm_find_arr(vm, ins->s0);
+                ArrayBuf *a = vm_cached_arr(vm, ins);
                 if (!a) die(2, "not an array: %s", ins->s0);
                 if (idx < 0 || idx >= a->len) die(2, "index out of bounds: %s[%" PRId64 "]", ins->s0, idx);
                 if (a->kind == ARR_PAK) {
@@ -3360,7 +3530,7 @@ static void vm_run_from(VM *vm, size_t start_pc) {
             case OP_ASTORE: {
                 Val v = vm_pop(vm);
                 int64_t idx = val_as_i64(vm_pop(vm));
-                ArrayBuf *a = vm_find_arr(vm, ins->s0);
+                ArrayBuf *a = vm_cached_arr(vm, ins);
                 if (!a) die(2, "not an array: %s", ins->s0);
                 if (idx < 0 || idx >= a->len) die(2, "index out of bounds: %s[%" PRId64 "]", ins->s0, idx);
                 if (a->kind == ARR_PAK) {
@@ -4735,59 +4905,6 @@ static void vm_run_from(VM *vm, size_t start_pc) {
                         outp[r] = acc;
                     }
                     vm_push(vm, val_int(rows));
-                } else if (strcmp(op, "q2_k_matvec_mmap") == 0) {
-                    ArrayBuf *outa = vm_req_arr(vm, ins->names[0], ARR_F32, "q2_k_matvec_mmap");
-                    ArrayBuf *ma = vm_req_arr(vm, ins->names[1], ARR_I64, "q2_k_matvec_mmap");
-                    ArrayBuf *xa = vm_req_arr(vm, ins->names[2], ARR_F32, "q2_k_matvec_mmap");
-                    int64_t aoff = vals[0], rows = vals[1], cols = vals[2];
-                    (void)vals[3];
-                    if (ma->len < 3) die(2, "q2_k_matvec_mmap: bad meta");
-                    int64_t sz = ((int64_t *)ma->data)[1];
-                    int64_t addr = ((int64_t *)ma->data)[2];
-                    if (rows < 0 || cols <= 0 || (cols & 255) != 0 || aoff < 0 || rows > outa->len || cols > xa->len) {
-                        die(2, "q2_k_matvec_mmap: out of bounds");
-                    }
-                    int64_t nb = cols / 256;
-                    int64_t rb = nb * 84;
-                    if (addr == 0 || aoff > sz || (rows > 0 && rb > (sz - aoff) / rows)) {
-                        die(2, "q2_k_matvec_mmap: mmap range out of bounds");
-                    }
-                    const uint8_t *base = (const uint8_t *)(uintptr_t)addr + aoff;
-                    const float *xp = (const float *)xa->data;
-                    float *outp = (float *)outa->data;
-                    for (int64_t r = 0; r < rows; r++) {
-                        const uint8_t *rp = base + r * rb;
-                        float acc = 0.0f;
-                        for (int64_t b = 0; b < nb; b++) {
-                            const uint8_t *bp = rp + b * 84;
-                            const uint8_t *scales = bp;
-                            const uint8_t *qs = bp + 16;
-                            float d = jy_f16_to_f32((uint16_t)bp[80] | ((uint16_t)bp[81] << 8));
-                            float dmin = jy_f16_to_f32((uint16_t)bp[82] | ((uint16_t)bp[83] << 8));
-                            int is = 0;
-                            const float *xb = xp + b * 256;
-                            for (int n = 0; n < 2; n++) {
-                                const uint8_t *qp = qs + n * 32;
-                                for (int shift = 0; shift < 8; shift += 2) {
-                                    uint8_t sc = scales[is++];
-                                    float dl = d * (float)(sc & 15U);
-                                    float ml = dmin * (float)(sc >> 4);
-                                    for (int l = 0; l < 16; l++) {
-                                        acc += (dl * (float)((qp[l] >> shift) & 3U) - ml) * xb[l];
-                                    }
-                                    sc = scales[is++];
-                                    dl = d * (float)(sc & 15U);
-                                    ml = dmin * (float)(sc >> 4);
-                                    for (int l = 0; l < 16; l++) {
-                                        acc += (dl * (float)((qp[16 + l] >> shift) & 3U) - ml) * xb[16 + l];
-                                    }
-                                    xb += 32;
-                                }
-                            }
-                        }
-                        outp[r] = acc;
-                    }
-                    vm_push(vm, val_int(rows));
                 } else if (strcmp(op, "jtq2_matvec_mmap") == 0) {
                     ArrayBuf *outa = vm_req_arr(vm, ins->names[0], ARR_F32, "jtq2_matvec_mmap");
                     ArrayBuf *ma = vm_req_arr(vm, ins->names[1], ARR_I64, "jtq2_matvec_mmap");
@@ -5444,6 +5561,13 @@ static void vm_run_from(VM *vm, size_t start_pc) {
 static void vm_init(VM *vm, Prog *pr) {
     memset(vm, 0, sizeof(*vm));
     vm->pr = pr;
+    for (size_t i = 0; i < pr->code_len; i++) {
+        pr->code[i].cache_arr = NULL;
+        pr->code[i].cache_arr_gen = 0;
+        pr->code[i].cache_env = NULL;
+        pr->code[i].cache_var = NULL;
+        pr->code[i].cache_env_gen = 0;
+    }
     vm->cur_env = &vm->glob;
     vm->quality = 1; /* default "lossless" (act_g64=1) */
 }
@@ -5651,13 +5775,32 @@ static bool jy_parse_include_line(const char *line, char *rel_out, size_t rel_sz
     return (*p == '\0' || *p == '#');
 }
 
-static bool jy_is_sha_module_path(const char *path) {
-    static const char rel[] = "selfhost/sha256.jy";
-    static const char absolute_suffix[] = "/selfhost/sha256.jy";
-    size_t n = strlen(path);
-    if (n == sizeof(rel) - 1 && strcmp(path, rel) == 0) return true;
-    return n >= sizeof(absolute_suffix) - 1 &&
-           strcmp(path + n - (sizeof(absolute_suffix) - 1), absolute_suffix) == 0;
+/* The native SHA transform is an explicit opt-in for the internal module,
+   not a property of a user-controlled path.  The marker is a comment so it
+   has no runtime or language-semantic effect. */
+static bool jy_is_sha_hook_marker(const char *line) {
+    static const char marker[] = "# @jytron-native-sha256-block";
+    const char *p = line;
+    while (*p == ' ' || *p == '\t') p++;
+    size_t n = sizeof(marker) - 1;
+    if (strncmp(p, marker, n) != 0) return false;
+    return p[n] == '\0' || p[n] == '\r' || p[n] == '\n' ||
+           p[n] == ' ' || p[n] == '\t';
+}
+
+static bool jy_file_has_sha_hook_marker(FILE *f) {
+    char *line = NULL;
+    size_t cap = 0;
+    bool found = false;
+    while (getline(&line, &cap, f) >= 0) {
+        if (jy_is_sha_hook_marker(line)) {
+            found = true;
+            break;
+        }
+    }
+    free(line);
+    rewind(f);
+    return found;
 }
 
 static bool parse_source_file_rec(Prog *pr, const char *path, IncCtx *inc) {
@@ -5678,7 +5821,7 @@ static bool parse_source_file_rec(Prog *pr, const char *path, IncCtx *inc) {
 
     const char *slash = strrchr(norm, '/');
     size_t dlen = slash ? (size_t)(slash - norm) : 0;
-    bool sha_module = jy_is_sha_module_path(norm);
+    bool sha_module = jy_file_has_sha_hook_marker(f);
 
     char *line = NULL;
     size_t cap = 0;

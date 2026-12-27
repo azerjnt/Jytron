@@ -65,13 +65,32 @@ static inline void jy_sha256_init(JySha256 *ctx) {
 }
 
 static inline void jy_sha256_update(JySha256 *ctx, const uint8_t *data, size_t len) {
-    for (size_t i = 0; i < len; i++) {
-        ctx->data[ctx->datalen++] = data[i];
+    if (len == 0) return;
+    /* Complete a partial block first, then consume complete blocks directly.
+       Besides avoiding one copy per input byte, this keeps the transform's
+       input contiguous for callers that already provide a large buffer. */
+    if (ctx->datalen != 0) {
+        size_t take = 64 - ctx->datalen;
+        if (take > len) take = len;
+        if (take != 0) memcpy(ctx->data + ctx->datalen, data, take);
+        ctx->datalen += take;
+        data += take;
+        len -= take;
         if (ctx->datalen == 64) {
             jy_sha256_transform(ctx, ctx->data);
             ctx->bitlen += 512;
             ctx->datalen = 0;
         }
+    }
+    while (len >= 64) {
+        jy_sha256_transform(ctx, data);
+        ctx->bitlen += 512;
+        data += 64;
+        len -= 64;
+    }
+    if (len != 0) {
+        memcpy(ctx->data, data, len);
+        ctx->datalen = len;
     }
 }
 

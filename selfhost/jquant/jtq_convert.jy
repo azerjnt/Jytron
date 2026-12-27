@@ -1,0 +1,1235 @@
+# selfhost/jquant/jtq_convert.jy — Pure-Jytron GGUF -> JTQ1 converter
+# No C, Python, libc, external quantizer or network access is used.
+# Supported conversion inputs: F32, F16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0,
+# and IQ4_NL. Other input tensors are copied verbatim when their layout is
+# known; unknown layouts are rejected rather than silently corrupted.
+
+include "../../lib/jtq.jy"
+include "../../lib/jtq_policy.jy"
+include "../../lib/sys_ram.jy"
+
+pack8 jc_in_path[4096]
+pack8 jc_out_path[4096]
+pack8 jc_arg[4096]
+pack8 jc_io[65536]
+pack8 jc_wo[65536]
+pack8 jc_names[262144]
+pack8 jc_key[256]
+pack8 jc_answer[32]
+array jc_t_noff[4096]
+array jc_t_nlen[4096]
+array jc_t_nd[4096]
+array jc_t_d0[4096]
+array jc_t_d1[4096]
+array jc_t_d2[4096]
+array jc_t_d3[4096]
+array jc_t_typ[4096]
+array jc_t_ooff[4096]
+array jc_t_obyt[4096]
+array jc_t_conv[4096]
+array jc_t_info_pos[4096]
+array jc_t_noff_out[4096]
+array jc_t_ntyp[4096]
+array jc_iq4nl[16]
+array jc_cfg[8]
+f32 jc_tot_sig[1]
+f32 jc_tot_err[1]
+f32 jc_tot_max[1]
+
+fn jc_u32(fd, off)
+  if off < 0
+    return 0 - 1
+  end
+  got = file_read_at(jc_io, fd, off, 4)
+  if got != 4
+    return 0 - 1
+  end
+  return u8_read(jc_io, 0) | (u8_read(jc_io, 1) << 8) | (u8_read(jc_io, 2) << 16) | (u8_read(jc_io, 3) << 24)
+end
+
+fn jc_u64(fd, off)
+  lo = jc_u32(fd, off)
+  hi = jc_u32(fd, off + 4)
+  if lo < 0
+    return lo
+  end
+  if hi < 0
+    return hi
+  end
+  return lo | (hi << 32)
+end
+
+fn jc_write(fd, off, ln)
+  got = file_write_at(jc_wo, fd, off, ln)
+  if got != ln
+    return 0 - 1
+  end
+  return off + ln
+end
+
+fn jc_w32(fd, off, v)
+  u32_write(jc_wo, 0, v & 0xFFFFFFFF)
+  return jc_write(fd, off, 4)
+end
+
+fn jc_w64(fd, off, v)
+  u64_write(jc_wo, 0, v)
+  return jc_write(fd, off, 8)
+end
+
+fn jc_copy_range(in_fd, src, out_fd, dst, ln)
+  if ln < 0
+    return 0 - 1
+  end
+  rem = ln
+  so = src
+  do = dst
+  while rem > 0
+    ch = rem
+    if ch > 65536
+      ch = 65536
+    end
+    got = file_read_at(jc_io, in_fd, so, ch)
+    if got != ch
+      return 0 - 2
+    end
+    buf_copy(jc_wo, jc_io, 0, 0, ch)
+    rc = jc_write(out_fd, do, ch)
+    if rc < 0
+      return rc
+    end
+    so = so + ch
+    do = do + ch
+    rem = rem - ch
+  end
+  return do
+end
+
+fn jc_write_zeros(fd, off, ln)
+  if ln < 0
+    return 0 - 1
+  end
+  rem = ln
+  cur = off
+  while rem > 0
+    ch = rem
+    if ch > 65536
+      ch = 65536
+    end
+    i = 0
+    while i < ch
+      u8_write(jc_wo, i, 0)
+      i = i + 1
+    end
+    rc = jc_write(fd, cur, ch)
+    if rc < 0
+      return rc
+    end
+    cur = cur + ch
+    rem = rem - ch
+  end
+  return cur
+end
+
+fn jc_align_up(v, a)
+  if a <= 1
+    return v
+  end
+  rem = v % a
+  if rem == 0
+    return v
+  end
+  return v + a - rem
+end
+
+fn jc_val_size(vt)
+  if vt == 0
+    return 1
+  elif vt == 1
+    return 1
+  elif vt == 7
+    return 1
+  elif vt == 2
+    return 2
+  elif vt == 3
+    return 2
+  elif vt == 4
+    return 4
+  elif vt == 5
+    return 4
+  elif vt == 6
+    return 4
+  elif vt == 10
+    return 8
+  elif vt == 11
+    return 8
+  elif vt == 12
+    return 8
+  end
+  return 0 - 1
+end
+
+# Skip one GGUF value and return the next byte position.  Arrays of strings
+# and nested arrays are walked explicitly; unknown types fail closed.
+fn jc_skip_val(fd, pos, vt, fsz)
+  if pos < 0
+    return 0 - 1
+  end
+  if pos > fsz
+    return 0 - 2
+  end
+  if vt == 8
+    sl = jc_u64(fd, pos)
+    if sl < 0
+      return sl
+    end
+    if sl > fsz - pos - 8
+      return 0 - 3
+    end
+    return pos + 8 + sl
+  end
+  if vt == 9
+    et = jc_u32(fd, pos)
+    cnt = jc_u64(fd, pos + 4)
+    if et < 0
+      return et
+    end
+    if cnt < 0
+      return cnt
+    end
+    p = pos + 12
+    if p > fsz
+      return 0 - 4
+    end
+    j = 0
+    while j < cnt
+      if et == 8
+        p = jc_skip_val(fd, p, 8, fsz)
+      elif et == 9
+        p = jc_skip_val(fd, p, 9, fsz)
+      else
+        vs = jc_val_size(et)
+        if vs <= 0
+          return 0 - 5
+        end
+        if vs > fsz - p
+          return 0 - 6
+        end
+        p = p + vs
+      end
+      if p < 0
+        return p
+      end
+      j = j + 1
+    end
+    return p
+  end
+  vs = jc_val_size(vt)
+  if vs <= 0
+    return 0 - 7
+  end
+  if vs > fsz - pos
+    return 0 - 8
+  end
+  return pos + vs
+end
+
+fn jc_tensor_bytes(typ, nelem)
+  if typ == 0
+    return nelem * 4
+  elif typ == 1
+    return nelem * 2
+  elif typ == 2
+    return (nelem / 32) * 18
+  elif typ == 3
+    return (nelem / 32) * 20
+  elif typ == 6
+    return (nelem / 32) * 22
+  elif typ == 7
+    return (nelem / 32) * 24
+  elif typ == 8
+    return (nelem / 32) * 34
+  elif typ == 11
+    return (nelem / 256) * 110
+  elif typ == 12
+    return (nelem / 256) * 144
+  elif typ == 13
+    return (nelem / 256) * 176
+  elif typ == 14
+    return (nelem / 256) * 210
+  elif typ == 18
+    return (nelem / 256) * 98
+  elif typ == 20
+    return (nelem / 32) * 18
+  elif typ == 23
+    return (nelem / 256) * 136
+  end
+  # Type 10 is deliberately not accepted by this converter.
+  return 0 - 1
+end
+
+fn jc_supported_input(typ)
+  if typ == 0
+    return 1
+  elif typ == 1
+    return 1
+  elif typ == 2
+    return 1
+  elif typ == 3
+    return 1
+  elif typ == 6
+    return 1
+  elif typ == 7
+    return 1
+  elif typ == 8
+    return 1
+  elif typ == 20
+    return 1
+  end
+  return 0
+end
+
+# Source bit width is used only for a conservative device-capacity estimate.
+# It is not a format alias or a conversion decision by itself.
+fn jc_input_bits(typ)
+  if typ == 0
+    return 32
+  end
+  if typ == 1
+    return 16
+  end
+  if typ == 2
+    return 4
+  end
+  if typ == 3
+    return 4
+  end
+  if typ == 6
+    return 5
+  end
+  if typ == 7
+    return 5
+  end
+  if typ == 8
+    return 8
+  end
+  if typ == 20
+    return 4
+  end
+  return 0
+end
+
+fn jc_block_stride(typ)
+  if typ == 0
+    return 1024
+  elif typ == 1
+    return 512
+  elif typ == 2
+    return 144
+  elif typ == 3
+    return 160
+  elif typ == 6
+    return 176
+  elif typ == 7
+    return 192
+  elif typ == 8
+    return 272
+  elif typ == 20
+    return 144
+  end
+  return 0 - 1
+end
+
+fn jc_should_convert(idx, quant_embd)
+  if jc_t_nd[idx] < 2
+    return 0
+  end
+  if jc_supported_input(jc_t_typ[idx]) == 0
+    return 0
+  end
+  cols = jc_t_d0[idx]
+  rows = jc_t_d1[idx]
+  if jc_t_nd[idx] > 2
+    rows = rows * jc_t_d2[idx]
+  end
+  if jc_t_nd[idx] > 3
+    rows = rows * jc_t_d3[idx]
+  end
+  if rows < 1
+    return 0
+  end
+  if rows > 999999
+    return 0
+  end
+  if cols < 256
+    return 0
+  end
+  if cols > 28672
+    return 0
+  end
+  if (cols % 256) != 0
+    return 0
+  end
+  if quant_embd == 0
+    noff = jc_t_noff[idx]
+    nlen = jc_t_nlen[idx]
+    if str_eq(jc_names, noff, nlen, "token_embd.weight") == 1
+      return 0
+    end
+    if str_eq(jc_names, noff, nlen, "output.weight") == 1
+      return 0
+    end
+  end
+  return 1
+end
+
+fn jc_s8(v)
+  u = v & 255
+  if u >= 128
+    return u - 256
+  end
+  return u
+end
+
+fn jc_init_iq4nl()
+  jc_iq4nl[0] = -127
+  jc_iq4nl[1] = -104
+  jc_iq4nl[2] = -83
+  jc_iq4nl[3] = -65
+  jc_iq4nl[4] = -49
+  jc_iq4nl[5] = -35
+  jc_iq4nl[6] = -22
+  jc_iq4nl[7] = -10
+  jc_iq4nl[8] = 1
+  jc_iq4nl[9] = 13
+  jc_iq4nl[10] = 25
+  jc_iq4nl[11] = 38
+  jc_iq4nl[12] = 53
+  jc_iq4nl[13] = 69
+  jc_iq4nl[14] = 89
+  jc_iq4nl[15] = 113
+  return 0
+end
+
+# Load one 256-value block from the source GGUF into jtq_vals.
+fn jc_load_block(fd, typ, src)
+  if typ == 0
+    got = file_read_at(jc_io, fd, src, 1024)
+    if got != 1024
+      return 0 - 1
+    end
+    i = 0
+    while i < 256
+      u = u8_read(jc_io, i * 4) | (u8_read(jc_io, i * 4 + 1) << 8) | (u8_read(jc_io, i * 4 + 2) << 16) | (u8_read(jc_io, i * 4 + 3) << 24)
+      jtq_vals[i] = jtq_f32_bits_to_f64(u)
+      i = i + 1
+    end
+    return 0
+  end
+  if typ == 1
+    got = file_read_at(jc_io, fd, src, 512)
+    if got != 512
+      return 0 - 2
+    end
+    i = 0
+    while i < 256
+      h = u8_read(jc_io, i * 2) | (u8_read(jc_io, i * 2 + 1) << 8)
+      jtq_vals[i] = jtq_f16_to_f64(h)
+      i = i + 1
+    end
+    return 0
+  end
+  if jc_supported_input(typ) == 0
+    return 0 - 3
+  end
+  if typ == 2
+    raw_n = 18
+  elif typ == 3
+    raw_n = 20
+  elif typ == 6
+    raw_n = 22
+  elif typ == 7
+    raw_n = 24
+  elif typ == 8
+    raw_n = 34
+  else
+    raw_n = 18
+  end
+  sb = 0
+  while sb < 8
+    got = file_read_at(jc_io, fd, src + sb * raw_n, raw_n)
+    if got != raw_n
+      return 0 - 4
+    end
+    if typ == 2
+      d = jtq_f16_to_f64(u8_read(jc_io, 0) | (u8_read(jc_io, 1) << 8))
+      l = 0
+      while l < 16
+        bv = u8_read(jc_io, 2 + l)
+        jtq_vals[sb * 32 + l] = d * float((bv & 15) - 8)
+        jtq_vals[sb * 32 + 16 + l] = d * float((bv >> 4) - 8)
+        l = l + 1
+      end
+    elif typ == 3
+      d = jtq_f16_to_f64(u8_read(jc_io, 0) | (u8_read(jc_io, 1) << 8))
+      m = jtq_f16_to_f64(u8_read(jc_io, 2) | (u8_read(jc_io, 3) << 8))
+      l = 0
+      while l < 16
+        bv = u8_read(jc_io, 4 + l)
+        jtq_vals[sb * 32 + l] = d * float(bv & 15) + m
+        jtq_vals[sb * 32 + 16 + l] = d * float(bv >> 4) + m
+        l = l + 1
+      end
+    elif typ == 6
+      d = jtq_f16_to_f64(u8_read(jc_io, 0) | (u8_read(jc_io, 1) << 8))
+      qh = u8_read(jc_io, 2) | (u8_read(jc_io, 3) << 8) | (u8_read(jc_io, 4) << 16) | (u8_read(jc_io, 5) << 24)
+      l = 0
+      while l < 16
+        bv = u8_read(jc_io, 6 + l)
+        x0 = ((bv & 15) | (((qh >> l) & 1) << 4)) - 16
+        x1 = (((bv >> 4) & 15) | (((qh >> (l + 16)) & 1) << 4)) - 16
+        jtq_vals[sb * 32 + l] = d * float(x0)
+        jtq_vals[sb * 32 + 16 + l] = d * float(x1)
+        l = l + 1
+      end
+    elif typ == 7
+      d = jtq_f16_to_f64(u8_read(jc_io, 0) | (u8_read(jc_io, 1) << 8))
+      m = jtq_f16_to_f64(u8_read(jc_io, 2) | (u8_read(jc_io, 3) << 8))
+      qh = u8_read(jc_io, 4) | (u8_read(jc_io, 5) << 8) | (u8_read(jc_io, 6) << 16) | (u8_read(jc_io, 7) << 24)
+      l = 0
+      while l < 16
+        bv = u8_read(jc_io, 8 + l)
+        q0 = (bv & 15) | (((qh >> l) & 1) << 4)
+        q1 = ((bv >> 4) & 15) | (((qh >> (l + 16)) & 1) << 4)
+        jtq_vals[sb * 32 + l] = d * float(q0) + m
+        jtq_vals[sb * 32 + 16 + l] = d * float(q1) + m
+        l = l + 1
+      end
+    elif typ == 8
+      d = jtq_f16_to_f64(u8_read(jc_io, 0) | (u8_read(jc_io, 1) << 8))
+      l = 0
+      while l < 32
+        jtq_vals[sb * 32 + l] = d * float(jc_s8(u8_read(jc_io, 2 + l)))
+        l = l + 1
+      end
+    else
+      d = jtq_f16_to_f64(u8_read(jc_io, 0) | (u8_read(jc_io, 1) << 8))
+      l = 0
+      while l < 16
+        bv = u8_read(jc_io, 2 + l)
+        jtq_vals[sb * 32 + l] = d * float(jc_iq4nl[bv & 15])
+        jtq_vals[sb * 32 + 16 + l] = d * float(jc_iq4nl[bv >> 4])
+        l = l + 1
+      end
+    end
+    sb = sb + 1
+  end
+  return 0
+end
+
+# Encode one source tensor as an embedded JTQ1 container.  The output header
+# is patched after the variable-size blocks have been written.
+fn jc_encode_tensor(in_fd, idx, data_start, out_fd, out_pos, p, threshold, calc_sqnr)
+  rows = jc_t_d1[idx]
+  if jc_t_nd[idx] > 2
+    rows = rows * jc_t_d2[idx]
+  end
+  if jc_t_nd[idx] > 3
+    rows = rows * jc_t_d3[idx]
+  end
+  cols = jc_t_d0[idx]
+  typ = jc_t_typ[idx]
+  row_in_b = jc_t_obyt[idx] / rows
+  stride = jc_block_stride(typ)
+  if stride <= 0
+    return 0 - 1
+  end
+  ds = jtq_write_header_at(out_fd, out_pos, rows, cols, p, 0, 1)
+  if ds < 0
+    return ds
+  end
+  if jtq_write_blank_offsets_at(out_fd, out_pos, rows) != 0
+    return 0 - 2
+  end
+  cur = out_pos + ds
+  rc = jtq_set_row_offset(0, ds)
+  if rc != 0
+    return rc
+  end
+  r = 0
+  while r < rows
+    rc = jtq_set_row_offset(r, cur - out_pos)
+    if rc != 0
+      return rc
+    end
+    b = 0
+    while b < cols / 256
+      src = data_start + jc_t_ooff[idx] + r * row_in_b + b * stride
+      rc = jc_load_block(in_fd, typ, src)
+      if rc != 0
+        return rc
+      end
+      n = jtq_encode_block(p, threshold)
+      if n < 0
+        return n
+      end
+      mode = jtq_r16(0)
+      wn = jtq_write_block(out_fd, cur, p, mode)
+      if wn != n
+        return 0 - 3
+      end
+      if calc_sqnr != 0
+        rc = jtq_decode_block(p, 0)
+        if rc != n
+          return 0 - 4
+        end
+        rc = jtq_measure_block(p)
+        if rc != 0
+          return rc
+        end
+        jc_tot_sig[0] = jc_tot_sig[0] + jtq_quality[0]
+        jc_tot_err[0] = jc_tot_err[0] + jtq_quality[1]
+        if jtq_quality[2] > jc_tot_max[0]
+          jc_tot_max[0] = jtq_quality[2]
+        end
+      end
+      cur = cur + n
+      b = b + 1
+    end
+    rc = jtq_set_row_offset(r + 1, cur - out_pos)
+    if rc != 0
+      return rc
+    end
+    r = r + 1
+  end
+  rc = jtq_write_header_at(out_fd, out_pos, rows, cols, p, cur - out_pos - ds, 1)
+  if rc != ds
+    return 0 - 5
+  end
+  if jtq_write_row_offsets_at(out_fd, out_pos, rows) != 0
+    return 0 - 6
+  end
+  return cur - out_pos
+end
+
+fn jc_parse_float(ln)
+  val = 0.0
+  frac = 0.0
+  div = 1.0
+  dot = 0
+  neg = 0
+  i = 0
+  if ln > 0
+    if u8_read(jc_arg, 0) == 45
+      neg = 1
+      i = 1
+    end
+  end
+  while i < ln
+    ch = u8_read(jc_arg, i)
+    if ch == 46
+      dot = 1
+    elif ch >= 48
+      if ch <= 57
+        d = float(ch - 48)
+        if dot == 0
+          val = val * 10.0 + d
+        else
+          div = div * 10.0
+          frac = frac + d / div
+        end
+      end
+    end
+    i = i + 1
+  end
+  val = val + frac
+  if neg == 1
+    return 0.0 - val
+  end
+  return val
+end
+
+fn jc_profile_arg(ln)
+  if str_eq(jc_arg, 0, ln, "auto") == 1
+    return 0
+  end
+  if str_eq(jc_arg, 0, ln, "AUTO") == 1
+    return 0
+  end
+  if ln <= 0
+    return 0 - 1
+  end
+  if ln > 64
+    return 0 - 1
+  end
+  buf_copy(jtp_buf, jc_arg, 0, 0, ln)
+  return jtp_parse_name(0, ln)
+end
+
+# Return the confirmed profile, or 0 when conversion is declined.  The
+# interactive contract is intentionally explicit: type JTQ4 (or another
+# allowed profile) and press Enter.  A single y/Y remains a compatibility
+# shortcut for accepting the suggestion; words beginning with y are not
+# accepted as confirmation.  --yes is the explicit non-interactive path.
+fn jc_confirm(suggested, device_max, fit_max)
+  if jc_cfg[0] == 1
+    return suggested
+  end
+  print("Device JTQ ceiling: ")
+  print(device_max)
+  print("RAM fit ceiling: ")
+  print(fit_max)
+  print("Suggested JTQ profile: ")
+  print(suggested)
+  print("Type JTQ2, JTQ4, JTQ8 or JTQ16 and press Enter:")
+  n = stdin_line(jc_answer, 32)
+  if n <= 0
+    return 0
+  end
+  if n == 1
+    c = u8_read(jc_answer, 0)
+    if c == 121
+      return suggested
+    end
+    if c == 89
+      return suggested
+    end
+  end
+  if n > 64
+    return 0
+  end
+  buf_copy(jtp_buf, jc_answer, 0, 0, n)
+  chosen = jtp_parse_name(0, n)
+  if chosen < 0
+    print("invalid JTQ profile; conversion declined")
+    return 0
+  end
+  if jtp_profile_allowed(chosen, device_max) == 0
+    print("profile exceeds device capacity; conversion declined")
+    return 0
+  end
+  if jtp_profile_allowed(chosen, fit_max) == 0
+    print("profile exceeds RAM capacity; conversion declined")
+    return 0
+  end
+  return chosen
+end
+
+fn jc_usage()
+  print("usage: jtq_convert <in.gguf> <out.gguf> [--preset 2|4|8|16|auto] [--jtq NAME] [--quality F] [--yes] [--no-sqnr] [--keep-embd|--quant-embd] [--threads N]")
+  return 0
+end
+
+fn jc_main()
+  jc_init_iq4nl()
+  jc_tot_sig[0] = 0.0
+  jc_tot_err[0] = 0.0
+  jc_tot_max[0] = 0.0
+  jc_cfg[0] = 0
+  jc_cfg[1] = 1
+  jc_cfg[2] = 1
+  # 3=explicit profile, 4=device ceiling, 5=minimum source bits,
+  # 6=eligible source bytes, 7=automatic-selection flag.
+  jc_cfg[3] = 0
+  jc_cfg[4] = 0
+  jc_cfg[5] = 32
+  jc_cfg[6] = 0
+  jc_cfg[7] = 1
+  # Automatic device selection is the default.  An explicit --preset still
+  # requires confirmation unless --yes is supplied for automation.
+  p = 0
+  threshold = -1.0
+  na = argc()
+  if na == 2
+    al = argv(jc_arg, 1)
+    if str_eq(jc_arg, 0, al, "--help") == 1
+      return jc_usage()
+    end
+    if str_eq(jc_arg, 0, al, "-h") == 1
+      return jc_usage()
+    end
+  end
+  if na < 3
+    jc_usage()
+    return 1
+  end
+  in_len = argv(jc_in_path, 1)
+  out_len = argv(jc_out_path, 2)
+  if in_len <= 0
+    return 1
+  end
+  if out_len <= 0
+    return 1
+  end
+  ai = 3
+  while ai < na
+    al = argv(jc_arg, ai)
+    if str_eq(jc_arg, 0, al, "--preset") == 1
+      ai = ai + 1
+      if ai >= na
+        return 1
+      end
+      pl = argv(jc_arg, ai)
+      p = jc_profile_arg(pl)
+      if p < 0
+        print("invalid JTQ profile")
+        return 1
+      end
+      jc_cfg[3] = 1
+    elif str_eq(jc_arg, 0, al, "--jtq") == 1
+      ai = ai + 1
+      if ai >= na
+        return 1
+      end
+      pl = argv(jc_arg, ai)
+      p = jc_profile_arg(pl)
+      if p < 0
+        return 1
+      end
+      jc_cfg[3] = 1
+    elif str_eq(jc_arg, 0, al, "--quality") == 1
+      ai = ai + 1
+      if ai >= na
+        return 1
+      end
+      ql = argv(jc_arg, ai)
+      threshold = jc_parse_float(ql)
+      if threshold < 0.0
+        if threshold != -1.0
+          return 1
+        end
+      end
+    elif str_eq(jc_arg, 0, al, "--yes") == 1
+      jc_cfg[0] = 1
+    elif str_eq(jc_arg, 0, al, "--no-sqnr") == 1
+      jc_cfg[2] = 0
+    elif str_eq(jc_arg, 0, al, "--keep-embd") == 1
+      jc_cfg[1] = 0
+    elif str_eq(jc_arg, 0, al, "--quant-embd") == 1
+      jc_cfg[1] = 1
+    elif str_eq(jc_arg, 0, al, "--threads") == 1
+      # Conversion is deliberately deterministic and single-threaded for now.
+      ai = ai + 1
+      if ai >= na
+        return 1
+      end
+    else
+      print("unknown converter option")
+      return 1
+    end
+    ai = ai + 1
+  end
+  in_fd = file_open(jc_in_path, in_len)
+  if in_fd < 0
+    print("cannot open input")
+    return 1
+  end
+  fsz = file_size(in_fd)
+  if fsz < 24
+    file_close(in_fd)
+    return 1
+  end
+  magic = jc_u32(in_fd, 0)
+  ver = jc_u32(in_fd, 4)
+  if magic != 0x46554747
+    file_close(in_fd)
+    print("not a GGUF file")
+    return 1
+  end
+  if ver != 2
+    if ver != 3
+      file_close(in_fd)
+      return 1
+    end
+  end
+  nt = jc_u64(in_fd, 8)
+  nkv = jc_u64(in_fd, 16)
+  if nt < 0
+    file_close(in_fd)
+    return 1
+  end
+  if nt > 4096
+    file_close(in_fd)
+    return 1
+  end
+  if nkv < 0
+    file_close(in_fd)
+    return 1
+  end
+  pos = 24
+  align = 32
+  k = 0
+  while k < nkv
+    klen = jc_u64(in_fd, pos)
+    if klen < 0
+      file_close(in_fd)
+      return 1
+    end
+    pos = pos + 8
+    key_len = 0
+    if klen <= 255
+      got = file_read_at(jc_io, in_fd, pos, klen)
+      if got != klen
+        file_close(in_fd)
+        return 1
+      end
+      buf_copy(jc_key, jc_io, 0, 0, klen)
+      key_len = klen
+    end
+    pos = pos + klen
+    vt = jc_u32(in_fd, pos)
+    pos = pos + 4
+    if key_len == 17
+      if str_eq(jc_key, 0, 17, "general.alignment") == 1
+        if vt == 4
+          av = jc_u32(in_fd, pos)
+          if av > 0
+            align = av
+          end
+        end
+      end
+    end
+    pos = jc_skip_val(in_fd, pos, vt, fsz)
+    if pos < 0
+      file_close(in_fd)
+      return 1
+    end
+    k = k + 1
+  end
+  kv_end = pos
+  name_cur = 0
+  i = 0
+  while i < nt
+    nlen = jc_u64(in_fd, pos)
+    if nlen < 0
+      file_close(in_fd)
+      return 1
+    end
+    pos = pos + 8
+    if nlen > 255
+      file_close(in_fd)
+      return 1
+    end
+    got = file_read_at(jc_io, in_fd, pos, nlen)
+    if got != nlen
+      file_close(in_fd)
+      return 1
+    end
+    jc_t_noff[i] = name_cur
+    jc_t_nlen[i] = nlen
+    buf_copy(jc_names, jc_io, name_cur, 0, nlen)
+    name_cur = name_cur + nlen
+    if name_cur > 262144
+      file_close(in_fd)
+      return 1
+    end
+    pos = pos + nlen
+    nd = jc_u32(in_fd, pos)
+    pos = pos + 4
+    if nd < 1
+      file_close(in_fd)
+      return 1
+    end
+    if nd > 4
+      file_close(in_fd)
+      return 1
+    end
+    jc_t_nd[i] = nd
+    jc_t_d0[i] = 1
+    jc_t_d1[i] = 1
+    jc_t_d2[i] = 1
+    jc_t_d3[i] = 1
+    nelem = 1
+    d = 0
+    while d < nd
+      dv = jc_u64(in_fd, pos)
+      if dv <= 0
+        file_close(in_fd)
+        return 1
+      end
+      pos = pos + 8
+      if d == 0
+        jc_t_d0[i] = dv
+      elif d == 1
+        jc_t_d1[i] = dv
+      elif d == 2
+        jc_t_d2[i] = dv
+      else
+        jc_t_d3[i] = dv
+      end
+      nelem = nelem * dv
+      d = d + 1
+    end
+    typ = jc_u32(in_fd, pos)
+    ooff = jc_u64(in_fd, pos + 4)
+    pos = pos + 12
+    obyt = jc_tensor_bytes(typ, nelem)
+    if obyt < 0
+      file_close(in_fd)
+      print("unsupported input tensor layout")
+      return 1
+    end
+    jc_t_typ[i] = typ
+    jc_t_ooff[i] = ooff
+    jc_t_obyt[i] = obyt
+    jc_t_ntyp[i] = typ
+    jc_t_conv[i] = jc_should_convert(i, jc_cfg[1])
+    if jc_t_conv[i] != 0
+      jc_cfg[6] = jc_cfg[6] + obyt
+      ib = jc_input_bits(typ)
+      if ib > 0
+        if ib < jc_cfg[5]
+          jc_cfg[5] = ib
+        end
+      end
+    end
+    i = i + 1
+  end
+  data_start = jc_align_up(pos, align)
+  if data_start > fsz
+    file_close(in_fd)
+    return 1
+  end
+
+  # Select only after the GGUF tensor directory is known.  This avoids the
+  # old whole-file/F32-biased estimate and lets the policy use the actual
+  # eligible source widths and bytes.  No output is created before the user
+  # confirms the typed profile.
+  avail_mb = 0
+  rc = ram_detect()
+  if rc == 1
+    avail_mb = sr_tmp_kb[1] / 1024
+  end
+  cores = cpu_detect_online()
+  if avail_mb <= 0
+    # Fail closed to the most constrained policy when /proc is unavailable.
+    # jtp_device_max uses 512 MiB as its lower threshold, so use 511 here.
+    avail_mb = 511
+    print("RAM detection unavailable; using conservative device policy")
+  end
+  device_max = jtp_device_max(avail_mb, cores)
+  if device_max < 0
+    file_close(in_fd)
+    return 1
+  end
+  jc_cfg[4] = device_max
+  # fit_max is the ceiling for both automatic selection and a typed alternate
+  # profile.  Keep the JTQ2 fallback only for automatic/streaming operation;
+  # an explicitly requested profile must actually fit the RAM estimate.
+  fit_max = device_max
+  if jc_cfg[6] > 0
+    fit_max = jtp_fit_max(avail_mb, jc_cfg[6], jc_cfg[5], cores)
+    if fit_max < 0
+      file_close(in_fd)
+      print("invalid device policy input")
+      return 1
+    end
+  end
+  if p == 0
+    if jc_cfg[6] > 0
+      p = fit_max
+    else
+      p = device_max
+    end
+    jc_cfg[7] = 1
+    if jc_cfg[6] > 0
+      if jtp_profile_fits(avail_mb, jc_cfg[6], jc_cfg[5], cores, p) == 0
+        print("estimated converted size exceeds RAM budget; streaming may be required")
+      end
+    end
+  else
+    jc_cfg[7] = 0
+    if p > device_max
+      file_close(in_fd)
+      print("requested JTQ profile exceeds device capacity")
+      return 1
+    end
+    if jc_cfg[6] > 0
+      if jtp_profile_fits(avail_mb, jc_cfg[6], jc_cfg[5], cores, p) == 0
+        file_close(in_fd)
+        print("requested JTQ profile exceeds RAM capacity")
+        return 1
+      end
+    end
+  end
+  if jtq_profile_ok(p) == 0
+    file_close(in_fd)
+    return 1
+  end
+  confirmed = jc_confirm(p, device_max, fit_max)
+  if confirmed <= 0
+    file_close(in_fd)
+    print("conversion declined")
+    return 1
+  end
+  p = confirmed
+  out_fd = file_open_wr(jc_out_path, out_len)
+  if out_fd < 0
+    file_close(in_fd)
+    print("cannot open output")
+    return 1
+  end
+  rc = jc_copy_range(in_fd, 0, out_fd, 0, kv_end)
+  if rc < 0
+    file_close(in_fd)
+    file_close(out_fd)
+    return 1
+  end
+  out_pos = kv_end
+  i = 0
+  while i < nt
+    nlen = jc_t_nlen[i]
+    rc = jc_w64(out_fd, out_pos, nlen)
+    if rc < 0
+      file_close(in_fd)
+      file_close(out_fd)
+      return 1
+    end
+    out_pos = rc
+    noff = jc_t_noff[i]
+    j = 0
+    while j < nlen
+      u8_write(jc_wo, j, u8_read(jc_names, noff + j))
+      j = j + 1
+    end
+    rc = jc_write(out_fd, out_pos, nlen)
+    if rc < 0
+      file_close(in_fd)
+      file_close(out_fd)
+      return 1
+    end
+    out_pos = rc
+    nd = jc_t_nd[i]
+    rc = jc_w32(out_fd, out_pos, nd)
+    if rc < 0
+      file_close(in_fd)
+      file_close(out_fd)
+      return 1
+    end
+    out_pos = rc
+    d = 0
+    while d < nd
+      dv = jc_t_d0[i]
+      if d == 1
+        dv = jc_t_d1[i]
+      elif d == 2
+        dv = jc_t_d2[i]
+      elif d == 3
+        dv = jc_t_d3[i]
+      end
+      rc = jc_w64(out_fd, out_pos, dv)
+      if rc < 0
+        file_close(in_fd)
+        file_close(out_fd)
+        return 1
+      end
+      out_pos = rc
+      d = d + 1
+    end
+    jc_t_info_pos[i] = out_pos
+    rc = jc_w32(out_fd, out_pos, jc_t_typ[i])
+    if rc < 0
+      file_close(in_fd)
+      file_close(out_fd)
+      return 1
+    end
+    out_pos = rc
+    rc = jc_w64(out_fd, out_pos, 0)
+    if rc < 0
+      file_close(in_fd)
+      file_close(out_fd)
+      return 1
+    end
+    out_pos = rc
+    i = i + 1
+  end
+  out_data_start = jc_align_up(out_pos, align)
+  rc = jc_write_zeros(out_fd, out_pos, out_data_start - out_pos)
+  if rc < 0
+    file_close(in_fd)
+    file_close(out_fd)
+    return 1
+  end
+  out_pos = out_data_start
+  cur_off = 0
+  converted = 0
+  tot_orig = 0
+  tot_new = 0
+  i = 0
+  while i < nt
+    aligned = jc_align_up(cur_off, align)
+    if aligned > cur_off
+      rc = jc_write_zeros(out_fd, out_pos, aligned - cur_off)
+      if rc < 0
+        file_close(in_fd)
+        file_close(out_fd)
+        return 1
+      end
+      out_pos = out_pos + aligned - cur_off
+      cur_off = aligned
+    end
+    jc_t_noff_out[i] = cur_off
+    obyt = jc_t_obyt[i]
+    tot_orig = tot_orig + obyt
+    if jc_t_conv[i] != 0
+      nbyt = jc_encode_tensor(in_fd, i, data_start, out_fd, out_pos, p, threshold, jc_cfg[2])
+      if nbyt < 0
+        file_close(in_fd)
+        file_close(out_fd)
+        print("tensor encoding failed")
+        return 1
+      end
+      jc_t_ntyp[i] = jtq_ggml_type(p)
+      converted = converted + 1
+    else
+      nbyt = jc_copy_range(in_fd, data_start + jc_t_ooff[i], out_fd, out_pos, obyt)
+      if nbyt < 0
+        file_close(in_fd)
+        file_close(out_fd)
+        return 1
+      end
+      nbyt = obyt
+    end
+    out_pos = out_pos + nbyt
+    cur_off = cur_off + nbyt
+    tot_new = tot_new + nbyt
+    i = i + 1
+  end
+  i = 0
+  while i < nt
+    ip = jc_t_info_pos[i]
+    rc = jc_w32(out_fd, ip, jc_t_ntyp[i])
+    if rc < 0
+      file_close(in_fd)
+      file_close(out_fd)
+      return 1
+    end
+    rc = jc_w64(out_fd, ip + 4, jc_t_noff_out[i])
+    if rc < 0
+      file_close(in_fd)
+      file_close(out_fd)
+      return 1
+    end
+    i = i + 1
+  end
+  file_close(in_fd)
+  file_close(out_fd)
+  print("JTQ conversion complete")
+  print(converted)
+  print(tot_orig)
+  print(tot_new)
+  if jc_cfg[2] == 1
+    if converted > 0
+      if jc_tot_err[0] <= 0.0
+        print(999.0)
+      else
+        print(10.0 * jtq_ln(jc_tot_sig[0] / jc_tot_err[0]) * 0.4342944819032518)
+      end
+      print(jc_tot_max[0])
+    end
+  end
+  return 0
+end
+
+jc_rc = jc_main()
+return jc_rc

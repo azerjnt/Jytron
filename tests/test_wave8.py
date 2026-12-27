@@ -25,6 +25,7 @@ sys.path.insert(0, str(ROOT / "jytron-pack-b" / "arac"))
 sys.path.insert(0, str(ROOT / "tests"))
 
 from run_arm64_emu import LinuxAArch64Emu  # type: ignore
+from tests.jy_test_utils import transformer_stream_source
 import test_wave7 as tw7  # type: ignore
 
 
@@ -239,7 +240,7 @@ print(file_mmap_close(meta))
 
     def test_transformer_stream_fp16_kv_chunked_large_dim_and_cli_build(self) -> None:
         # 1. FP16 KV pack8 round-trip + overflow clamp + /proc/meminfo probe
-        ts_src = (ROOT / "lib" / "transformer_stream.jy").read_text(encoding="utf-8")
+        ts_src = transformer_stream_source(ROOT)
         with tempfile.TemporaryDirectory() as td:
             kv_jy = os.path.join(td, "kv.jy")
             Path(kv_jy).write_text(ts_src + """

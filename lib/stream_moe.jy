@@ -1,6 +1,8 @@
 # lib/stream_moe.jy - Phase 2: pread64 layer streaming & MoE LRU expert cache
 # Pure Jytron (zero Python, zero C11, zero libc).
 # Depends on lib/jq4k.jy (jq_wbuf, jq_out_f, jq4k_asym64_row_bytes, jq4k_asym64_dot_q8).
+# JoE owns the routing semantics; the cache remains a separate streaming concern.
+include "joe.jy"
 
 pack8 sm_cache_buf[16384]
 pack8 sm_tmp_slot[4096]
@@ -149,28 +151,15 @@ f32 sm_router_logits[64]
 array sm_router_ids[8]
 f32 sm_router_weights[8]
 
-# Safe iterative exp(x) for x <= 0 using range-halving (x/16)^16 (max err < 1e-4, zero libm)
+# Backwards-compatible helper; JoE owns the implementation and semantics.
 fn moe_exp_neg(x)
-  if x >= 0.0
-    return 1.0
-  end
-  if x < (0.0 - 20.0)
-    return 0.0
-  end
-  t = x * 0.0625
-  s = 1.0 + t * (1.0 + t * (0.5 + t * (0.166667 + t * 0.041667)))
-  if s < 0.0
-    s = 0.0
-  end
-  s = s * s
-  s = s * s
-  s = s * s
-  s = s * s
-  return s
+  return joe_exp_neg(x)
 end
 
-# Select top-k experts from sm_router_logits[0..n_exp-1] and compute normalized softmax weights
-# in sm_router_ids[0..k-1] and sm_router_weights[0..k-1]. Returns selected k.
+# Select top-k experts through JoE.  JoE computes the full-softmax first and
+# then renormalizes the selected weights; this is intentionally not the old
+# selected-logit-only approximation.  The public sm_router_* buffers remain as
+# the cache/prefetch interface used by existing callers.
 fn moe_topk_route(n_exp, k)
   if n_exp < 1
     return 0
@@ -187,52 +176,22 @@ fn moe_topk_route(n_exp, k)
   if k > n_exp
     k = n_exp
   end
-  sel = 0
-  while sel < k
-    best_i = 0 - 1
-    best_v = 0.0 - bits_f64(0x47efffffe0000000)
-    i = 0
-    while i < n_exp
-      used = 0
-      j = 0
-      while j < sel
-        if sm_router_ids[j] == i
-          used = 1
-        end
-        j = j + 1
-      end
-      if used == 0
-        lv = sm_router_logits[i]
-        if lv > best_v
-          best_v = lv
-          best_i = i
-        end
-      end
-      i = i + 1
-    end
-    sm_router_ids[sel] = best_i
-    sm_router_weights[sel] = best_v
-    sel = sel + 1
+  i = 0
+  while i < n_exp
+    joe_logits[i] = sm_router_logits[i]
+    i = i + 1
   end
-  # Max-shifted softmax over selected top-k logits
-  mx = sm_router_weights[0]
-  se = 0.0
+  rc = joe_route(n_exp, k, 1)
+  if rc < 0
+    return 0
+  end
   j = 0
-  while j < k
-    ev = moe_exp_neg(sm_router_weights[j] - mx)
-    sm_router_weights[j] = ev
-    se = se + ev
+  while j < rc
+    sm_router_ids[j] = joe_ids[j]
+    sm_router_weights[j] = joe_weights[j]
     j = j + 1
   end
-  if se > 0.0
-    inv = 1.0 / se
-    j = 0
-    while j < k
-      sm_router_weights[j] = sm_router_weights[j] * inv
-      j = j + 1
-    end
-  end
-  return k
+  return rc
 end
 
 array sm_expert_load[64]
@@ -273,37 +232,48 @@ fn moe_prefetch_plan(n_experts, k)
 end
 
 fn moe_batched_route(n_tokens, n_experts, k)
-  # Route n_tokens tokens (logits in sm_batch_logits[t*n_experts + e]), accumulate per-expert load
+  # Route n_tokens tokens through JoE's batch implementation.  Keeping one
+  # router prevents the streaming cache and transformer paths from drifting
+  # in softmax, tie-breaking or selected-weight normalization semantics.
   if n_tokens <= 0
     return 0
-  elif n_experts <= 0
-    return 0 - 1
-  elif n_experts > 64
-    return 0 - 1
-  elif n_tokens * n_experts > 512
+  end
+  if n_experts <= 0
     return 0 - 1
   end
-  e = 0
-  while e < n_experts
-    sm_expert_load[e] = 0
-    e = e + 1
+  if n_experts > 64
+    return 0 - 1
+  end
+  if n_tokens * n_experts > 512
+    return 0 - 1
+  end
+  if k < 1
+    return 0 - 1
+  end
+  if k > 8
+    k = 8
+  end
+  if k > n_experts
+    k = n_experts
   end
   t = 0
   while t < n_tokens
     base = t * n_experts
     e = 0
     while e < n_experts
-      sm_router_logits[e] = sm_batch_logits[base + e]
+      joe_batch_logits[base + e] = sm_batch_logits[base + e]
       e = e + 1
     end
-    sk = moe_topk_route(n_experts, k)
-    j = 0
-    while j < sk
-      eid = sm_router_ids[j]
-      sm_expert_load[eid] = sm_expert_load[eid] + 1
-      j = j + 1
-    end
     t = t + 1
+  end
+  rc = joe_batch_route(n_tokens, n_experts, k, 1, 0)
+  if rc < 0
+    return rc
+  end
+  e = 0
+  while e < n_experts
+    sm_expert_load[e] = joe_load[e]
+    e = e + 1
   end
   return n_tokens
 end

@@ -1,0 +1,199 @@
+# New JTQ codec smoke/regression tests; pure Jytron.
+include "../../lib/jtq.jy"
+
+array tn_status[1]
+array tn_seq[1]
+fn tn_check(c)
+  tn_seq[0] = tn_seq[0] + 1
+  if c != 1
+    tn_status[0] = 0
+    print("FAIL JTQ")
+    print(tn_seq[0])
+    print(c)
+  end
+  return 0
+end
+
+fn tn_main()
+  tn_status[0] = 1
+  tn_seq[0] = 0
+  tn_check(jtq_profile_ok(2) == 1)
+  tn_check(jtq_profile_ok(4) == 1)
+  tn_check(jtq_profile_ok(8) == 1)
+  tn_check(jtq_profile_ok(16) == 1)
+  tn_check(jtq_profile_ok(3) == 0)
+  tn_check(jtq_ggml_type(2) == 101)
+  tn_check(jtq_ggml_type(4) == 102)
+  tn_check(jtq_ggml_type(8) == 103)
+  tn_check(jtq_ggml_type(16) == 104)
+  tn_check(jtq_block_bytes(2, 0) == 70)
+  tn_check(jtq_block_bytes(4, 0) == 134)
+  tn_check(jtq_block_bytes(8, 0) == 262)
+  tn_check(jtq_block_bytes(16, 1) == 514)
+  tn_check(jtq_f16_to_f64(0) == 0.0)
+  tn_check(jtq_f16_to_f64(0x3C00) == 1.0)
+  tn_check(jtq_f16_to_f64(0xC000) == -2.0)
+  tn_check(jtq_f64_to_f16(1.0) == 0x3C00)
+  tn_check(jtq_f64_to_f16(-2.0) == 0xC000)
+  i = 0
+  while i < 256
+    jtq_vals[i] = ((i % 17) - 8) * 0.125
+    i = i + 1
+  end
+  p = 2
+  while p <= 16
+    if p == 2
+      n = jtq_encode_block(2, 0.5)
+      tn_check(n > 0)
+      if n > 0
+        m = jtq_decode_block(2, 0)
+        tn_check(m == n)
+      end
+    elif p == 4
+      n = jtq_encode_block(4, 0.5)
+      tn_check(n > 0)
+      if n > 0
+        m = jtq_decode_block(4, 0)
+        tn_check(m == n)
+      end
+    elif p == 8
+      n = jtq_encode_block(8, 0.5)
+      tn_check(n > 0)
+      if n > 0
+        m = jtq_decode_block(8, 0)
+        tn_check(m == n)
+      end
+    else
+      n = jtq_encode_block(16, 0.5)
+      tn_check(n == 514)
+      m = jtq_decode_block(16, 0)
+      tn_check(m == 514)
+    end
+    p = p * 2
+  end
+  return tn_status[0] - 1
+end
+
+f32 tr_ref[1024]
+pack8 tr_path[64]
+
+fn tr_make_tensor()
+  str_put(tr_path, 0, "/tmp/jtq_new_tensor.bin")
+  fd = file_open_wr(tr_path, 28)
+  if fd < 0
+    return -1
+  end
+  ds = jtq_write_header(fd, 2, 512, 16, 0, 1)
+  if ds != 64
+    file_close(fd)
+    return -2
+  end
+  if jtq_write_blank_offsets(fd, 2) != 0
+    file_close(fd)
+    return -3
+  end
+  pos = ds
+  r = 0
+  while r < 2
+    tn_check(jtq_set_row_offset(r, pos) == 0)
+    b = 0
+    while b < 2
+      i = 0
+      while i < 256
+        v = ((i + b * 31 + r * 7) % 23 - 11) * 0.0625
+        jtq_vals[i] = v
+        tr_ref[r * 512 + b * 256 + i] = v
+        i = i + 1
+      end
+      n = jtq_encode_block(16, 0.5)
+      if n <= 0
+        file_close(fd)
+        return -4
+      end
+      mode = jtq_r16(0)
+      wn = jtq_write_block(fd, pos, 16, mode)
+      if wn != n
+        file_close(fd)
+        return -5
+      end
+      pos = pos + n
+      b = b + 1
+    end
+    tn_check(jtq_set_row_offset(r + 1, pos) == 0)
+    r = r + 1
+  end
+  tn_check(jtq_write_header(fd, 2, 512, 16, pos - ds, 1) == ds)
+  tn_check(jtq_write_row_offsets(fd, 2) == 0)
+  file_close(fd)
+  return pos
+end
+
+fn tr_check_tensor()
+  total = tr_make_tensor()
+  tn_check(total > 64)
+  fd = file_open(tr_path, 28)
+  tn_check(fd >= 0)
+  tn_check(jtq_validate_tensor(fd, 0) == 0)
+  i = 0
+  while i < 512
+    jtq_mv_x[i] = (i % 13 - 6) * 0.03125
+    i = i + 1
+  end
+  rc = jtq_matvec_fd(fd, 0, 2, 512)
+  tn_check(rc == 2)
+  r = 0
+  while r < 2
+    acc = 0.0
+    i = 0
+    while i < 512
+      acc = acc + tr_ref[r * 512 + i] * jtq_mv_x[i]
+      i = i + 1
+    end
+    # JTQ4 is lossy; require a useful but explicit tolerance, not bit parity.
+    d = acc - jtq_mv_out[r]
+    if d < 0.0
+      d = 0.0 - d
+    end
+    tn_check(d < 0.02)
+    r = r + 1
+  end
+  file_close(fd)
+  return 0
+end
+
+fn tr_fallback_test()
+  i = 0
+  while i < 256
+    jtq_vals[i] = 0.0
+    i = i + 1
+  end
+  jtq_vals[17] = 100.0
+  n = jtq_encode_block(2, 0.0)
+  print(n)
+  print(jtq_r16(0))
+  tn_check(n == 514)
+  tn_check(jtq_r16(0) == 1)
+  rc = jtq_decode_block(2, 0)
+  print(rc)
+  print(jtq_rec[17])
+  tn_check(rc == 514)
+  tn_check(jtq_rec[17] == 100.0)
+  rc = jtq_measure_block(2)
+  print(rc)
+  print(jtq_quality[2])
+  tn_check(rc == 0)
+  tn_check(jtq_quality[2] <= 0.001)
+  return 0
+end
+
+tr_rc = tn_main()
+tr_check_tensor()
+tr_fallback_test()
+if tr_rc == 0
+  if tn_status[0] == 1
+    print("TEST JTQ NEW ALL PASSED")
+    return 0
+  end
+end
+print("TEST JTQ NEW FAILED")
+return 1

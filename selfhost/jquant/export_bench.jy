@@ -1,11 +1,11 @@
-# selfhost/jquant/export_bench.jy — Pure-Jytron JTQ2 v3 vs Q2_K Benchmark & Layout Verifier (Phase 2)
+# selfhost/jquant/export_bench.jy — Pure-Jytron JTQ2 v3 vs F16 Benchmark & Layout Verifier (Phase 2)
 # Mirrors native/jquant/jtq2_export_bench.c RNG (xorshift64* 0x51A7C0DECAFEBABE) and layout metrics.
 
 include "vq2d.jy"
 
 array eb_rng[1]
 array eb_meta[4]
-# eb_meta: [0]=q2k_bytes, [1]=jtq2_bytes, [2]=saved_bytes, [3]=saved_permille
+# eb_meta: [0]=f16_bytes, [1]=jtq2_bytes, [2]=saved_bytes, [3]=saved_permille
 
 fn eb_rng_init(seed)
   eb_rng[0] = seed
@@ -21,10 +21,9 @@ fn eb_rng_u64()
   return x * 0x2545F4914F6CDD1D
 end
 
-fn eb_q2k_tensor_bytes(rows, cols)
-  # Standard ggml Q2_K: 84 bytes per 256 weights
-  nb = (cols + 255) / 256
-  return rows * nb * 84
+fn eb_f16_tensor_bytes(rows, cols)
+  # F16 is the supported lossless baseline; removed Q2_K/type 10 is rejected.
+  return rows * cols * 2
 end
 
 fn eb_jtq2_tensor_bytes(rows, cols, flags, n_esc)
@@ -36,13 +35,13 @@ fn eb_jtq2_tensor_bytes(rows, cols, flags, n_esc)
 end
 
 fn eb_compare(rows, cols, flags, n_esc)
-  q = eb_q2k_tensor_bytes(rows, cols)
+  f = eb_f16_tensor_bytes(rows, cols)
   j = eb_jtq2_tensor_bytes(rows, cols, flags, n_esc)
-  eb_meta[0] = q
+  eb_meta[0] = f
   eb_meta[1] = j
-  eb_meta[2] = q - j
-  if q > 0
-    eb_meta[3] = ((q - j) * 1000) / q
+  eb_meta[2] = f - j
+  if f > 0
+    eb_meta[3] = ((f - j) * 1000) / f
   else
     eb_meta[3] = 0
   end
@@ -56,7 +55,7 @@ if na >= 1
   eb_rng_init(0x51A7C0DECAFEBABE)
   # Qwen2.5-7B hidden shape: 3584x3584, JTQ2 v3 j2 (flags=0, n_esc=0)
   jb = eb_compare(3584, 3584, 0, 0)
-  print("Q2_K 3584x3584 bytes:")
+  print("F16 3584x3584 bytes:")
   print(eb_meta[0])
   print("JTQ2 v3 3584x3584 bytes:")
   print(eb_meta[1])

@@ -1,7 +1,9 @@
 # lib/transformer_stream.jy - Wave 9: Multi-Layer Zero-Libc Streaming GGUF Runner
 # Zero Python, zero C11, zero libc, zero libm. Demand-paged virtual scratch (0 B disk).
-# Supports: F32 (0), F16 (1), Q4_0 (2), Q5_0 (6), Q8_0 (8), Q2_K (10), Q3_K (11),
-#           Q4_K (12), Q6_K (14), IQ4_XS (23) + Q8_0 / ARMv8.0+SDOT fast-paths.
+# Supports: F32 (0), F16 (1), Q4_0 (2), Q5_0 (6), Q8_0 (8), Q3_K (11),
+#           Q4_K (12), Q6_K (14), IQ4_XS (23), JTQ1 (101..104) + Q8_0 / ARMv8.0+SDOT fast-paths.
+include "joe.jy"
+include "jtq.jy"
 # Features: RMSNorm, QKV (+ bias), NeoX RoPE cache, GQA, FP16/INT8 KV + sliding window,
 #           SwiGLU FFN + MoE top-K expert streaming, batched prefill, mmap GGUF vocab,
 #           streaming lm_head with top-K (up to 64) + online NLL.
@@ -38,6 +40,9 @@ f32 ts_mv_x[28672]
 #        [60]=pread_db_idx (0/1), [61]=pread_db_last_layer,
 #        [62]=tail_evict (1 when model > MemAvailable: keep warm layers 0..[54]-1, evict & prefetch tail)
 array ts_st[64]
+# JoE/MoE routing metadata: [0]=disable selected-weight renormalization,
+# [1]=explicit expert_weights_norm seen, [2..3]=reserved.
+array ts_moe_cfg[4]
 pack8 ts_pf_b0[16384]
 pack8 ts_pf_b1[16384]
 array ts_pf_meta[4]
@@ -207,6 +212,11 @@ fn ts_init()
   ts_st[51] = 0
   ts_st[52] = 0
   ts_st[53] = 1
+  i = 0
+  while i < 4
+    ts_moe_cfg[i] = 0
+    i = i + 1
+  end
   ts_st[62] = 0
   np = nproc()
   if np < 1
@@ -1769,23 +1779,89 @@ fn ts_read_kv_uint(pos, vt)
   return 0 - 1
 end
 
+fn ts_arch_value_eq(alen, pos, plen)
+  if alen != plen
+    return 0
+  end
+  i = 0
+  while i < plen
+    if ts_u8(pos + 8 + i) != u8_read(ts_pat, i)
+      return 0
+    end
+    i = i + 1
+  end
+  return 1
+end
+
+fn ts_metadata_bool(pos, vt)
+  if vt == 7
+    if ts_u8(pos) != 0
+      return 1
+    end
+    return 0
+  end
+  if vt == 0
+    if ts_u8(pos) != 0
+      return 1
+    end
+    return 0
+  end
+  if vt == 1
+    if ts_u8(pos) != 0
+      return 1
+    end
+    return 0
+  end
+  v = ts_read_kv_uint(pos, vt)
+  if v < 0
+    return -1
+  end
+  if v != 0
+    return 1
+  end
+  return 0
+end
+
 fn ts_record_kv(klen, pos, vt)
-  # general.architecture == "olmoe" => OLMoE disables top-K MoE weight renormalization (norm_w=false)
+  # {arch}.expert_weights_norm overrides the architecture default.  The
+  # explicit flag is remembered so KV order cannot change the result.
+  str_put(ts_pat, 0, "expert_weights_norm")
+  if ts_key_ends(klen, 19) == 1
+    bv = ts_metadata_bool(pos, vt)
+    if bv >= 0
+      if bv == 0
+        ts_moe_cfg[0] = 1
+      else
+        ts_moe_cfg[0] = 0
+      end
+      ts_moe_cfg[1] = 1
+    end
+    return 0
+  end
+  # Architecture defaults are used only when the explicit key is absent.
+  # ts_st[51] remains the OLMoE chat-format flag; MoE normalization has its
+  # own ts_moe_cfg[0] state so the two features cannot overwrite each other.
   str_put(ts_pat, 0, "general.architecture")
   if ts_key_ends(klen, 20) == 1
     if vt == 8
       alen = ts_u64(pos)
-      if alen == 5
-        if ts_u8(pos + 8) == 'o'
-          if ts_u8(pos + 9) == 'l'
-            if ts_u8(pos + 10) == 'm'
-              if ts_u8(pos + 11) == 'o'
-                if ts_u8(pos + 12) == 'e'
-                  ts_st[51] = 1
-                end
-              end
-            end
-          end
+      str_put(ts_pat, 0, "olmoe")
+      if ts_arch_value_eq(alen, pos, 5) == 1
+        ts_st[51] = 1
+        if ts_moe_cfg[1] == 0
+          ts_moe_cfg[0] = 1
+        end
+      end
+      str_put(ts_pat, 0, "qwen2moe")
+      if ts_arch_value_eq(alen, pos, 8) == 1
+        if ts_moe_cfg[1] == 0
+          ts_moe_cfg[0] = 1
+        end
+      end
+      str_put(ts_pat, 0, "qwen3moe")
+      if ts_arch_value_eq(alen, pos, 8) == 1
+        if ts_moe_cfg[1] == 0
+          ts_moe_cfg[0] = 0
         end
       end
     end
@@ -2591,11 +2667,16 @@ fn ts_row_bytes(ttyp, cols)
     end
     return (cols / 32) * 18
   end
-  if ttyp == 10
-    if (cols % 256) != 0
-      return 0 - 1
+  if ttyp >= 101
+    if ttyp <= 104
+      if (cols % 256) != 0
+        return 0 - 1
+      end
+      # Upper bound for a row: every 256-value block may use the FP16
+      # fallback.  The row-offset table, not this estimate, is authoritative
+      # for JTQ1 range decoding and expert offsets.
+      return (cols / 256) * 514
     end
-    return (cols / 256) * 84
   end
   if ttyp == 100
     # Upper-ish prefetch estimate for JTQ2 v3 / VQ2D-K16 (70B/256 sub32, 74B/256 sub16, ~80B/256 w/ ESC)
@@ -3331,49 +3412,6 @@ fn ts_dot_row_abs(abs_off, typ, cols, r, src_sel)
     end
     return acc
   end
-  if typ == 10
-    nb = cols / 256
-    b = 0
-    while b < nb
-      p = rel + b * 84
-      d = ts_f16_to_f64(u8_read(ts_chunk, p + 80) | (u8_read(ts_chunk, p + 81) << 8))
-      dmin = ts_f16_to_f64(u8_read(ts_chunk, p + 82) | (u8_read(ts_chunk, p + 83) << 8))
-      isb = 0
-      bx = b * 256
-      n = 0
-      while n < 2
-        qp = p + 16 + n * 32
-        sh = 0
-        while sh < 8
-          sc = u8_read(ts_chunk, p + isb)
-          dl = d * float(sc & 15)
-          ml = dmin * float(sc >> 4)
-          isb = isb + 1
-          l = 0
-          while l < 16
-            qv = (u8_read(ts_chunk, qp + l) >> sh) & 3
-            acc = acc + (dl * float(qv) - ml) * ts_src_get(src_sel, bx + l)
-            l = l + 1
-          end
-          sc = u8_read(ts_chunk, p + isb)
-          dl = d * float(sc & 15)
-          ml = dmin * float(sc >> 4)
-          isb = isb + 1
-          l = 0
-          while l < 16
-            qv = (u8_read(ts_chunk, qp + 16 + l) >> sh) & 3
-            acc = acc + (dl * float(qv) - ml) * ts_src_get(src_sel, bx + 16 + l)
-            l = l + 1
-          end
-          bx = bx + 32
-          sh = sh + 2
-        end
-        n = n + 1
-      end
-      b = b + 1
-    end
-    return acc
-  end
   if typ == 11
     nb = cols / 256
     b = 0
@@ -3631,6 +3669,21 @@ fn ts_load_embed(tok_id, d)
   if off < 0
     return 0 - 1
   end
+  if ts_is_jtq_type(typ) == 1
+    if tok_id < 0
+      return 0 - 2
+    end
+    rc = jtq_decode_row_fd(ts_st[0], ts_st[4] + off, tok_id, d)
+    if rc != 0
+      return 0 - 3
+    end
+    i = 0
+    while i < d
+      ts_x[i] = jtq_row_out[i]
+      i = i + 1
+    end
+    return 0
+  end
   rb = ts_row_bytes(typ, d)
   if rb <= 0
     return 0 - 2
@@ -3792,47 +3845,6 @@ fn ts_load_embed(tok_id, d)
           l = l + 1
         end
         half_i = half_i + 1
-      end
-      b = b + 1
-    end
-    return 0
-  end
-  if typ == 10
-    nb = d / 256
-    b = 0
-    while b < nb
-      p = rel + b * 84
-      dm = ts_f16_to_f64(u8_read(ts_chunk, p + 80) | (u8_read(ts_chunk, p + 81) << 8))
-      dmin = ts_f16_to_f64(u8_read(ts_chunk, p + 82) | (u8_read(ts_chunk, p + 83) << 8))
-      isb = 0
-      bx = b * 256
-      n = 0
-      while n < 2
-        qp = p + 16 + n * 32
-        sh = 0
-        while sh < 8
-          sc = u8_read(ts_chunk, p + isb)
-          dl = dm * float(sc & 15)
-          ml = dmin * float(sc >> 4)
-          isb = isb + 1
-          l = 0
-          while l < 16
-            ts_x[bx + l] = dl * float((u8_read(ts_chunk, qp + l) >> sh) & 3) - ml
-            l = l + 1
-          end
-          sc = u8_read(ts_chunk, p + isb)
-          dl = dm * float(sc & 15)
-          ml = dmin * float(sc >> 4)
-          isb = isb + 1
-          l = 0
-          while l < 16
-            ts_x[bx + 16 + l] = dl * float((u8_read(ts_chunk, qp + 16 + l) >> sh) & 3) - ml
-            l = l + 1
-          end
-          bx = bx + 32
-          sh = sh + 2
-        end
-        n = n + 1
       end
       b = b + 1
     end
@@ -4265,9 +4277,9 @@ end
 
 fn ts_matvec_row(slot, cols, r, src_sel)
   if slot < 8
-    return ts_dot_row_abs(ts_st[4] + ts_g_off[slot], ts_g_typ[slot], cols, r, src_sel)
+    return ts_dot_row_tensor(ts_st[4] + ts_g_off[slot], ts_g_typ[slot], cols, r, src_sel)
   end
-  return ts_dot_row_abs(ts_st[4] + ts_t_off[slot], ts_t_typ[slot], cols, r, src_sel)
+  return ts_dot_row_tensor(ts_st[4] + ts_t_off[slot], ts_t_typ[slot], cols, r, src_sel)
 end
 
 # Cache ts_mv_x across consecutive matvecs sharing (src_sel, cols): Q/K/V 3->1, lm_head 38->1!
@@ -4358,16 +4370,6 @@ fn ts_matvec_try_mmap(abs_off, typ, rows, cols, src_sel)
     end
     return 0
   end
-  if typ == 10
-    if cols <= 28672
-      if (cols & 255) == 0
-        tmp = ts_ensure_mv_x(src_sel, cols)
-        rc = q2_k_matvec_mmap(ts_mv_out, ts_mmap_meta, ts_mv_x, abs_off, rows, cols, nt)
-        return 1
-      end
-    end
-    return 0
-  end
   if typ == 11
     if cols <= 28672
       if (cols & 255) == 0
@@ -4449,6 +4451,131 @@ fn ts_matvec_try_mmap(abs_off, typ, rows, cols, src_sel)
   return 0
 end
 
+fn ts_is_jtq_type(typ)
+  if typ >= 101
+    if typ <= 104
+      return 1
+    end
+  end
+  return 0
+end
+
+# Tensor-base/row-range wrapper.  Unlike the legacy mmap builtins, JTQ1 has
+# a header and variable-size row offsets, so a row chunk must always retain
+# the original tensor base rather than guessing a fixed row stride.
+fn ts_matvec_tensor(base_off, typ, first_row, rows, cols, src_sel)
+  if ts_is_jtq_type(typ) == 1
+    if rows <= 0
+      return 0
+    end
+    if rows > 32768
+      return 0
+    end
+    if cols < 256
+      return 0
+    end
+    if cols > 28672
+      return 0
+    end
+    if first_row < 0
+      return 0
+    end
+    tmp = ts_ensure_mv_x(src_sel, cols)
+    i = 0
+    while i < cols
+      jtq_mv_x[i] = ts_mv_x[i]
+      i = i + 1
+    end
+    rc = jtq_matvec_range_fd(ts_st[0], base_off, first_row, rows, cols)
+    if rc != rows
+      return 0
+    end
+    i = 0
+    while i < rows
+      ts_mv_out[i] = jtq_mv_out[i]
+      i = i + 1
+    end
+    return 1
+  end
+  rb = ts_row_bytes(typ, cols)
+  if rb <= 0
+    return 0
+  end
+  return ts_matvec_try_mmap(base_off + first_row * rb, typ, rows, cols, src_sel)
+end
+
+fn ts_dot_row_tensor(base_off, typ, cols, row, src_sel)
+  if ts_is_jtq_type(typ) == 1
+    rc = jtq_decode_row_fd(ts_st[0], base_off, row, cols)
+    if rc != 0
+      return 0.0
+    end
+    acc = 0.0
+    i = 0
+    while i < cols
+      acc = acc + jtq_row_out[i] * ts_src_get(src_sel, i)
+      i = i + 1
+    end
+    return acc
+  end
+  return ts_dot_row_abs(base_off, typ, cols, row, src_sel)
+end
+
+# Return the absolute file offset of an expert's first row.  JTQ1 experts are
+# flattened into one row-offset table by the converter; other formats retain
+# their original fixed-stride layout.
+fn ts_expert_base(base_off, typ, expert, rows_per_expert, fixed_stride)
+  if ts_is_jtq_type(typ) == 1
+    if expert < 0
+      return 0 - 2
+    end
+    if rows_per_expert < 1
+      return 0 - 3
+    end
+    rc = jtq_read_header_at(ts_st[0], base_off)
+    if rc != 0
+      return 0 - 1
+    end
+    if expert > jtq_meta[1] / rows_per_expert
+      return 0 - 4
+    end
+    first = expert * rows_per_expert
+    if first >= jtq_meta[1]
+      return 0 - 4
+    end
+    if rows_per_expert > jtq_meta[1] - first
+      return 0 - 4
+    end
+    rel = jtq_read_row_offset_at(ts_st[0], base_off, first)
+    if rel < 0
+      return rel
+    end
+    return base_off + rel
+  end
+  return base_off + expert * fixed_stride
+end
+
+# Expert-aware wrappers keep the JTQ1 tensor header separate from an
+# expert's first row.  For fixed-stride formats the old payload-base behavior
+# is preserved.
+fn ts_matvec_expert(base_off, typ, expert, rows_per_expert, row, rows, cols, src_sel, fixed_stride)
+  if ts_is_jtq_type(typ) == 1
+    first = expert * rows_per_expert + row
+    return ts_matvec_tensor(base_off, typ, first, rows, cols, src_sel)
+  end
+  expert_off = base_off + expert * fixed_stride
+  return ts_matvec_tensor(expert_off, typ, row, rows, cols, src_sel)
+end
+
+fn ts_dot_expert(base_off, typ, expert, rows_per_expert, row, cols, src_sel, fixed_stride)
+  if ts_is_jtq_type(typ) == 1
+    first = expert * rows_per_expert + row
+    return ts_dot_row_tensor(base_off, typ, cols, first, src_sel)
+  end
+  expert_off = base_off + expert * fixed_stride
+  return ts_dot_row_tensor(expert_off, typ, cols, row, src_sel)
+end
+
 fn ts_stream_ffn_layer(layer, d, ffn, norm_kind)
   lb = layer * 16
   do_fq = 0
@@ -4475,7 +4602,7 @@ fn ts_stream_ffn_layer(layer, d, ffn, norm_kind)
     if ch > 32768
       ch = 32768
     end
-    if ts_matvec_try_mmap(go + r0 * rb_g, gt, ch, d, 1) == 1
+    if ts_matvec_tensor(go, gt, r0, ch, d, 1) == 1
       k = 0
       while k < ch
         ts_gate[r0 + k] = ts_mv_out[k]
@@ -4484,7 +4611,7 @@ fn ts_stream_ffn_layer(layer, d, ffn, norm_kind)
     else
       k = 0
       while k < ch
-        ts_gate[r0 + k] = ts_dot_row_abs(go, gt, d, r0 + k, 1)
+        ts_gate[r0 + k] = ts_dot_row_tensor(go, gt, d, r0 + k, 1)
         k = k + 1
       end
     end
@@ -4499,7 +4626,7 @@ fn ts_stream_ffn_layer(layer, d, ffn, norm_kind)
     if ch > 32768
       ch = 32768
     end
-    if ts_matvec_try_mmap(uo + r0 * rb_u, ut, ch, d, 1) == 1
+    if ts_matvec_tensor(uo, ut, r0, ch, d, 1) == 1
       k = 0
       while k < ch
         ts_up[r0 + k] = ts_mv_out[k]
@@ -4508,7 +4635,7 @@ fn ts_stream_ffn_layer(layer, d, ffn, norm_kind)
     else
       k = 0
       while k < ch
-        ts_up[r0 + k] = ts_dot_row_abs(uo, ut, d, r0 + k, 1)
+        ts_up[r0 + k] = ts_dot_row_tensor(uo, ut, d, r0 + k, 1)
         k = k + 1
       end
     end
@@ -4540,7 +4667,7 @@ fn ts_stream_ffn_layer(layer, d, ffn, norm_kind)
     if ch > 32768
       ch = 32768
     end
-    if ts_matvec_try_mmap(dn + r0 * rb_d, dt, ch, ffn, 2) == 1
+    if ts_matvec_tensor(dn, dt, r0, ch, ffn, 2) == 1
       k = 0
       while k < ch
         ts_out[r0 + k] = ts_mv_out[k]
@@ -4549,7 +4676,7 @@ fn ts_stream_ffn_layer(layer, d, ffn, norm_kind)
     else
       k = 0
       while k < ch
-        ts_out[r0 + k] = ts_dot_row_abs(dn, dt, ffn, r0 + k, 2)
+        ts_out[r0 + k] = ts_dot_row_tensor(dn, dt, ffn, r0 + k, 2)
         k = k + 1
       end
     end
@@ -4655,7 +4782,7 @@ fn ts_stream_moe_layer(layer, d, norm_kind)
   # Router matvec: [n_exp, d] @ ts_xb
   ro = ts_st[4] + ts_l_off[lb + 12]
   rt = ts_l_typ[lb + 12]
-  if ts_matvec_try_mmap(ro, rt, n_exp, d, 1) == 1
+  if ts_matvec_tensor(ro, rt, 0, n_exp, d, 1) == 1
     i = 0
     while i < n_exp
       ts_moe_logits[i] = ts_mv_out[i]
@@ -4665,63 +4792,43 @@ fn ts_stream_moe_layer(layer, d, norm_kind)
   else
     i = 0
     while i < n_exp
-      rv = ts_dot_row_abs(ro, rt, d, i, 1)
+      rv = ts_dot_row_tensor(ro, rt, d, i, 1)
       ts_moe_logits[i] = rv
       ts_joe_raw_l[i] = rv
       i = i + 1
     end
   end
-  # Router softmax
-  mx = ts_moe_logits[0]
-  i = 1
-  while i < n_exp
-    if ts_moe_logits[i] > mx
-      mx = ts_moe_logits[i]
-    end
-    i = i + 1
-  end
-  se = 0.0
+  # JoE owns full-softmax routing and selected-space renormalization.  Keep
+  # the transformer-facing arrays as a thin compatibility view.
   i = 0
   while i < n_exp
-    ev = ts_exp(ts_moe_logits[i] - mx)
-    ts_moe_logits[i] = ev
-    se = se + ev
+    joe_logits[i] = ts_moe_logits[i]
     i = i + 1
   end
-  inv_se = 1.0 / se
-  i = 0
-  while i < n_exp
-    ts_moe_logits[i] = ts_moe_logits[i] * inv_se
-    i = i + 1
+  renormalize = 1
+  if ts_moe_cfg[0] != 0
+    renormalize = 0
   end
-  # Pick top-K experts (descending probability)
+  rc = joe_route(n_exp, k_use, renormalize)
+  if rc < 0
+    return rc
+  end
   ki = 0
-  while ki < k_use
-    best_i = 0
-    best_v = 0.0 - 1.0
-    i = 0
-    while i < n_exp
-      if ts_moe_logits[i] > best_v
-        best_v = ts_moe_logits[i]
-        best_i = i
-      end
-      i = i + 1
-    end
-    ts_moe_idx[ki] = best_i
-    ts_moe_w[ki] = best_v
-    ts_moe_logits[best_i] = 0.0 - 2.0
+  while ki < rc
+    ts_moe_idx[ki] = joe_ids[ki]
+    ts_moe_w[ki] = joe_weights[ki]
     ki = ki + 1
   end
   # JoE Adaptive Top-K (enabled when ts_joe_cfg[0] != 0; default 0 keeps exact OLMoE parity)
-  k_act = k_use
+  k_act = rc
   if ts_joe_cfg[0] != 0
-    if k_use >= 2
+    if rc >= 2
       k_min = ts_joe_cfg[1]
       if k_min < 1
         k_min = 1
       end
-      if k_min > k_use
-        k_min = k_use
+      if k_min > rc
+        k_min = rc
       end
       mass_pm = ts_joe_cfg[2]
       if mass_pm <= 0
@@ -4743,8 +4850,8 @@ fn ts_stream_moe_layer(layer, d, norm_kind)
         cum = 0.0
         decided = 0
         c = 0
-        while c < k_use
-          cum = cum + ts_moe_w[c]
+        while c < rc
+          cum = cum + joe_probs[ts_moe_idx[c]]
           if decided == 0
             if c + 1 >= k_min
               if cum >= target_m
@@ -4756,25 +4863,25 @@ fn ts_stream_moe_layer(layer, d, norm_kind)
           c = c + 1
         end
       end
-    end
-  end
-  ts_joe_cfg[5] = k_act
-  wsum = 0.0
-  ki = 0
-  while ki < k_act
-    wsum = wsum + ts_moe_w[ki]
-    ki = ki + 1
-  end
-  if ts_st[51] == 0
-    if wsum > 0.0
-      inv_w = 1.0 / wsum
-      ki = 0
-      while ki < k_act
-        ts_moe_w[ki] = ts_moe_w[ki] * inv_w
-        ki = ki + 1
+      if renormalize != 0
+        wsum = 0.0
+        ki = 0
+        while ki < k_act
+          wsum = wsum + ts_moe_w[ki]
+          ki = ki + 1
+        end
+        if wsum > 0.0
+          inv_w = 1.0 / wsum
+          ki = 0
+          while ki < k_act
+            ts_moe_w[ki] = ts_moe_w[ki] * inv_w
+            ki = ki + 1
+          end
+        end
       end
     end
   end
+  ts_joe_cfg[5] = k_act
   # JoE online transition learning + load monitoring
   top1_e = ts_moe_idx[0]
   if n_exp <= 32
@@ -4857,9 +4964,18 @@ fn ts_stream_moe_layer(layer, d, norm_kind)
   while ki < k_act
     eid = ts_moe_idx[ki]
     ew = ts_moe_w[ki]
-    go = go_base + eid * exp_g_sz
-    uo = uo_base + eid * exp_u_sz
-    dn = do_base + eid * exp_d_sz
+    go = ts_expert_base(go_base, gt, eid, ffn_e, exp_g_sz)
+    uo = ts_expert_base(uo_base, ut, eid, ffn_e, exp_u_sz)
+    dn = ts_expert_base(do_base, dt, eid, d, exp_d_sz)
+    if go < 0
+      return go
+    end
+    if uo < 0
+      return uo
+    end
+    if dn < 0
+      return dn
+    end
     if ki > 0
       if ts_st[23] == 1
         if gt == 8
@@ -4877,7 +4993,7 @@ fn ts_stream_moe_layer(layer, d, norm_kind)
       if ch > 32768
         ch = 32768
       end
-      if ts_matvec_try_mmap(go + r0 * rb_g, gt, ch, d, 1) == 1
+      if ts_matvec_expert(go_base, gt, eid, ffn_e, r0, ch, d, 1, exp_g_sz) == 1
         k = 0
         while k < ch
           ts_gate[r0 + k] = ts_silu(ts_mv_out[k])
@@ -4886,11 +5002,11 @@ fn ts_stream_moe_layer(layer, d, norm_kind)
       else
         k = 0
         while k < ch
-          ts_gate[r0 + k] = ts_silu(ts_dot_row_abs(go, gt, d, r0 + k, 1))
+          ts_gate[r0 + k] = ts_silu(ts_dot_expert(go_base, gt, eid, ffn_e, r0 + k, d, 1, exp_g_sz))
           k = k + 1
         end
       end
-      if ts_matvec_try_mmap(uo + r0 * rb_u, ut, ch, d, 1) == 1
+      if ts_matvec_expert(uo_base, ut, eid, ffn_e, r0, ch, d, 1, exp_u_sz) == 1
         k = 0
         while k < ch
           ts_gate[r0 + k] = ts_gate[r0 + k] * ts_mv_out[k]
@@ -4899,7 +5015,7 @@ fn ts_stream_moe_layer(layer, d, norm_kind)
       else
         k = 0
         while k < ch
-          ts_gate[r0 + k] = ts_gate[r0 + k] * ts_dot_row_abs(uo, ut, d, r0 + k, 1)
+          ts_gate[r0 + k] = ts_gate[r0 + k] * ts_dot_expert(uo_base, ut, eid, ffn_e, r0 + k, d, 1, exp_u_sz)
           k = k + 1
         end
       end
@@ -4916,7 +5032,7 @@ fn ts_stream_moe_layer(layer, d, norm_kind)
       if ch > 32768
         ch = 32768
       end
-      if ts_matvec_try_mmap(dn + r0 * rb_d, dt, ch, ffn_e, 2) == 1
+      if ts_matvec_expert(do_base, dt, eid, d, r0, ch, ffn_e, 2, exp_d_sz) == 1
         k = 0
         while k < ch
           ts_moe_acc[r0 + k] = ts_moe_acc[r0 + k] + ew * ts_mv_out[k]
@@ -4925,7 +5041,7 @@ fn ts_stream_moe_layer(layer, d, norm_kind)
       else
         k = 0
         while k < ch
-          ts_moe_acc[r0 + k] = ts_moe_acc[r0 + k] + ew * ts_dot_row_abs(dn, dt, ffn_e, r0 + k, 2)
+          ts_moe_acc[r0 + k] = ts_moe_acc[r0 + k] + ew * ts_dot_expert(do_base, dt, eid, d, r0 + k, ffn_e, 2, exp_d_sz)
           k = k + 1
         end
       end
@@ -5154,7 +5270,7 @@ fn ts_stream_full_layer_ex(layer, pos, do_evict)
       if ch > 32768
         ch = 32768
       end
-      if ts_matvec_try_mmap(qo + r0 * rb_q, qt, ch, d, 1) == 1
+      if ts_matvec_tensor(qo, qt, r0, ch, d, 1) == 1
         k = 0
         while k < ch
           ts_q[r0 + k] = ts_mv_out[k]
@@ -5163,7 +5279,7 @@ fn ts_stream_full_layer_ex(layer, pos, do_evict)
       else
         k = 0
         while k < ch
-          ts_q[r0 + k] = ts_dot_row_abs(qo, qt, d, r0 + k, 1)
+          ts_q[r0 + k] = ts_dot_row_tensor(qo, qt, d, r0 + k, 1)
           k = k + 1
         end
       end
@@ -5172,7 +5288,7 @@ fn ts_stream_full_layer_ex(layer, pos, do_evict)
     tmp = ts_add_bias_vec(lb + 9, d, 0)
     ko = ts_st[4] + ts_l_off[lb + 6]
     kt = ts_l_typ[lb + 6]
-    if ts_matvec_try_mmap(ko, kt, kv_dim, d, 1) == 1
+    if ts_matvec_tensor(ko, kt, 0, kv_dim, d, 1) == 1
       r = 0
       while r < kv_dim
         ts_k[r] = ts_mv_out[r]
@@ -5181,14 +5297,14 @@ fn ts_stream_full_layer_ex(layer, pos, do_evict)
     else
       r = 0
       while r < kv_dim
-        ts_k[r] = ts_dot_row_abs(ko, kt, d, r, 1)
+        ts_k[r] = ts_dot_row_tensor(ko, kt, d, r, 1)
         r = r + 1
       end
     end
     tmp = ts_add_bias_vec(lb + 10, kv_dim, 1)
     vo = ts_st[4] + ts_l_off[lb + 7]
     vt = ts_l_typ[lb + 7]
-    if ts_matvec_try_mmap(vo, vt, kv_dim, d, 1) == 1
+    if ts_matvec_tensor(vo, vt, 0, kv_dim, d, 1) == 1
       r = 0
       while r < kv_dim
         ts_v[r] = ts_mv_out[r]
@@ -5197,7 +5313,7 @@ fn ts_stream_full_layer_ex(layer, pos, do_evict)
     else
       r = 0
       while r < kv_dim
-        ts_v[r] = ts_dot_row_abs(vo, vt, d, r, 1)
+        ts_v[r] = ts_dot_row_tensor(vo, vt, d, r, 1)
         r = r + 1
       end
     end
@@ -5252,7 +5368,7 @@ fn ts_stream_full_layer_ex(layer, pos, do_evict)
     if ch > 32768
       ch = 32768
     end
-    if ts_matvec_try_mmap(ao + r0 * rb_a, at, ch, d, 3) == 1
+    if ts_matvec_tensor(ao, at, r0, ch, d, 3) == 1
       k = 0
       while k < ch
         ts_x[r0 + k] = ts_x[r0 + k] + ts_mv_out[k]
@@ -5261,7 +5377,7 @@ fn ts_stream_full_layer_ex(layer, pos, do_evict)
     else
       k = 0
       while k < ch
-        ts_x[r0 + k] = ts_x[r0 + k] + ts_dot_row_abs(ao, at, d, r0 + k, 3)
+        ts_x[r0 + k] = ts_x[r0 + k] + ts_dot_row_tensor(ao, at, d, r0 + k, 3)
         k = k + 1
       end
     end
@@ -5332,14 +5448,14 @@ fn ts_stream_lm_head(vocab, d, target_id)
     if chunk > 32768
       chunk = 32768
     end
-    used_mm = ts_matvec_try_mmap(lo + v0 * rb_lm, lt, chunk, d, 1)
+    used_mm = ts_matvec_tensor(lo, lt, v0, chunk, d, 1)
     k = 0
     while k < chunk
       v = v0 + k
       if used_mm == 1
         lv = ts_mv_out[k]
       else
-        lv = ts_dot_row_abs(lo, lt, d, v, 1)
+        lv = ts_dot_row_tensor(lo, lt, d, v, 1)
       end
       if v == target_id
         tgt_l = lv
@@ -5724,7 +5840,7 @@ fn ts_prefill_layer_gemm(layer, start_p, g0, gm)
       if ts_st[23] == 1
         tmp = ts_quant_act_i8(1, d)
       end
-      if ts_matvec_try_mmap(qo, qt, d, d, 1) == 1
+      if ts_matvec_tensor(qo, qt, 0, d, d, 1) == 1
         i = 0
         while i < d
           ts_bq_b[no + i] = ts_mv_out[i]
@@ -5733,7 +5849,7 @@ fn ts_prefill_layer_gemm(layer, start_p, g0, gm)
       else
         i = 0
         while i < d
-          ts_bq_b[no + i] = ts_dot_row_abs(qo, qt, d, i, 1)
+          ts_bq_b[no + i] = ts_dot_row_tensor(qo, qt, d, i, 1)
           i = i + 1
         end
       end
@@ -5757,7 +5873,7 @@ fn ts_prefill_layer_gemm(layer, start_p, g0, gm)
       if ts_st[23] == 1
         tmp = ts_quant_act_i8(1, d)
       end
-      if ts_matvec_try_mmap(ko, kt, kv_dim, d, 1) == 1
+      if ts_matvec_tensor(ko, kt, 0, kv_dim, d, 1) == 1
         i = 0
         while i < kv_dim
           ts_bk_b[ko_b + i] = ts_mv_out[i]
@@ -5766,7 +5882,7 @@ fn ts_prefill_layer_gemm(layer, start_p, g0, gm)
       else
         i = 0
         while i < kv_dim
-          ts_bk_b[ko_b + i] = ts_dot_row_abs(ko, kt, d, i, 1)
+          ts_bk_b[ko_b + i] = ts_dot_row_tensor(ko, kt, d, i, 1)
           i = i + 1
         end
       end
@@ -5790,7 +5906,7 @@ fn ts_prefill_layer_gemm(layer, start_p, g0, gm)
       if ts_st[23] == 1
         tmp = ts_quant_act_i8(1, d)
       end
-      if ts_matvec_try_mmap(vo, vt, kv_dim, d, 1) == 1
+      if ts_matvec_tensor(vo, vt, 0, kv_dim, d, 1) == 1
         i = 0
         while i < kv_dim
           ts_bv_b[vo_b + i] = ts_mv_out[i]
@@ -5799,7 +5915,7 @@ fn ts_prefill_layer_gemm(layer, start_p, g0, gm)
       else
         i = 0
         while i < kv_dim
-          ts_bv_b[vo_b + i] = ts_dot_row_abs(vo, vt, d, i, 1)
+          ts_bv_b[vo_b + i] = ts_dot_row_tensor(vo, vt, d, i, 1)
           i = i + 1
         end
       end
@@ -5880,7 +5996,7 @@ fn ts_prefill_layer_gemm(layer, start_p, g0, gm)
       if ts_st[23] == 1
         tmp = ts_quant_act_i8(3, d)
       end
-      if ts_matvec_try_mmap(ao, at, d, d, 3) == 1
+      if ts_matvec_tensor(ao, at, 0, d, d, 3) == 1
         i = 0
         while i < d
           ts_bx_n[no + i] = ts_mv_out[i]
@@ -5889,7 +6005,7 @@ fn ts_prefill_layer_gemm(layer, start_p, g0, gm)
       else
         i = 0
         while i < d
-          ts_bx_n[no + i] = ts_dot_row_abs(ao, at, d, i, 3)
+          ts_bx_n[no + i] = ts_dot_row_tensor(ao, at, d, i, 3)
           i = i + 1
         end
       end
@@ -5937,7 +6053,7 @@ fn ts_prefill_layer_gemm(layer, start_p, g0, gm)
       if ts_st[23] == 1
         tmp = ts_quant_act_i8(1, d)
       end
-      if ts_matvec_try_mmap(go, gt, ffn, d, 1) == 1
+      if ts_matvec_tensor(go, gt, 0, ffn, d, 1) == 1
         i = 0
         while i < ffn
           ts_bgate_b[fo + i] = ts_mv_out[i]
@@ -5946,7 +6062,7 @@ fn ts_prefill_layer_gemm(layer, start_p, g0, gm)
       else
         i = 0
         while i < ffn
-          ts_bgate_b[fo + i] = ts_dot_row_abs(go, gt, d, i, 1)
+          ts_bgate_b[fo + i] = ts_dot_row_tensor(go, gt, d, i, 1)
           i = i + 1
         end
       end
@@ -5970,7 +6086,7 @@ fn ts_prefill_layer_gemm(layer, start_p, g0, gm)
       if ts_st[23] == 1
         tmp = ts_quant_act_i8(1, d)
       end
-      if ts_matvec_try_mmap(uo, ut, ffn, d, 1) == 1
+      if ts_matvec_tensor(uo, ut, 0, ffn, d, 1) == 1
         i = 0
         while i < ffn
           ts_bup_b[fo + i] = ts_mv_out[i]
@@ -5979,7 +6095,7 @@ fn ts_prefill_layer_gemm(layer, start_p, g0, gm)
       else
         i = 0
         while i < ffn
-          ts_bup_b[fo + i] = ts_dot_row_abs(uo, ut, d, i, 1)
+          ts_bup_b[fo + i] = ts_dot_row_tensor(uo, ut, d, i, 1)
           i = i + 1
         end
       end
@@ -6007,7 +6123,7 @@ fn ts_prefill_layer_gemm(layer, start_p, g0, gm)
       if ts_st[23] == 1
         tmp = ts_quant_act_i8(2, ffn)
       end
-      if ts_matvec_try_mmap(dn, dt, d, ffn, 2) == 1
+      if ts_matvec_tensor(dn, dt, 0, d, ffn, 2) == 1
         i = 0
         while i < d
           ts_bx_n[no + i] = ts_mv_out[i]
@@ -6016,7 +6132,7 @@ fn ts_prefill_layer_gemm(layer, start_p, g0, gm)
       else
         i = 0
         while i < d
-          ts_bx_n[no + i] = ts_dot_row_abs(dn, dt, ffn, i, 2)
+          ts_bx_n[no + i] = ts_dot_row_tensor(dn, dt, ffn, i, 2)
           i = i + 1
         end
       end

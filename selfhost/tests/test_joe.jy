@@ -1,341 +1,93 @@
-# selfhost/tests/test_joe.jy — Pure-Jytron test suite for lib/joe.jy (JoE engine)
-# Requires lib/joe.jy to be concatenated ahead of this file (or included).
+# selfhost/tests/test_joe.jy — JoE routing semantics and capacity tests
+include "../../lib/joe.jy"
 
-pack8 joe_test_path[512]
+array tj_status[1]
+f32 tj_sum[1]
 
-fn main_joe_test()
-  fails = 0
-
-  # 1. Auto RAM budget safety (prevents 6 GB phone OOM)
-  b_tight = joe_auto_budget_mb(800, 2400)
-  if b_tight <= 0
-    print("FAIL b_tight <= 0")
-    fails = fails + 1
+fn tj_check(cond)
+  if cond != 1
+    print("FAIL JoE")
+    tj_status[0] = 0
   end
-  if b_tight > 400
-    print("FAIL b_tight too large")
-    fails = fails + 1
-  end
-  b_phone = joe_auto_budget_mb(6000, 4000)
-  if b_phone > 1200
-    print("FAIL b_phone exceeded 1200 MiB safety cap")
-    fails = fails + 1
-  end
-  b_tiny = joe_auto_budget_mb(300, 1000)
-  if b_tiny != 64
-    print("FAIL b_tiny != 64")
-    fails = fails + 1
-  end
-
-  # 2. Hybrid precision role guard (Router ALWAYS >= JTQ16, Shared >= JTQ8!)
-  if joe_check_tier(0, 2) != 0
-    print("FAIL router allowed JTQ2")
-    fails = fails + 1
-  end
-  if joe_check_tier(0, 4) != 0
-    print("FAIL router allowed JTQ4")
-    fails = fails + 1
-  end
-  if joe_check_tier(0, 8) != 0
-    print("FAIL router allowed JTQ8")
-    fails = fails + 1
-  end
-  if joe_check_tier(0, 16) != 1
-    print("FAIL router rejected JTQ16")
-    fails = fails + 1
-  end
-  if joe_check_tier(1, 2) != 0
-    print("FAIL shared expert allowed JTQ2")
-    fails = fails + 1
-  end
-  if joe_check_tier(1, 4) != 0
-    print("FAIL shared expert allowed JTQ4")
-    fails = fails + 1
-  end
-  if joe_check_tier(1, 8) != 1
-    print("FAIL shared expert rejected JTQ8")
-    fails = fails + 1
-  end
-  if joe_check_tier(3, 2) != 1
-    print("FAIL routed expert rejected JTQ2")
-    fails = fails + 1
-  end
-  if joe_check_tier(3, 3) != 0
-    print("FAIL invalid tier 3 allowed")
-    fails = fails + 1
-  end
-  # Edge layer upgrade: L0 upgrades JTQ2 -> JTQ4; middle layer L5 stays JTQ2
-  if joe_recommend_tier(0, 2, 0, 16) != 16
-    print("FAIL recommend router != 16")
-    fails = fails + 1
-  end
-  if joe_recommend_tier(1, 2, 5, 16) != 8
-    print("FAIL recommend shared != 8")
-    fails = fails + 1
-  end
-  if joe_recommend_tier(3, 2, 0, 16) != 4
-    print("FAIL recommend edge L0 != 4")
-    fails = fails + 1
-  end
-  if joe_recommend_tier(3, 2, 15, 16) != 4
-    print("FAIL recommend edge L15 != 4")
-    fails = fails + 1
-  end
-  if joe_recommend_tier(3, 2, 8, 16) != 2
-    print("FAIL recommend middle L8 != 2")
-    fails = fails + 1
-  end
-
-  # 3. Init two-tier arena (2 HOT + 2 STAGE, 16 B slots)
-  rc = joe_init(2, 2, 16, 4, 2)
-  if rc != 0
-    print("FAIL joe_init")
-    fails = fails + 1
-  end
-
-  # 4. Adaptive top-K: easy confident token exits at k=1 (saves 7/8 compute!)
-  i = 0
-  while i < 8
-    joe_logits[i] = 0.0
-    i = i + 1
-  end
-  joe_logits[3] = 5.0
-  k_easy = joe_adaptive_topk(8, 1, 8, 850, 2.0, 1)
-  if k_easy != 1
-    print("FAIL adaptive easy token expected k=1")
-    fails = fails + 1
-  end
-  if joe_sel_ids[0] != 3
-    print("FAIL adaptive easy top id != 3")
-    fails = fails + 1
-  end
-
-  # 5. Adaptive top-K: uncertain flat token expands to full k_max
-  i = 0
-  while i < 8
-    joe_logits[i] = 1.0
-    i = i + 1
-  end
-  k_hard = joe_adaptive_topk(8, 1, 4, 850, 2.0, 1)
-  if k_hard != 4
-    print("FAIL adaptive flat token expected k=4")
-    fails = fails + 1
-  end
-  wsum = joe_sel_w[0] + joe_sel_w[1] + joe_sel_w[2] + joe_sel_w[3]
-  if wsum < 0.99
-    print("FAIL adaptive renorm wsum < 0.99")
-    fails = fails + 1
-  end
-  if wsum > 1.01
-    print("FAIL adaptive renorm wsum > 1.01")
-    fails = fails + 1
-  end
-
-  # 6. Predictive transition table + APEX prefetch plan
-  joe_trans_init(8)
-  joe_trans_update(2, 5)
-  joe_trans_update(2, 5)
-  joe_trans_update(2, 6)
-  joe_last_conf_pm[0] = 400
-  npf = joe_prefetch_plan_apex(2, 1)
-  if npf != 2
-    print("FAIL APEX uncertain prefetch expected 2")
-    fails = fails + 1
-  end
-  if joe_prefetch_ids[0] != 5
-    print("FAIL APEX top pred != 5")
-    fails = fails + 1
-  end
-  if joe_prefetch_ids[1] != 6
-    print("FAIL APEX second pred != 6")
-    fails = fails + 1
-  end
-
-  # 7. Anti-collapse load health monitor
-  i = 0
-  while i < 4
-    joe_exp_load[i] = 10
-    i = i + 1
-  end
-  h_bal = joe_health_score_permille(4)
-  if h_bal != 1000
-    print("FAIL balanced health != 1000")
-    fails = fails + 1
-  end
-  joe_exp_load[0] = 40
-  joe_exp_load[1] = 0
-  joe_exp_load[2] = 0
-  joe_exp_load[3] = 0
-  h_col = joe_health_score_permille(4)
-  if h_col >= 400
-    print("FAIL collapsed health too high")
-    fails = fails + 1
-  end
-
-  # 8. Stall-free resolution & two-tier HOT+STAGE streaming test with real file (argv[1] if given)
-  if argc() >= 2
-    plen = argv(joe_test_path, 1)
-    fd = file_open(joe_test_path, plen)
-    if fd < 0
-      print("FAIL open fixture")
-      fails = fails + 1
-    else
-      # Load hot experts 0 and 1 twice so they become pinned (pin_thresh=2)
-      o0 = joe_get_expert(fd, 0, 0, 0, 16)
-      o0b = joe_get_expert(fd, 0, 0, 0, 16)
-      o1 = joe_get_expert(fd, 1, 0, 16, 16)
-      o1b = joe_get_expert(fd, 1, 0, 16, 16)
-      if u8_read(joe_arena, o0) != 10
-        print("FAIL expert 0 byte 0")
-        fails = fails + 1
-      end
-      if u8_read(joe_arena, o1) != 20
-        print("FAIL expert 1 byte 0")
-        fails = fails + 1
-      end
-      if joe_slot_pin[0] != 1
-        print("FAIL expert 0 not pinned")
-        fails = fails + 1
-      end
-      if joe_slot_pin[1] != 1
-        print("FAIL expert 1 not pinned")
-        fails = fails + 1
-      end
-      # Speculatively stage expert 2 (must NOT evict HOT experts 0 or 1!)
-      os2 = joe_stage_expert(fd, 2, 0, 32, 16)
-      if os2 < 32
-        print("FAIL stage expert 2 did not go to STAGE tier")
-        fails = fails + 1
-      end
-      if joe_find_slot(0) < 0
-        print("FAIL HOT expert 0 evicted by stage")
-        fails = fails + 1
-      end
-      if joe_find_slot(1) < 0
-        print("FAIL HOT expert 1 evicted by stage")
-        fails = fails + 1
-      end
-      # Hit staged expert 2 -> counts as STAGE hit + prefetch hit!
-      oh2 = joe_get_expert(fd, 2, 0, 32, 16)
-      if u8_read(joe_arena, oh2) != 30
-        print("FAIL staged expert 2 byte 0")
-        fails = fails + 1
-      end
-      if joe_stats[1] != 1
-        print("FAIL stage_hits != 1")
-        fails = fails + 1
-      end
-      if joe_stats[7] != 1
-        print("FAIL prefetch_hits != 1")
-        fails = fails + 1
-      end
-      # Stall-free mode substitutes borderline missing expert 3 with resident expert
-      i = 0
-      while i < 8
-        joe_probs[i] = 0.05
-        i = i + 1
-      end
-      joe_probs[1] = 0.50
-      joe_set_stall_free(1)
-      sub = joe_stall_free_resolve(3, 8, 0.10)
-      if sub != 1
-        print("FAIL stall-free expected substitute 1")
-        fails = fails + 1
-      end
-      # High-prob missing expert 3 must NOT be substituted
-      joe_probs[3] = 0.40
-      nosub = joe_stall_free_resolve(3, 8, 0.10)
-      if nosub != 3
-        print("FAIL stall-free wrongly substituted high-prob expert")
-        fails = fails + 1
-      end
-      if joe_last_sub[0] != 0
-        print("FAIL joe_last_sub != 0 when not substituted")
-        fails = fails + 1
-      end
-      # Regression: APEX prefetch skips already-resident #1 predicted expert (0) and picks cold #2 (3)!
-      joe_trans_init(8)
-      joe_trans_update(4, 0)
-      joe_trans_update(4, 0)
-      joe_trans_update(4, 3)
-      joe_last_conf_pm[0] = 800
-      npf_skip = joe_prefetch_plan_apex(4, 1)
-      if npf_skip != 1
-        print("FAIL APEX skip-resident expected 1 cold prefetch")
-        fails = fails + 1
-      end
-      if joe_prefetch_ids[0] != 3
-        print("FAIL APEX skip-resident expected expert 3")
-        fails = fails + 1
-      end
-      # Regression: stall-free dispatch merges duplicate substitute & renormalizes weights to 1.0
-      joe_probs[3] = 0.05
-      joe_probs[1] = 0.50
-      joe_sel_ids[0] = 1
-      joe_sel_w[0] = 0.60
-      joe_sel_ids[1] = 3
-      joe_sel_w[1] = 0.40
-      dk = joe_stall_free_dispatch(2, 8, 0.10)
-      if dk != 1
-        print("FAIL stall_free_dispatch expected merged k=1")
-        fails = fails + 1
-      end
-      if joe_sel_ids[0] != 1
-        print("FAIL stall_free_dispatch expected id 1")
-        fails = fails + 1
-      end
-      if joe_sel_w[0] < 0.99
-        print("FAIL stall_free_dispatch weight < 0.99")
-        fails = fails + 1
-      end
-      # Regression: reject read_bytes <= 0 and file_off < 0
-      if joe_get_expert(fd, 5, 0, 0, 0) >= 0
-        print("FAIL read_bytes=0 accepted")
-        fails = fails + 1
-      end
-      if joe_get_expert(fd, 5, 0, 0 - 1, 8) >= 0
-        print("FAIL negative file_off accepted")
-        fails = fails + 1
-      end
-      # Regression: shorter read zeros recycled tail bytes so no stale data leaks
-      os_short = joe_get_expert(fd, 2, 0, 48, 8)
-      if os_short < 0
-        print("FAIL expert 2 hit")
-        fails = fails + 1
-      end
-      # Fetch new cold expert 7 with read_bytes=4 (evicts unpinned or lowest-score slot)
-      o_tail = joe_get_expert(fd, 7, 0, 48, 4)
-      if o_tail < 0
-        print("FAIL short read expert 7")
-        fails = fails + 1
-      end
-      if u8_read(joe_arena, o_tail + 10) != 0
-        print("FAIL tail byte not zeroed after short read")
-        fails = fails + 1
-      end
-      # Regression: margin_thresh=0.0 must NOT force k_min on equal logits!
-      i = 0
-      while i < 8
-        joe_logits[i] = 1.0
-        i = i + 1
-      end
-      k_tie0 = joe_adaptive_topk(8, 1, 4, 850, 0.0, 1)
-      if k_tie0 != 4
-        print("FAIL margin_thresh=0 forced k_min on tie")
-        fails = fails + 1
-      end
-      file_close(fd)
-    end
-  end
-
-  if fails == 0
-    print("JOE TEST ALL PASSED")
-  else
-    print("JOE TEST FAILED:")
-    print(fails)
-  end
-  return fails
+  return 0
 end
 
-rc_all = main_joe_test()
-return rc_all
+fn tj_near(a, b, tolerance)
+  d = a - b
+  if d < 0.0
+    d = 0.0 - d
+  end
+  if d > tolerance
+    return 0
+  end
+  return 1
+end
+
+tj_status[0] = 1
+
+# Full-softmax top-2 with selected-space renormalization.
+joe_logits[0] = 0.0
+joe_logits[1] = 1.0
+joe_logits[2] = 2.0
+joe_logits[3] = 3.0
+nk = joe_route(4, 2, 1)
+tj_check(nk == 2)
+tj_check(joe_ids[0] == 3)
+tj_check(joe_ids[1] == 2)
+tj_sum[0] = joe_weights[0] + joe_weights[1]
+tj_check(tj_near(tj_sum[0], 1.0, 0.0001) == 1)
+tj_check(tj_near(joe_weights[0], 0.7310586, 0.001) == 1)
+
+# Without renormalization the weights are full-softmax probabilities and their
+# selected sum is intentionally below one when other experts are present.
+nk = joe_route(4, 2, 0)
+tj_check(nk == 2)
+tj_sum[0] = joe_weights[0] + joe_weights[1]
+tj_check(tj_sum[0] < 1.0)
+tj_check(tj_near(joe_weights[0], 0.6439143, 0.001) == 1)
+tj_check(tj_near(joe_weights[1], 0.2368828, 0.001) == 1)
+
+# Equal logits use stable lowest-index tie breaking.
+i = 0
+while i < 4
+  joe_logits[i] = 0.0
+  i = i + 1
+end
+nk = joe_route(4, 2, 1)
+tj_check(nk == 2)
+tj_check(joe_ids[0] == 0)
+tj_check(joe_ids[1] == 1)
+tj_check(tj_near(joe_weights[0], 0.5, 0.0001) == 1)
+
+# Capacity limiting: token 0 takes expert 0; token 1 must take expert 1.
+joe_batch_logits[0] = 2.0
+joe_batch_logits[1] = 0.0
+joe_batch_logits[2] = 2.0
+joe_batch_logits[3] = 0.0
+nk = joe_batch_route(2, 2, 1, 1, 1)
+tj_check(nk == 2)
+tj_check(joe_batch_ids[0] == 0)
+tj_check(joe_batch_ids[8] == 1)
+tj_check(joe_load[0] == 1)
+tj_check(joe_load[1] == 1)
+tj_check(joe_stats[2] == 0)
+
+# If total capacity is insufficient, report an error instead of dropping a
+# token or exceeding the advertised capacity.
+nk = joe_batch_route(2, 2, 1, 1, 0)
+tj_check(nk == 2)
+nk = joe_batch_route(3, 2, 1, 1, 1)
+tj_check(nk < 0)
+tj_check(joe_stats[2] > 0)
+
+# Invalid shapes are rejected.
+tj_check(joe_route(0, 1, 1) < 0)
+tj_check(joe_route(4, 0, 1) < 0)
+tj_check(joe_route(4, 5, 1) < 0)
+
+if tj_status[0] == 1
+  print("TEST JOE ALL PASSED")
+  return 0
+end
+print("TEST JOE FAILED")
+return 1

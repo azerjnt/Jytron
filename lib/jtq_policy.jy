@@ -1,0 +1,315 @@
+# lib/jtq_policy.jy — device-aware JTQ profile policy (pure Jytron)
+#
+# Policy only: this module never downloads a model and never starts conversion.
+# The converter asks for confirmation before calling the encoder.  Profiles
+# are quality levels, not aliases for GGML formats: JTQ2/JTQ4/JTQ8/JTQ16 map
+# to the distinct JTQ1 GGML types 101..104.
+#
+# Inputs are available RAM in MiB, source bytes of tensors eligible for
+# conversion, the minimum source bit width, and online CPU count.  The memory
+# estimate is conservative: converted_size <= source_bytes * profile_bits /
+# source_bits plus a small container allowance.  A single-core device is
+# capped at JTQ4; devices below 512 MiB available RAM are capped at JTQ2.
+# The suggestion is the highest profile fitting a 75% RAM budget after a 256
+# MiB runtime/activation reserve.  If even JTQ2 does not fit, JTQ2 is still
+# returned and the caller can warn about streaming; no format is aliased.
+
+# Jytron function parameters are scalar values; array arguments are global
+# buffers.  Keep parser input/output buffers here and copy caller data into
+# them explicitly.
+pack8 jtp_buf[64]
+pack8 jtp_out[16]
+
+fn jtp_lower(c)
+  if c >= 65
+    if c <= 90
+      return c + 32
+    end
+  end
+  return c
+end
+
+# Parse an exact profile name from a byte buffer.  Accepts JTQ2/JTQ4/JTQ8/
+# JTQ16 in either case and the numeric spellings used by existing scripts.
+# No substring matching is allowed: JTQ40, JTQ4-extra and empty input fail.
+fn jtp_parse_name(off, ln)
+  if off < 0
+    return 0 - 1
+  end
+  if ln == 1
+    c = u8_read(jtp_buf, off)
+    if c == 50
+      return 2
+    end
+    if c == 52
+      return 4
+    end
+    if c == 56
+      return 8
+    end
+    return 0 - 1
+  end
+  if ln == 2
+    if u8_read(jtp_buf, off) == 49
+      if u8_read(jtp_buf, off + 1) == 54
+        return 16
+      end
+    end
+    return 0 - 1
+  end
+  if ln == 4
+    c0 = jtp_lower(u8_read(jtp_buf, off))
+    c1 = jtp_lower(u8_read(jtp_buf, off + 1))
+    c2 = jtp_lower(u8_read(jtp_buf, off + 2))
+    c3 = u8_read(jtp_buf, off + 3)
+    if c0 == 106
+      if c1 == 116
+        if c2 == 113
+          if c3 == 50
+            return 2
+          end
+          if c3 == 52
+            return 4
+          end
+          if c3 == 56
+            return 8
+          end
+        end
+      end
+    end
+    return 0 - 1
+  end
+  if ln == 5
+    c0 = jtp_lower(u8_read(jtp_buf, off))
+    c1 = jtp_lower(u8_read(jtp_buf, off + 1))
+    c2 = jtp_lower(u8_read(jtp_buf, off + 2))
+    if c0 == 106
+      if c1 == 116
+        if c2 == 113
+          if u8_read(jtp_buf, off + 3) == 49
+            if u8_read(jtp_buf, off + 4) == 54
+              return 16
+            end
+          end
+        end
+      end
+    end
+    return 0 - 1
+  end
+  return 0 - 1
+end
+
+fn jtp_profile_ok(p)
+  if p == 2
+    return 1
+  end
+  if p == 4
+    return 1
+  end
+  if p == 8
+    return 1
+  end
+  if p == 16
+    return 1
+  end
+  return 0
+end
+
+# Write the canonical uppercase name and return its length.
+fn jtp_write_name(p, off)
+  if p == 2
+    return str_put(jtp_out, off, "JTQ2")
+  end
+  if p == 4
+    return str_put(jtp_out, off, "JTQ4")
+  end
+  if p == 8
+    return str_put(jtp_out, off, "JTQ8")
+  end
+  if p == 16
+    return str_put(jtp_out, off, "JTQ16")
+  end
+  return 0 - 1
+end
+
+# Hardware ceiling before considering the model's memory footprint.
+fn jtp_device_max(avail_ram_mb, cores)
+  if avail_ram_mb < 0
+    return 0 - 1
+  end
+  if cores < 1
+    return 0 - 1
+  end
+  if avail_ram_mb < 512
+    return 2
+  end
+  if cores == 1
+    if avail_ram_mb < 2048
+      return 2
+    end
+    return 4
+  end
+  if avail_ram_mb < 1024
+    return 4
+  end
+  if avail_ram_mb < 2048
+    return 8
+  end
+  return 16
+end
+
+fn jtp_prev_profile(p)
+  if p == 16
+    return 8
+  end
+  if p == 8
+    return 4
+  end
+  if p == 4
+    return 2
+  end
+  return 0 - 1
+end
+
+fn jtp_source_bits_ok(bits)
+  if bits == 2
+    return 1
+  end
+  if bits == 4
+    return 1
+  end
+  if bits == 5
+    return 1
+  end
+  if bits == 8
+    return 1
+  end
+  if bits == 16
+    return 1
+  end
+  if bits == 32
+    return 1
+  end
+  return 0
+end
+
+# Conservative converted-size estimate shared by automatic selection and the
+# explicit-profile fit check.  The caller must validate source_bytes/source_bits
+# before using this helper.  It deliberately is an estimate, not a GGUF size
+# calculation: row offsets and block headers are covered by the allowance.
+fn jtp_profile_need(source_bytes, source_bits, p)
+  if source_bytes <= 0
+    return 0 - 1
+  end
+  if jtp_source_bits_ok(source_bits) == 0
+    return 0 - 1
+  end
+  if jtp_profile_ok(p) == 0
+    return 0 - 1
+  end
+  # The worst allowed ratio is 16/2.  Above 2^59-1, even the
+  # conservative estimate can overflow signed 64-bit arithmetic.  Saturate
+  # instead of wrapping to a deceptively small positive value.  This is far
+  # beyond any usable RAM budget, so saturation has the desired fit result.
+  if source_bytes > 576460752303423487
+    return 9223372036854775807
+  end
+  need = (source_bytes / source_bits) * p
+  rem = (source_bytes % source_bits) * p / source_bits
+  need = need + rem
+  need = need + (source_bytes / 256) * 16
+  return need
+end
+
+# Return 1 only when the requested profile is allowed by both the device and
+# the RAM budget.  Unlike jtp_fit_max, this does not use JTQ2 as a fallback;
+# that distinction is important when an explicit profile is requested.
+fn jtp_profile_fits(avail_ram_mb, source_bytes, source_bits, cores, p)
+  if jtp_profile_ok(p) == 0
+    return 0
+  end
+  max_p = jtp_device_max(avail_ram_mb, cores)
+  if max_p < 0
+    return 0
+  end
+  if p > max_p
+    return 0
+  end
+  if source_bytes <= 0
+    return 0
+  end
+  if jtp_source_bits_ok(source_bits) == 0
+    return 0
+  end
+  need = jtp_profile_need(source_bytes, source_bits, p)
+  if need < 0
+    return 0
+  end
+  if avail_ram_mb > 1000000
+    avail_ram_mb = 1000000
+  end
+  budget = avail_ram_mb * 1048576
+  reserve = budget / 4 + 268435456
+  if budget <= reserve
+    return 0
+  end
+  budget = budget - reserve
+  if need <= budget
+    return 1
+  end
+  return 0
+end
+
+# Highest profile allowed by both the device ceiling and the memory budget.
+# The small container allowance covers row-offset tables and per-block
+# headers approximately; it is not an exact output-size guarantee.
+fn jtp_fit_max(avail_ram_mb, source_bytes, source_bits, cores)
+  if source_bytes <= 0
+    return 0 - 1
+  end
+  if jtp_source_bits_ok(source_bits) == 0
+    return 0 - 1
+  end
+  max_p = jtp_device_max(avail_ram_mb, cores)
+  if max_p < 0
+    return max_p
+  end
+  if avail_ram_mb > 1000000
+    avail_ram_mb = 1000000
+  end
+  budget = avail_ram_mb * 1048576
+  reserve = budget / 4 + 268435456
+  if budget <= reserve
+    budget = 0
+  else
+    budget = budget - reserve
+  end
+  p = max_p
+  while p >= 2
+    need = jtp_profile_need(source_bytes, source_bits, p)
+    if need < 0
+      return 0 - 1
+    end
+    if need <= budget
+      return p
+    end
+    if p == 2
+      return 2
+    end
+    p = jtp_prev_profile(p)
+  end
+  return 2
+end
+
+fn jtp_profile_allowed(p, max_p)
+  if jtp_profile_ok(p) == 0
+    return 0
+  end
+  if max_p < 0
+    return 0
+  end
+  if p > max_p
+    return 0
+  end
+  return 1
+end

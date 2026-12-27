@@ -95,18 +95,6 @@ def _pack_q8_0_mat(rows, cols, seed):
     return bytes(out)
 
 
-def _pack_q2_k_mat(rows, cols, seed):
-    out = bytearray()
-    for r in range(rows):
-        for b in range(cols // 256):
-            scales = bytes((((j * 3 + r + b + seed) % 7) + 1) | ((((j + r) % 4) + 1) << 4) for j in range(16))
-            qs = bytes((r * 17 + b * 23 + j * 19 + seed) & 0xFF for j in range(64))
-            d = struct.pack("<e", 0.015 + 0.002 * ((r + seed) % 4))
-            dm = struct.pack("<e", 0.005 + 0.001 * ((b + seed) % 3))
-            out.extend(scales + qs + d + dm)
-    return bytes(out)
-
-
 def _pack_blk_mat(rows, cols, blk_n, fn, seed):
     out = bytearray()
     for r in range(rows):
@@ -129,8 +117,6 @@ def _build_mat(ttype, rows, cols, seed):
         return _pack_blk_mat(rows, cols, 32, _pack_q5_1, seed)
     if ttype == 8:
         return _pack_q8_0_mat(rows, cols, seed)
-    if ttype == 10:
-        return _pack_q2_k_mat(rows, cols, seed)
     if ttype == 11:
         r = _pack_q3_k_matrix(rows, cols, seed=seed)
         return r[0] if isinstance(r, tuple) else r
@@ -160,7 +146,6 @@ _MV_OP = {
     6: "q5_0_matvec_mmap",
     7: "q5_1_matvec_mmap",
     8: "q8_0_matvec_mmap",
-    10: "q2_k_matvec_mmap",
     11: "q3_k_matvec_mmap",
     12: "q4_k_matvec_mmap",
     13: "q5_k_matvec_mmap",
@@ -172,12 +157,12 @@ _MV_OP = {
 
 
 class TestPhase6(unittest.TestCase):
-    def test_p6_1_qkv_mmap_heterogeneous_and_all_14_types_parity(self):
+    def test_p6_1_qkv_mmap_heterogeneous_supported_types_parity(self):
         cols = 256
         xs = [(((i * 19 + 7) % 31) - 15) * 0.0625 for i in range(cols)]
         xq, xsc = _quant_x_q8_0(xs)
         groups = [
-            (10, 8, 1, 9, 5, 5),     # Q2_K, Q8_0, F16 (unaligned to 4 rows to test _4row + tail!)
+            (1, 8, 2, 9, 5, 5),      # F16, Q8_0, Q4_0 (unaligned to 4 rows to test _4row + tail!)
             (12, 14, 11, 9, 5, 5),   # Q4_K, Q6_K, Q3_K
             (13, 6, 20, 9, 5, 5),    # Q5_K, Q5_0, IQ4_NL
             (2, 3, 7, 9, 5, 5),      # Q4_0, Q4_1, Q5_1
@@ -225,7 +210,7 @@ class TestPhase6(unittest.TestCase):
                 return f"tmp = {op}({dst}, meta, xf, {off}, {rows}, {cols}, 4)"
 
             for idx, (qt, kt, vt, qr, kr, vr, qo, ko, vo) in enumerate(cases):
-                # Test uq=1 (matches *_matvec_mmap EXACTLY across all 14 types!) and uq=0 (self-quantizes Q8_0!)
+                # Test uq=1 (matches *_matvec_mmap EXACTLY across all supported types!) and uq=0 (self-quantizes Q8_0!)
                 lines.extend([
                     f"desc[0] = {qo}", f"desc[1] = {qt}", f"desc[2] = {qr}",
                     f"desc[3] = {ko}", f"desc[4] = {kt}", f"desc[5] = {kr}",
@@ -257,8 +242,14 @@ class TestPhase6(unittest.TestCase):
                     "print(oq[0])", "print(ok[0])", "print(ov[0])",
                 ])
             lines.extend([
+                "# Removed/unsupported types must not be redirected or write output.",
+                "oq[0] = 123.0", "ok[0] = 456.0", "ov[0] = 789.0",
+                "desc[1] = 10",
+                "print(qkv_mmap(oq, ok, ov, desc, meta, xf, xi8, xsc))",
+                "print(oq[0])", "print(ok[0])", "print(ov[0])",
                 "desc[1] = 19",
                 "print(qkv_mmap(oq, ok, ov, desc, meta, xf, xi8, xsc))",
+                "print(oq[0])", "print(ok[0])", "print(ov[0])",
                 "tmp = file_mmap_close(meta)",
             ])
             src = os.path.join(td, "p6_1.jy")
@@ -275,9 +266,12 @@ class TestPhase6(unittest.TestCase):
             sdot_out = _run_emu(elf, args, forbid_sdot=False).strip().splitlines()
             v80_out = _run_emu(elf, args, forbid_sdot=True).strip().splitlines()
 
-            self.assertEqual(vm_out[-1], "0")
-            self.assertEqual(sdot_out[-1], "0")
-            self.assertEqual(v80_out[-1], "0")
+            # Type 10 (removed Q2_K) and type 19 (unsupported IQ3_S) both
+            # return the API rejection value and preserve all three sentinels.
+            negative = ["0", "123.000000", "456.000000", "789.000000"] * 2
+            self.assertEqual(vm_out[-8:], negative)
+            self.assertEqual(sdot_out[-8:], negative)
+            self.assertEqual(v80_out[-8:], negative)
 
             # Assert qkv_mmap == individual *_matvec_mmap BIT-EXACT (<= 1e-6) on VM, SDOT, AND ARMv8.0!
             pos = 0
@@ -343,7 +337,8 @@ print(qkv_mmap(oq, ok, ov, desc, meta, xf, xi8, xsc))
             args_f1 = [gp, "--prompt", "t1t2t1t2", "--max-tokens", "5", "--threads", "1", "--evict", "0", "--no-fuse", "1", "--rep-pen", "1.5"]
             f0_vm = _run_cmd([JYTRON_BIN, "examples/jytron_llm.jy"] + args_f0).stdout.strip().splitlines()
             f1_vm = _run_cmd([JYTRON_BIN, "examples/jytron_llm.jy"] + args_f1).stdout.strip().splitlines()
-            self.assertEqual(f0_vm[:5], ["10", "12", "4", "15", "6"])
+            # The synthetic attn_output tensor now uses supported Q4_K (not removed Q2_K).
+            self.assertEqual(f0_vm[:5], ["10", "4", "0", "2", "10"])
             self.assertEqual(f0_vm[:5], f1_vm[:5])
             if os.path.exists(JYTRON_ASAN):
                 f0_asan = _run_cmd([JYTRON_ASAN, "examples/jytron_llm.jy"] + args_f0).stdout.strip().splitlines()
@@ -371,6 +366,7 @@ print(qkv_mmap(oq, ok, ov, desc, meta, xf, xi8, xsc))
                 )
             gp18 = os.path.join(td, "p6_iq3_18.gguf")
             gp19 = os.path.join(td, "p6_iq3_19.gguf")
+            gp10 = os.path.join(td, "p6_removed_q2_k.gguf")
 
             def _write_min_gguf(path, qt):
                 def _s(s):
@@ -421,8 +417,11 @@ print(qkv_mmap(oq, ok, ov, desc, meta, xf, xi8, xsc))
 
             _write_min_gguf(gp18, 18)
             _write_min_gguf(gp19, 19)
+            _write_min_gguf(gp10, 10)
             self.assertEqual(_run_cmd([JYTRON_BIN, chk_src, gp18]).stdout.strip(), "0")
             self.assertEqual(_run_cmd([JYTRON_BIN, chk_src, gp19]).stdout.strip(), "-11")
+            # Removed Q2_K/type 10 is rejected at GGUF open, not aliased to IQ4_XS.
+            self.assertEqual(_run_cmd([JYTRON_BIN, chk_src, gp10]).stdout.strip(), "-11")
 
     def test_p6_3_qkv_mmap_single_barrier_mt_spawn_and_parity(self):
         # >1 MiB total (1088 x 512 x 2 B = 1,114,112 B) proves MT pool triggers ONCE (<=3 clones for nt=4)

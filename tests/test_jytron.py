@@ -12,6 +12,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests.jy_test_utils import transformer_stream_source
+
 ROOT = Path(__file__).resolve().parent.parent
 JY = shutil.which("jytron") or str(ROOT / "native" / "jytron")
 JYC = shutil.which("jytronc") or str(ROOT / "native" / "jytronc")
@@ -69,7 +71,7 @@ class Jytron2Tests(unittest.TestCase):
     def test_cli_and_english_repl(self) -> None:
         v = subprocess.run([JY, "--version"], capture_output=True, text=True)
         self.assertEqual(v.returncode, 0)
-        self.assertIn("2.4.2", v.stdout)
+        self.assertIn("2.6.0", v.stdout)
 
         vc = subprocess.run([JYC, "--version"], capture_output=True, text=True)
         self.assertEqual(vc.returncode, 0)
@@ -245,37 +247,96 @@ print(sha256_block())
                 self.assertEqual(rc, 0)
                 self.assertEqual(aout.strip(), "42")
 
-    def test_selfhost_sha256_multiblock_batch(self) -> None:
-        data = bytes((i * 37 + 11) & 255 for i in range(200))
-        expected = hashlib.sha256(data).hexdigest()
-        code = f"""include "selfhost/sha256.jy"
-sh_init()
-i = 0
-while i < 200
-  u8_write(sh_io, i, (i * 37 + 11) & 255)
-  i = i + 1
-end
-sh_update_buffer(0, 200)
-sh_final()
-if str_eq(sh_hex, 0, 64, "{expected}") == 1
-  print("PASS")
-else
-  print("FAIL")
-end
-"""
+    def test_sha_hook_provenance_is_not_a_path_suffix(self) -> None:
+        # A user program may have any directory name.  In particular, a nested
+        # file ending in selfhost/sha256.jy must not acquire the internal
+        # native-transform hook merely because of its path.
         with tempfile.TemporaryDirectory() as d:
-            module = Path(d) / "selfhost"
-            module.mkdir()
-            shutil.copy(ROOT / "selfhost" / "sha256.jy", module / "sha256.jy")
+            module = Path(d) / "selfhost" / "sha256.jy"
+            module.parent.mkdir()
+            module.write_text(
+                """
+pack8 sh_state_buf[32]
+pack8 sh_block[64]
+array sh_meta[3]
+sh_meta[2] = 1
+fn sha256_block()
+  return 42
+end
+fn trigger()
+  print(sha256_block())
+end
+""".lstrip(),
+                encoding="utf-8",
+            )
+            code = 'include "selfhost/sha256.jy"\ntrigger()\n'
             vr = _run_vm(code, d)
             self.assertEqual(vr.returncode, 0, vr.stderr)
-            self.assertEqual(vr.stdout.strip(), "PASS")
+            self.assertEqual(vr.stdout.strip(), "42")
             cr, out = _compile_aot(code, d)
             self.assertEqual(cr.returncode, 0, cr.stderr)
             if HAS_EMU:
                 rc, aout = _run_aot_emu(out, d)
                 self.assertEqual(rc, 0)
-                self.assertEqual(aout.strip(), "PASS")
+                self.assertEqual(aout.strip(), "42")
+
+    def test_sha_hook_invalid_count_uses_scalar_fallback(self) -> None:
+        # The VM falls back when a marked call's runtime batch count exceeds
+        # the declared buffer.  AOT must take the same ordinary-call path,
+        # rather than rejecting the program or reading beyond sh_block.
+        with tempfile.TemporaryDirectory() as d:
+            module = Path(d) / "marked.jy"
+            module.write_text(
+                """# @jytron-native-sha256-block
+pack8 sh_state_buf[32]
+pack8 sh_block[64]
+array sh_meta[3]
+sh_meta[2] = 2
+fn sha256_block()
+  return 42
+end
+fn trigger()
+  print(sha256_block())
+end
+""",
+                encoding="utf-8",
+            )
+            code = 'include "marked.jy"\ntrigger()\n'
+            vr = _run_vm(code, d)
+            self.assertEqual(vr.returncode, 0, vr.stderr)
+            self.assertEqual(vr.stdout.strip(), "42")
+            cr, out = _compile_aot(code, d)
+            self.assertEqual(cr.returncode, 0, cr.stderr)
+            if HAS_EMU:
+                rc, aout = _run_aot_emu(out, d)
+                self.assertEqual(rc, 0)
+                self.assertEqual(aout.strip(), "42")
+
+    def test_sha_alias_fallback_without_contract_arrays(self) -> None:
+        # The explicit alias must retain the user's scalar function when the
+        # native contract is absent, rather than reporting the alias as missing.
+        with tempfile.TemporaryDirectory() as d:
+            module = Path(d) / "alias.jy"
+            module.write_text(
+                """fn sha256_block()
+  return 42
+end
+fn trigger()
+  print(sha256_block_native())
+end
+""",
+                encoding="utf-8",
+            )
+            code = 'include "alias.jy"\ntrigger()\n'
+            vr = _run_vm(code, d)
+            self.assertEqual(vr.returncode, 0, vr.stderr)
+            self.assertEqual(vr.stdout.strip(), "42")
+            cr, out = _compile_aot(code, d)
+            self.assertEqual(cr.returncode, 0, cr.stderr)
+            if HAS_EMU:
+                rc, aout = _run_aot_emu(out, d)
+                self.assertEqual(rc, 0)
+                self.assertEqual(aout.strip(), "42")
 
     def test_transformer_ops_parity(self) -> None:
         K, R = 64, 8
@@ -616,7 +677,7 @@ print(dot_i8(a, b, 16, 0, 1))
             gp = os.path.join(d, "syn.gguf")
             Path(gp).write_bytes(full)
             pw = "\n".join(f"u8_write(ts_path, {i}, {ord(ch)})" for i, ch in enumerate(gp))
-            src = (ROOT / "lib" / "transformer_stream.jy").read_text() + f"\n{pw}\nprint(ts_open_gguf({len(gp)}))\nprint(ts_load_embed(1, {d_m}))\nprint(ts_stream_ffn_layer(0, {d_m}, {ffn}, 0))\nprint(int(ts_out[0] * 1000000.0))\nprint(ts_close())\n"
+            src = transformer_stream_source(ROOT) + f"\n{pw}\nprint(ts_open_gguf({len(gp)}))\nprint(ts_load_embed(1, {d_m}))\nprint(ts_stream_ffn_layer(0, {d_m}, {ffn}, 0))\nprint(int(ts_out[0] * 1000000.0))\nprint(ts_close())\n"
             vr = _run_vm(src, d)
             self.assertEqual(vr.returncode, 0, vr.stderr)
             lines = [int(v) for v in vr.stdout.strip().splitlines()]

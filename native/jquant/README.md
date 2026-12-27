@@ -1,6 +1,10 @@
 # JTQ2 (`J-Quant v2`) — Unified Entropy-Coded Dead-Zone Quantization Engine
 
-A single C99 codec replacing `Q2_0`, `Q2_K`, `Q3_K`, `Q4_0`, `Q4_K`, `Q6_K`, and `Q8_0` across **1.38 → 6.21 bpw** with zero WHT overhead, zero clipping on outliers, zero RAM decode buffer, and lock-free 4-row-lockstep multi-threading.
+A single C99 codec replacing `Q2_0`, `Q3_K`, `Q4_0`, `Q4_K`, `Q6_K`, and `Q8_0` across **1.38 → 6.21 bpw** with zero WHT overhead, zero clipping on outliers, zero RAM decode buffer, and lock-free 4-row-lockstep multi-threading.
+
+## Format policy
+
+GGML `Q2_K` (tensor type 10) is intentionally not supported. The native VM, native ARM64 AOT compiler, and selfhost compiler return `0` from `gemm_mmap`/`qkv_mmap` for it without writing output; the native and selfhost GGUF converter frontends reject it with a nonzero exit status. `jtq_convert` is the selfhost GGUF-to-JTQ2 driver, not a separate C converter frontend. It is never aliased to another format. Benchmarks use F16 or another supported format as their reference.
 
 ## Build, Test & Benchmark
 
@@ -31,7 +35,6 @@ gcc -O1 -g -std=gnu99 -Wall -Wextra -Wno-unused-function -fsanitize=address,unde
 
 | Preset | Mode | BPW | wSQNR | aSQNR | ActErr | 1C-Speed | Fused INT8 Parity |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `BASE Q2_K (no-WLS)` | fixed | `2.625` | `8.58` | `3.11` | `0.6992` | — | — |
 | `j1.5` | 2-sym | `1.377` | `6.42` | `8.56` | `0.3731` | `1047 Mw/s` (`180 MB/s`) | `43 dB` |
 | `j1.7` | 2-sym | `1.578` | `7.40` | `9.59` | `0.3314` | `1011 Mw/s` (`199 MB/s`) | `44 dB` |
 | `j2` | 2-sym | `1.891` | `9.02` | `11.31` | `0.2718` | `904 Mw/s` (`214 MB/s`) | `44 dB` |
@@ -43,7 +46,7 @@ gcc -O1 -g -std=gnu99 -Wall -Wextra -Wno-unused-function -fsanitize=address,unde
 | `j6` | 1-sym | `6.213` | `34.40` | `36.82` | `0.0144` | `592 Mw/s` (`460 MB/s`) | `45 dB` |
 
 Real Qwen2.5-7B projection shape (`3584×3584 = 12.8M` params, `j2`):
-- Size: **`2.72 MiB` (`1.779 bpw`, `-32.2%` vs `Q2_K` `4.02 MiB`)**
+- F16-based exporter baseline: **F16 `25,690,112 B` (16 bpw); JTQ2 j2 `3,511,168 B` (2.187 bpw, 86.3% smaller)**
 - Encode time: `0.194 s` (1 thread)
 - Fused decode+matvec (host x86_64): **`736–891 Mw/s` (1T) → `1049–1998 Mw/s` (2T)** depending on host load.
 
@@ -56,7 +59,7 @@ Real Qwen2.5-7B projection shape (`3584×3584 = 12.8M` params, `j2`):
   - `jc_jtq2_prep_x`: zero-libc activation quantizer (optional `D_imp` division, `fcvtns` round-half-even, `[-127, 127]` clamp, odd tail zeroing) reusing the 192 KB runtime slab.
   - `jc_jtq2_4tile`: 3 paths — zero-spill/zero-branch `j2t_2fast` (2-sym), inline `pair_esc` + FP16 escape `j2t_2esc`, and `JTQ2_FLAG_1SYM` `j2t_1sym`.
   - `mvd_jtq2`: atomic `ldaxr`/`stlxr` tile-stealing across up to 8 worker cores (1 MiB `blob_bytes` auto-1T threshold).
-- **GGUF v3 converter (`native/jquant/gguf2jtq2.c`):** Multi-threaded (`--threads N`, bounded batches) converter handling `F32/F16/Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/IQ4_NL/IQ4_XS` 2D weight matrices to `GGML_TYPE_JTQ2 = 100` (with optional `--quant-embd` and `--dimp <file.f32>`) while preserving metadata, tokenizer, norms, biases, and embeddings verbatim.
+- **GGUF v3 converter (`native/jquant/gguf2jtq2.c`):** Multi-threaded (`--threads N`, bounded batches) converter handling `F32/F16/Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q3_K/Q4_K/Q5_K/Q6_K/IQ4_NL/IQ4_XS` 2D weight matrices to `GGML_TYPE_JTQ2 = 100` (with optional `--quant-embd` and `--dimp <file.f32>`) while preserving metadata, tokenizer, norms, biases, and embeddings verbatim.
 - **Streaming runner (`lib/transformer_stream.jy`):** Handles `typ == 100` in `ts_row_bytes` (prefetch estimate `(cols+3)/4`) and `ts_mmap_matvec` (`jtq2_matvec_mmap`).
 
 ## Verified End-to-End Parity
@@ -72,6 +75,6 @@ Real Qwen2.5-7B projection shape (`3584×3584 = 12.8M` params, `j2`):
 
 ## Next Steps
 
-1. Run the compiled `/tmp/phone_jtq2_bench.elf` (`82,508 B`, `sha256: 602166adccb0b36d...`) head-to-head vs `q2_k_matvec_mmap` (`jc_q2_k_4row` `SDOT+Q8`) on `bq-uni-termux` (`6×A55 + 2×A76`) to measure real 1T/8T latency.
-2. Convert a real 3B/7B GGUF with `gguf2jtq2` and measure end-to-end tok/s + perplexity vs `Q2_K`.
+1. Run the compiled `/tmp/phone_jtq2_bench.elf` (`82,508 B`, `sha256: 602166adccb0b36d...`) head-to-head vs `f16_matvec_mmap` on `bq-uni-termux` (`6×A55 + 2×A76`) to measure real 1T/8T latency.
+2. Convert a real 3B/7B GGUF with `gguf2jtq2` and measure end-to-end tok/s + perplexity vs the supported F16 baseline.
 3. Optimize `j2t_2fast` with a persistent 64-bit register bit-buffer (refill every ~6 pairs instead of every pair) and schedule table loads across ALU ops for in-order Cortex-A55.

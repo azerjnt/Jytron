@@ -11,6 +11,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.path.join(ROOT, "native", "jytron")
 ASAN_BIN = "/tmp/jytron_asan"
 from tests.run_arm64_emu import LinuxAArch64Emu
+from tests.jy_test_utils import transformer_stream_source
 LIB_TS = os.path.join(ROOT, "lib", "transformer_stream.jy")
 
 
@@ -108,8 +109,7 @@ class Phase1Tests(unittest.TestCase):
             return emu.stdout.decode("utf-8", "replace").strip().splitlines()
 
     def _lib_src(self):
-        with open(LIB_TS) as f:
-            return f.read()
+        return transformer_stream_source(ROOT)
 
     def test_p1_1_smart_madv_evict(self):
         """ts_open_gguf leaves ts_st[26]=0 when MemAvailable >= 384 MiB (keeps warm DRAM pages)."""

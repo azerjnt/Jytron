@@ -1,0 +1,71 @@
+# Device policy and exact profile-name tests; pure Jytron, no I/O.
+include "../../lib/jtq_policy.jy"
+
+array jp_status[1]
+jp_status[0] = 1
+
+fn jp_check(cond)
+  if cond != 1
+    jp_status[0] = 0
+    print("FAIL JTQ policy")
+  end
+  return 0
+end
+
+n = str_put(jtp_buf, 0, "JTQ2")
+jp_check(jtp_parse_name(0, n) == 2)
+n = str_put(jtp_buf, 0, "jtq4")
+jp_check(jtp_parse_name(0, n) == 4)
+n = str_put(jtp_buf, 0, "JtQ8")
+jp_check(jtp_parse_name(0, n) == 8)
+n = str_put(jtp_buf, 0, "JTQ16")
+jp_check(jtp_parse_name(0, n) == 16)
+n = str_put(jtp_buf, 0, "2")
+jp_check(jtp_parse_name(0, n) == 2)
+n = str_put(jtp_buf, 0, "16")
+jp_check(jtp_parse_name(0, n) == 16)
+n = str_put(jtp_buf, 0, "JTQ3")
+jp_check(jtp_parse_name(0, n) < 0)
+n = str_put(jtp_buf, 0, "JTQ40")
+jp_check(jtp_parse_name(0, n) < 0)
+n = str_put(jtp_buf, 0, "JTQ4-extra")
+jp_check(jtp_parse_name(0, n) < 0)
+n = str_put(jtp_buf, 0, "")
+jp_check(jtp_parse_name(0, n) < 0)
+jp_check(jtp_write_name(16, 0) == 5)
+jp_check(str_eq(jtp_out, 0, 5, "JTQ16") == 1)
+jp_check(jtp_device_max(511, 8) == 2)
+jp_check(jtp_device_max(512, 8) == 4)
+jp_check(jtp_device_max(1024, 8) == 8)
+jp_check(jtp_device_max(2048, 8) == 16)
+jp_check(jtp_device_max(8192, 1) == 4)
+jp_check(jtp_device_max(8192, 0) < 0)
+jp_check(jtp_device_max(511, 1) == 2)
+# A tiny source fits every hardware profile; a large source is capped by RAM.
+jp_check(jtp_fit_max(8192, 1024, 16, 8) == 16)
+jp_check(jtp_fit_max(512, 1024 * 1024 * 1024, 4, 8) == 2)
+jp_check(jtp_fit_max(8192, 1024, 3, 8) < 0)
+jp_check(jtp_fit_max(8192, 0, 16, 8) < 0)
+# Explicit fit checks distinguish an unavailable profile from the legacy
+# JTQ2 fallback used by jtp_fit_max.
+jp_check(jtp_profile_fits(8192, 1024, 16, 8, 16) == 1)
+jp_check(jtp_profile_fits(8192, 1024, 16, 8, 3) == 0)
+jp_check(jtp_profile_fits(511, 1024, 4, 8, 2) == 1)
+jp_check(jtp_profile_fits(511, 1024, 4, 8, 4) == 0)
+jp_check(jtp_profile_fits(8192, 1024 * 1024 * 1024 * 1024, 32, 8, 2) == 0)
+jp_check(jtp_profile_fits(8192, 0, 16, 8, 2) == 0)
+jp_check(jtp_profile_fits(8192, 1024, 3, 8, 2) == 0)
+# Extreme declared sizes saturate rather than wrapping to a small estimate.
+jp_check(jtp_profile_need(9223372036854775807, 2, 16) > 0)
+jp_check(jtp_profile_fits(8192, 9223372036854775807, 2, 8, 2) == 0)
+jp_check(jtp_fit_max(8192, 9223372036854775807, 2, 8) == 2)
+jp_check(jtp_profile_allowed(4, 4) == 1)
+jp_check(jtp_profile_allowed(8, 4) == 0)
+jp_check(jtp_profile_allowed(3, 16) == 0)
+
+if jp_status[0] == 1
+  print("TEST JTQ POLICY ALL PASSED")
+  return 0
+end
+print("TEST JTQ POLICY FAILED")
+return 1

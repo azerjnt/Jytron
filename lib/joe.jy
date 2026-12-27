@@ -1,3 +1,333 @@
+# lib/joe.jy — Jytron-native Mixture-of-Experts router (JoE)
+# JoE is a new implementation, not a rename of stream_moe.jy.
+#
+# Routing semantics are deliberately explicit:
+#   1. softmax is computed over ALL experts;
+#   2. top-k expert IDs are selected by logit (equivalently probability);
+#   3. when renormalize != 0, weights are normalized over the selected experts;
+#      otherwise the original full-softmax probabilities are retained.
+#
+# The optional batch capacity is a per-expert token limit.  A full expert is
+# skipped for subsequent tokens; if no candidate remains, routing fails rather
+# than silently dropping a token.  This is token-centered routing suitable for
+# autoregressive decoding, not an assumption that future tokens are known.
+
+# Maximum shapes match the existing streaming MoE scratch buffers.
+f32 joe_logits[64]
+f32 joe_probs[64]
+array joe_ids[8]
+f32 joe_weights[8]
+array joe_load[64]
+# Selection bitmap avoids the old O(k^2*n) duplicate scan while preserving
+# deterministic lowest-index tie breaking.
+array joe_used[64]
+f32 joe_batch_logits[512]
+array joe_batch_ids[4096]
+f32 joe_batch_weights[4096]
+array joe_stats[8]
+
+# Deterministic exp(x) for x <= 0.  This is the same ln(2) range reduction
+# and Taylor evaluation used by the streaming transformer, so JoE and the
+# legacy routing reference have matching floating-point behavior without a
+# libm dependency.
+fn joe_pow2(exp)
+  if exp >= 0
+    v = 1.0
+    i = 0
+    while i < exp
+      v = v * 2.0
+      i = i + 1
+    end
+    return v
+  end
+  v = 1.0
+  i = 0
+  n = 0 - exp
+  while i < n
+    v = v * 0.5
+    i = i + 1
+  end
+  return v
+end
+
+fn joe_exp_neg(x)
+  if x < (0.0 - 80.0)
+    return 0.0
+  end
+  if x > 0.0
+    x = 0.0
+  end
+  ln2 = 0.6931471805599453
+  ax = 0.0 - x
+  k = int(ax / ln2 + 0.5)
+  r = ax - float(k) * ln2
+  term = 1.0
+  s = 1.0
+  i = 1
+  while i <= 16
+    term = term * r / float(i)
+    s = s + term
+    i = i + 1
+  end
+  p = s * joe_pow2(k)
+  if p <= 0.0
+    return 0.0
+  end
+  return 1.0 / p
+end
+
+fn joe_valid_shape(n_experts, k)
+  if n_experts < 1
+    return 0
+  end
+  if n_experts > 64
+    return 0
+  end
+  if k < 1
+    return 0
+  end
+  if k > 8
+    return 0
+  end
+  if k > n_experts
+    return 0
+  end
+  return 1
+end
+
+# Route the logits currently in joe_logits[0..n_experts-1].
+# Outputs are joe_ids[0..k-1] and joe_weights[0..k-1].
+fn joe_route(n_experts, k, renormalize)
+  if joe_valid_shape(n_experts, k) == 0
+    return 0 - 1
+  end
+  i = 1
+  mx = joe_logits[0]
+  while i < n_experts
+    if joe_logits[i] > mx
+      mx = joe_logits[i]
+    end
+    i = i + 1
+  end
+  total = 0.0
+  i = 0
+  while i < n_experts
+    p = joe_exp_neg(joe_logits[i] - mx)
+    joe_probs[i] = p
+    total = total + p
+    i = i + 1
+  end
+  if total <= 0.0
+    return 0 - 2
+  end
+  inv_total = 1.0 / total
+  i = 0
+  while i < n_experts
+    joe_probs[i] = joe_probs[i] * inv_total
+    i = i + 1
+  end
+
+  # Select top-k without modifying joe_logits or joe_probs.  Strict '>' gives
+  # deterministic lowest-index tie breaking.  The bitmap makes each selection
+  # O(n), rather than rescanning all previously selected IDs.
+  i = 0
+  while i < n_experts
+    joe_used[i] = 0
+    i = i + 1
+  end
+  selected = 0
+  selected_sum = 0.0
+  while selected < k
+    best = 0 - 1
+    best_v = 0.0 - bits_f64(0x47efffffe0000000)
+    i = 0
+    while i < n_experts
+      if joe_used[i] == 0
+        if joe_logits[i] > best_v
+          best_v = joe_logits[i]
+          best = i
+        end
+      end
+      i = i + 1
+    end
+    if best < 0
+      return 0 - 3
+    end
+    joe_used[best] = 1
+    joe_ids[selected] = best
+    w = joe_probs[best]
+    joe_weights[selected] = w
+    selected_sum = selected_sum + w
+    selected = selected + 1
+  end
+  if renormalize != 0
+    if selected_sum <= 0.0
+      return 0 - 4
+    end
+    inv_selected = 1.0 / selected_sum
+    i = 0
+    while i < k
+      joe_weights[i] = joe_weights[i] * inv_selected
+      i = i + 1
+    end
+  end
+  return k
+end
+
+# Reset per-expert load counters used by capacity-limited batch routing.
+fn joe_reset_load(n_experts)
+  if n_experts < 1
+    return 0 - 1
+  end
+  if n_experts > 64
+    return 0 - 1
+  end
+  i = 0
+  while i < n_experts
+    joe_load[i] = 0
+    i = i + 1
+  end
+  joe_stats[0] = 0
+  joe_stats[1] = 0
+  joe_stats[2] = 0
+  joe_stats[3] = 0
+  joe_stats[4] = 0
+  return 0
+end
+
+# Route a batch stored as joe_batch_logits[t*n_experts+e].
+# capacity == 0 means unlimited; otherwise each expert accepts at most
+# capacity tokens in this batch.  Outputs use eight slots per token:
+# joe_batch_ids[t*8+j] and joe_batch_weights[t*8+j].
+fn joe_batch_route(n_tokens, n_experts, k, renormalize, capacity)
+  if n_tokens < 1
+    return 0 - 1
+  end
+  if joe_valid_shape(n_experts, k) == 0
+    return 0 - 2
+  end
+  if n_tokens > 512
+    return 0 - 3
+  end
+  if n_tokens * n_experts > 512
+    return 0 - 3
+  end
+  if capacity < 0
+    return 0 - 4
+  end
+  if joe_reset_load(n_experts) != 0
+    return 0 - 5
+  end
+  joe_stats[3] = renormalize
+  t = 0
+  while t < n_tokens
+    base = t * n_experts
+    e = 0
+    while e < n_experts
+      joe_logits[e] = joe_batch_logits[base + e]
+      e = e + 1
+    end
+    if joe_valid_shape(n_experts, k) == 0
+      return 0 - 6
+    end
+    # Compute full-softmax probabilities once per token.
+    i = 1
+    mx = joe_logits[0]
+    while i < n_experts
+      if joe_logits[i] > mx
+        mx = joe_logits[i]
+      end
+      i = i + 1
+    end
+    total = 0.0
+    i = 0
+    while i < n_experts
+      p = joe_exp_neg(joe_logits[i] - mx)
+      joe_probs[i] = p
+      total = total + p
+      i = i + 1
+    end
+    if total <= 0.0
+      joe_stats[2] = joe_stats[2] + 1
+      return 0 - 7
+    end
+    inv_total = 1.0 / total
+    i = 0
+    while i < n_experts
+      joe_probs[i] = joe_probs[i] * inv_total
+      i = i + 1
+    end
+    i = 0
+    while i < n_experts
+      joe_used[i] = 0
+      i = i + 1
+    end
+    selected = 0
+    selected_sum = 0.0
+    while selected < k
+      best = 0 - 1
+      best_v = 0.0 - bits_f64(0x47efffffe0000000)
+      i = 0
+      while i < n_experts
+        if joe_used[i] == 0
+          if capacity == 0
+            if joe_logits[i] > best_v
+              best_v = joe_logits[i]
+              best = i
+            end
+          else
+            if joe_load[i] < capacity
+              if joe_logits[i] > best_v
+                best_v = joe_logits[i]
+                best = i
+              end
+            end
+          end
+        end
+        i = i + 1
+      end
+      if best < 0
+        joe_stats[2] = joe_stats[2] + 1
+        return 0 - 8
+      end
+      joe_used[best] = 1
+      joe_ids[selected] = best
+      w = joe_probs[best]
+      joe_weights[selected] = w
+      selected_sum = selected_sum + w
+      joe_load[best] = joe_load[best] + 1
+      selected = selected + 1
+    end
+    if renormalize != 0
+      if selected_sum <= 0.0
+        return 0 - 9
+      end
+      inv_selected = 1.0 / selected_sum
+      i = 0
+      while i < k
+        joe_weights[i] = joe_weights[i] * inv_selected
+        i = i + 1
+      end
+    end
+    out_base = t * 8
+    i = 0
+    while i < k
+      joe_batch_ids[out_base + i] = joe_ids[i]
+      joe_batch_weights[out_base + i] = joe_weights[i]
+      i = i + 1
+    end
+    joe_stats[0] = joe_stats[0] + 1
+    joe_stats[1] = joe_stats[1] + k
+    joe_stats[4] = k
+    t = t + 1
+  end
+  return n_tokens
+end
+
+# ============================================================================
+# JoE Two-Tier HOT+STAGE Arena, Predictive Prefetch & Adaptive Top-K Engine
+# ============================================================================
+
 # lib/joe.jy — JoE (Jytron-optimized Experts): Pure-Jytron Expert Engine (Zero C, Zero Python, Zero Libc)
 #
 # Replaces classic MoE runtime flaws from first principles in pure Jytron:
@@ -47,15 +377,13 @@ array joe_slot_layer[16]
 #   0: hot_slots, 1: stage_slots, 2: total_slots, 3: slot_bytes,
 #   4: clock, 5: bonus, 6: pin_thresh, 7: stall_free_mode
 array joe_cfg[8]
-# joe_stats:
+# joe_eng_stats:
 #   0: hot_hits, 1: stage_hits, 2: misses, 3: evictions,
 #   4: bytes_read, 5: pinned_saves, 6: prefetch_issued, 7: prefetch_hits,
 #   8: prefetch_wasted, 9: stall_free_subs, 10: total_tokens, 11: total_experts_run
-array joe_stats[12]
+array joe_eng_stats[12]
 
 # Router / adaptive top-K scratch (up to 64 experts, top-8 active)
-f32 joe_logits[64]
-f32 joe_probs[64]
 array joe_sel_ids[8]
 f32 joe_sel_w[8]
 array joe_last_k[1]
@@ -140,7 +468,7 @@ fn joe_init(hot_slots, stage_slots, slot_bytes, bonus, pin_thresh)
 
   i = 0
   while i < 12
-    joe_stats[i] = 0
+    joe_eng_stats[i] = 0
     i = i + 1
   end
   i = 0
@@ -319,7 +647,7 @@ fn joe_pick_hot_victim()
       end
     else
       if victim != lru_victim
-        joe_stats[5] = joe_stats[5] + 1
+        joe_eng_stats[5] = joe_eng_stats[5] + 1
       end
     end
   end
@@ -331,7 +659,7 @@ fn joe_promote_stage_to_hot(stage_idx)
   slot_bytes = joe_cfg[3]
   hv = joe_pick_hot_victim()
   if joe_slot_key[hv] >= 0
-    joe_stats[3] = joe_stats[3] + 1
+    joe_eng_stats[3] = joe_eng_stats[3] + 1
   end
   # Copy staged expert payload into contiguous HOT slot
   buf_copy(joe_arena, joe_arena, hv * slot_bytes, stage_idx * slot_bytes, slot_bytes)
@@ -397,7 +725,7 @@ fn joe_stage_expert(fd, key, layer, file_off, read_bytes)
   end
   if found_empty == 0
     # Evicting an unused staged expert counts as wasted prefetch
-    joe_stats[8] = joe_stats[8] + 1
+    joe_eng_stats[8] = joe_eng_stats[8] + 1
   end
   got = file_read_at(joe_tmp, fd, file_off, read_bytes)
   if got != read_bytes
@@ -418,8 +746,8 @@ fn joe_stage_expert(fd, key, layer, file_off, read_bytes)
   joe_slot_freq[sv] = 0
   joe_slot_pin[sv] = 0
   joe_slot_layer[sv] = layer
-  joe_stats[4] = joe_stats[4] + read_bytes
-  joe_stats[6] = joe_stats[6] + 1
+  joe_eng_stats[4] = joe_eng_stats[4] + read_bytes
+  joe_eng_stats[6] = joe_eng_stats[6] + 1
   return sv * slot_bytes
 end
 
@@ -444,15 +772,15 @@ fn joe_get_expert(fd, key, layer, file_off, read_bytes)
     joe_slot_freq[si] = joe_slot_freq[si] + 1
     if joe_slot_state[si] == 1
       # HOT hit
-      joe_stats[0] = joe_stats[0] + 1
+      joe_eng_stats[0] = joe_eng_stats[0] + 1
       if joe_slot_freq[si] >= joe_cfg[6]
         joe_slot_pin[si] = 1
       end
       return si * slot_bytes
     end
     # STAGE hit (speculative prefetch succeeded!) -> promote to HOT if hot enough
-    joe_stats[1] = joe_stats[1] + 1
-    joe_stats[7] = joe_stats[7] + 1
+    joe_eng_stats[1] = joe_eng_stats[1] + 1
+    joe_eng_stats[7] = joe_eng_stats[7] + 1
     if joe_slot_freq[si] >= 2
       hv = joe_promote_stage_to_hot(si)
       return hv * slot_bytes
@@ -461,10 +789,10 @@ fn joe_get_expert(fd, key, layer, file_off, read_bytes)
   end
 
   # Full cache miss -> stream directly via pread64 into HOT victim
-  joe_stats[2] = joe_stats[2] + 1
+  joe_eng_stats[2] = joe_eng_stats[2] + 1
   hv = joe_pick_hot_victim()
   if joe_slot_key[hv] >= 0
-    joe_stats[3] = joe_stats[3] + 1
+    joe_eng_stats[3] = joe_eng_stats[3] + 1
   end
   got = file_read_at(joe_tmp, fd, file_off, read_bytes)
   if got != read_bytes
@@ -484,13 +812,13 @@ fn joe_get_expert(fd, key, layer, file_off, read_bytes)
   joe_slot_freq[hv] = 1
   joe_slot_pin[hv] = 0
   joe_slot_layer[hv] = layer
-  joe_stats[4] = joe_stats[4] + read_bytes
+  joe_eng_stats[4] = joe_eng_stats[4] + read_bytes
   return hv * slot_bytes
 end
 
 fn joe_hit_rate_permille()
-  hits = joe_stats[0] + joe_stats[1]
-  tot = hits + joe_stats[2]
+  hits = joe_eng_stats[0] + joe_eng_stats[1]
+  tot = hits + joe_eng_stats[2]
   if tot <= 0
     return 0
   end
@@ -498,33 +826,15 @@ fn joe_hit_rate_permille()
 end
 
 fn joe_prefetch_acc_permille()
-  iss = joe_stats[6]
+  iss = joe_eng_stats[6]
   if iss <= 0
     return 0
   end
-  return (joe_stats[7] * 1000) / iss
+  return (joe_eng_stats[7] * 1000) / iss
 end
 
 # ---- 5. Adaptive Top-K Confidence Router (fixes fixed Top-K waste) ----
 # Safe exp(x) for x <= 0 using range-halving (x/16)^16 (zero libm)
-fn joe_exp_neg(x)
-  if x >= 0.0
-    return 1.0
-  end
-  if x < (0.0 - 20.0)
-    return 0.0
-  end
-  t = x * 0.0625
-  s = 1.0 + t * (1.0 + t * (0.5 + t * (0.166667 + t * 0.041667)))
-  if s < 0.0
-    s = 0.0
-  end
-  s = s * s
-  s = s * s
-  s = s * s
-  s = s * s
-  return s
-end
 
 # Dynamic confidence-aware top-K routing over joe_logits[0..n_exp-1].
 # - k_min: minimum active experts (1..8)
@@ -657,8 +967,8 @@ fn joe_adaptive_topk(n_exp, k_min, k_max, conf_mass_pm, margin_thresh, norm_w)
   joe_last_conf_pm[0] = int(joe_sel_w[0] * 1000.0)
 
   # 4. Update telemetry & anti-collapse load counters
-  joe_stats[10] = joe_stats[10] + 1
-  joe_stats[11] = joe_stats[11] + k_act
+  joe_eng_stats[10] = joe_eng_stats[10] + 1
+  joe_eng_stats[11] = joe_eng_stats[11] + k_act
   j = 0
   while j < k_act
     eid = joe_sel_ids[j]
@@ -830,7 +1140,7 @@ fn joe_stall_free_resolve(target_exp, n_exp, max_sub_p)
     i = i + 1
   end
   if best_e != target_exp
-    joe_stats[9] = joe_stats[9] + 1
+    joe_eng_stats[9] = joe_eng_stats[9] + 1
     joe_last_sub[0] = 1
   end
   return best_e

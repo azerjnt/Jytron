@@ -15,8 +15,15 @@ GGUF2JTQ2_BIN = str(ROOT / "native" / "gguf2jtq2")
 
 GGML_TYPE_F32 = 0
 GGML_TYPE_F16 = 1
+GGML_TYPE_Q8_0 = 8
 GGML_TYPE_Q2_K = 10
 GGML_TYPE_JTQ2 = 100
+
+
+def _make_q8_0_bytes(rows: int, cols: int) -> bytes:
+    nb = (rows * cols) // 32
+    blk = struct.pack("<H", 0x3800) + bytes((i & 0x07) for i in range(32))
+    return blk * nb
 
 
 def _write_gguf_v3(path: Path, tensors: list[tuple[str, tuple[int, ...], int, bytes]]) -> None:
@@ -88,7 +95,7 @@ class TestJoEAndJtqTiers(unittest.TestCase):
             src.write_text(
                 (ROOT / "lib" / "joe.jy").read_text(encoding="utf-8")
                 + "\n"
-                + (ROOT / "selfhost" / "tests" / "test_joe.jy").read_text(encoding="utf-8"),
+                + (ROOT / "selfhost" / "tests" / "test_joe_engine.jy").read_text(encoding="utf-8"),
                 encoding="utf-8",
             )
             fix = Path(td) / "experts.bin"
@@ -115,14 +122,13 @@ class TestJoEAndJtqTiers(unittest.TestCase):
     def test_gguf2jtq2_router_protection_shared_floor_and_zero_q2k(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             in_gguf = Path(td) / "in_moe.gguf"
-            # Router deliberately stored as Q2_K to verify it gets promoted to JTQ16/F16!
             _write_gguf_v3(
                 in_gguf,
                 [
                     ("blk.0.attn_norm.weight", (256,), GGML_TYPE_F32, _make_f32_bytes(256)),
-                    ("blk.0.ffn_gate_inp.weight", (256, 8), GGML_TYPE_Q2_K, _make_q2k_bytes(8, 256)),
+                    ("blk.0.ffn_gate_inp.weight", (256, 8), GGML_TYPE_Q8_0, _make_q8_0_bytes(8, 256)),
                     ("blk.0.ffn_gate_shexp.weight", (256, 16), GGML_TYPE_F32, _make_f32_bytes(16 * 256)),
-                    ("blk.0.ffn_gate_exps.weight", (256, 16), GGML_TYPE_Q2_K, _make_q2k_bytes(16, 256)),
+                    ("blk.0.ffn_gate_exps.weight", (256, 16), GGML_TYPE_Q8_0, _make_q8_0_bytes(16, 256)),
                     ("blk.0.attn_q.weight", (256, 16), GGML_TYPE_F32, _make_f32_bytes(16 * 256)),
                 ],
             )
@@ -273,8 +279,8 @@ class TestJoEAndJtqTiers(unittest.TestCase):
             _write_gguf_v3(
                 src,
                 [
-                    ("blk.0.ffn_gate_inp.weight", (256, 8), GGML_TYPE_Q2_K, _make_q2k_bytes(8, 256)),
-                    ("blk.0.attn_q.weight", (256, 16), GGML_TYPE_Q2_K, _make_q2k_bytes(16, 256)),
+                    ("blk.0.ffn_gate_inp.weight", (256, 8), GGML_TYPE_Q8_0, _make_q8_0_bytes(8, 256)),
+                    ("blk.0.attn_q.weight", (256, 16), GGML_TYPE_Q8_0, _make_q8_0_bytes(16, 256)),
                 ],
             )
             res = subprocess.run(
@@ -383,7 +389,7 @@ m_rc = main_mv()
             _write_gguf_v3(
                 src,
                 [
-                    ("blk.0.ffn_gate_inp.weight", (256, 8), GGML_TYPE_Q2_K, _make_q2k_bytes(8, 256)),
+                    ("blk.0.ffn_gate_inp.weight", (256, 8), GGML_TYPE_Q8_0, _make_q8_0_bytes(8, 256)),
                     ("blk.0.attn_q.weight", (256, 16), GGML_TYPE_F32, _make_f32_bytes(16 * 256)),
                 ],
             )
@@ -420,6 +426,8 @@ m_rc = main_mv()
     def test_transformer_stream_joe_integration_compiles(self) -> None:
         """Verify lib/transformer_stream.jy with integrated JoE parses & compiles to ARM64 ELF64."""
         with tempfile.TemporaryDirectory() as td:
+            for libf in (ROOT / "lib").glob("*.jy"):
+                (Path(td) / libf.name).write_text(libf.read_text(encoding="utf-8"), encoding="utf-8")
             src = Path(td) / "ts_joe_check.jy"
             src.write_text(
                 (ROOT / "lib" / "transformer_stream.jy").read_text(encoding="utf-8")
