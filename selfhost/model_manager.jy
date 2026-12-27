@@ -627,6 +627,52 @@ fn mm_url_from_parts(repo_start, repo_len, path_start, path_len)
   return 0
 end
 
+# Reject the removed legacy two-bit K family even when a caller supplies an
+# explicit URL or local path.  Match Q2K, Q2_K and Q2-K case-insensitively;
+# do not reject unrelated names merely because they contain "q2".
+fn mm_lower_char(c)
+  if c >= 65
+    if c <= 90
+      return c + 32
+    end
+  end
+  return c
+end
+
+fn mm_candidate_has_q2(ln)
+  if ln < 3
+    return 0
+  end
+  i = 0
+  while i + 2 < ln
+    c = mm_lower_char(u8_read(mm_candidate, i))
+    if c == 113
+      if u8_read(mm_candidate, i + 1) == 50
+        d = mm_lower_char(u8_read(mm_candidate, i + 2))
+        if d == 107
+          return 1
+        end
+        if d == 95
+          if i + 3 < ln
+            if mm_lower_char(u8_read(mm_candidate, i + 3)) == 107
+              return 1
+            end
+          end
+        end
+        if d == 45
+          if i + 3 < ln
+            if mm_lower_char(u8_read(mm_candidate, i + 3)) == 107
+              return 1
+            end
+          end
+        end
+      end
+    end
+    i = i + 1
+  end
+  return 0
+end
+
 fn mm_resolve_spec()
   mm_meta[7] = 0
   mm_meta[5] = 0
@@ -635,6 +681,15 @@ fn mm_resolve_spec()
     return mm_build_alias_url(idx)
   end
   sl = mm_meta[13]
+  if sl > 0
+    if sl < 4096
+      buf_copy(mm_candidate, mm_spec, 0, 0, sl)
+      if mm_candidate_has_q2(sl) == 1
+        print("legacy two-bit K models are not supported")
+        return -1
+      end
+    end
+  end
   if sl >= 8
     if str_eq(mm_spec, 0, 8, "https://") == 1
       buf_copy(mm_url, mm_spec, 0, 0, sl)
@@ -808,6 +863,26 @@ fn mm_verify_current()
 end
 
 fn mm_download()
+  if mm_meta[7] > 0
+    if mm_meta[7] < 4096
+      buf_copy(mm_candidate, mm_url, 0, 0, mm_meta[7])
+      if mm_candidate_has_q2(mm_meta[7]) == 1
+        print("legacy two-bit K models are not supported")
+        return -1
+      end
+    end
+  end
+  # Native also checks the resolved filename.  This covers a catalog/alias or
+  # caller-supplied URL whose filename, rather than its URL text, names Q2_K.
+  if mm_meta[5] > 0
+    if mm_meta[5] < 256
+      buf_copy(mm_candidate, mm_filename, 0, 0, mm_meta[5])
+      if mm_candidate_has_q2(mm_meta[5]) == 1
+        print("legacy two-bit K models are not supported")
+        return -1
+      end
+    end
+  end
   mm_meta[12] = mm_part_exists()
   rc = mm_spawn_curl()
   if rc == 127
@@ -858,6 +933,11 @@ fn mm_resolve_model()
   # A direct local GGUF path takes precedence over cache lookup.
   if mm_meta[13] > 0
     if mm_meta[13] < 4096
+      buf_copy(mm_candidate, mm_spec, 0, 0, mm_meta[13])
+      if mm_candidate_has_q2(mm_meta[13]) == 1
+        print("legacy two-bit K models are not supported")
+        return -1
+      end
       fd = file_open(mm_spec, mm_meta[13])
       if fd >= 0
         sz = file_size(fd)

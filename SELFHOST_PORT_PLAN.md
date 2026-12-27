@@ -3,6 +3,7 @@
 Hedef: Repodaki **tüm** dış dil kodunu (`83.748` satır `.c` / `.h` / `.py` / `.sh`, `jytron-pack-b/` dahil) **%100 saf Jytron**'a (önce **ARM64 Linux ELF64** maksimum hız) taşımak ve sonunda yalnızca derlenmiş saf-Jytron sabit nokta binary tohumu (`stage2.elf`, `sha256(stage2) == sha256(stage3)`) + saf `.jy` kaynaklarını bırakmak.
 
 > **Kural:** Hiçbir C/Python dosyası, saf Jytron karşılığı yazılıp **birebir eşitlik (parity) testi + `stage2 == stage3` sabit nokta doğrulaması** geçmeden silinmez.
+> **Not:** Bu plandaki önceki `S2==S3`, ELF boyutları, SHA değerleri ve agregat test sayıları Q2_K kaldırılmadan önceki tarihsel kayıtlardır. Güncel cleanup doğrulaması `JTQ1 / Q2_K format cleanup` bölümündedir.
 
 ## Envanter Özeti (Başlangıç: commit `570b8a2`)
 
@@ -23,27 +24,27 @@ Hedef: Repodaki **tüm** dış dil kodunu (`83.748` satır `.c` / `.h` / `.py` /
 - [x] Envanter ve tam satır/dosya sayımı (`SELFHOST_PORT_PLAN.md`).
 - [x] **`O(1)` FNV-1a Hash Sembol Tabloları** (`glob_ht[8192]`, `arr_ht[2048]`, `fn_ht[2048]`, `loc_ht[512]` + generation tag + MAP_ANONYMOUS `ht_reset_all()` fast-path). Sentetik 80-global/40-fn stres testinde `HEAD O(N)` (`11.49M` komut, `32.33s`) vs `v2.4 O(1)` (`9.08M` komut, `22.04s`) -> **`1.27×` daha az ARM64 komutu, `1.47×` hızlı**.
 - [x] **Kapasite genişletmeleri** (`tok_*=131072`, `lbl_pos=65536`, `fix_*=131072`, `fn_*=1024`, `fn_ht=2048`, `all_loc_*=16384`).
-- [x] **`JTQ2 v3` (`VQ2D-K16`) tam ARM64 desteği (`70/70` `TR_EXPRS`):** `jc_jtq2_vq2d_prep_x`, `jc_jtq2_vq2d_4tile` (`sub32`/`sub16`/`ESC`), `jc_jtq2_vq2d_gemm_4tile`, `jc_jtq2_vq2d_gemm_run`, `jc_jtq2_pool_run`, `jtq2_matvec_mmap`, `gemm_mmap(ttype=100)`.
+- [x] **`JTQ2 v3` (`VQ2D-K16`) tam ARM64 desteği (`71/71` `TR_EXPRS`):** `jc_jtq2_vq2d_prep_x`, `jc_jtq2_vq2d_4tile` (`sub32`/`sub16`/`ESC`), `jc_jtq2_vq2d_gemm_4tile`, `jc_jtq2_vq2d_gemm_run`, `jc_jtq2_pool_run`, `jtq2_matvec_mmap`, `gemm_mmap(ttype=100)`.
 - [x] `S1` derleme doğrulaması: `tiny_v24.jy` (`rc=0`, out=`42`), `examples/hello.jy`, `selfhost/tests/test_sha256.jy` (`33,037 B`, `ALL PASSED 3/3`), `selfhost/tests/test_models.jy` (`25,032 B`, `ALL PASSED`).
-- [x] **`TestPhase7SelfhostParity` 3/3 OK:** `test_p7_1` (`70/70`), `test_p7_2` (15 builtin + `Q8_0` 14/14), `test_p7_3` (`>256K` RO pool, `264.9s`).
+- [x] **`TestPhase7SelfhostParity` 4/4 OK:** `test_p7_1` (`71/71`), `test_p7_2` (15 builtin + `Q8_0` 13/13 supported types), `test_p7_3` (`>256K` RO pool), `test_p7_4` (selfhost AOT `Q2_K`/type-10 rejection).
 - [x] **`S0 -> S1 -> S2 == S3` BIT-EXACT SABİT NOKTA DOĞRULANDI (`/tmp/jy_boot24c/`):**
   - `stage1.elf`: `1,003,184 B`, `sha256=7e35bffc7c8d14897de9e05d778b0c3ea20111b9874f5e3fa583796da81a3372` (`0.05s`)
   - `stage2.elf`: `773,808 B`, `sha256=cb16f6f074c259b19cbccba2d73675fa6785fb6227b944c0e6d35c4d4a8c101d` (`663,136,563` steps, `1273.88s`, `%22.9` daha küçük!)
   - `stage3.elf`: `773,808 B`, `sha256=cb16f6f074c259b19cbccba2d73675fa6785fb6227b944c0e6d35c4d4a8c101d` (`541,238,312` steps, S1→S2'den `%18.4` daha az komut!)
   - **`cmp -s stage2.elf stage3.elf` → EXIT 0 (`FIXED-POINT PASS`)**
 - [x] **`bootstrap_selfhost` `[VERIFY stage2.elf]` 6/6 ALL PASSED** (`hello`, `functions`, `arrays`, `comments_bits`, `all_arrays`, `sys_io`) + **7 ek saf-Jytron testi OK** (`test_sha256`, `test_models`, `test_jytron_math`, `jytron_fmt` byte-exact!).
-- [x] **`stage2.elf` geniş kapsamlı sıfır-C derleme doğrulaması (25+ ELF64):** `gguf2jtq2.jy` (`283,129 B`, `usage` emu PASS `23.76M` steps), `export_bench.jy` (`131,135 B`, emu PASS `4214784`/`3512392`/`166`), `jy_test.jy` (`493,117 B`), `cli.jy` (`58,507 B`, `check-name` `SAFE`), `jy_install.jy` (`37,127 B`), `jytronc.jy` (`233,639 B` → `dot_s4.elf` & `fact.elf` triple zero-C PASS), `vq2d.jy` (`126,977 B`), `selftest_vq2d.jy` (`151,704 B`), `jytron_vm.jy` (`45,057 B`, `rc=0`), `test_jytron_lsp.jy` (`12,537 B`, `PASS`), `jytron_dispatch` (`20,632 B`), `jytron_types` (`8,193 B`), `jytron_arm64_sdot` (`12,289 B`), `packb_audit` (`12,289 B`).
+- [x] **`stage2.elf` geniş kapsamlı sıfır-C derleme doğrulaması (25+ ELF64):** `gguf2jtq2.jy` (`283,129 B`, `usage` emu PASS `23.76M` steps), `export_bench.jy` (F16 baseline; Stage-1 AOT PASS `25690112`/`3512392`/`863`, `143,422 B` ELF), `jy_test.jy` (`493,117 B`), `cli.jy` (`58,507 B`, `check-name` `SAFE`), `jy_install.jy` (`37,127 B`), `jytronc.jy` (`233,639 B` → `dot_s4.elf` & `fact.elf` triple zero-C PASS), `vq2d.jy` (`126,977 B`), `selftest_vq2d.jy` (`151,704 B`), `jytron_vm.jy` (`45,057 B`, `rc=0`), `test_jytron_lsp.jy` (`12,537 B`, `PASS`), `jytron_dispatch` (`20,632 B`), `jytron_types` (`8,193 B`), `jytron_arm64_sdot` (`12,289 B`), `packb_audit` (`12,289 B`).
 - [x] **Duplike sembol temizliği (`stage2.elf` `fail(923)` yakaladı, C sessizce yutuyordu!):** `selfhost/cli.jy` + `selfhost/jy_test.jy` duplike `pack8 mdl_q[256]` kaldırıldı; `selfhost/jytron/jytron_lsp.jy` `kl_src` → `klsp_src` ayrıldı (`selfhost/`+`lib/` `56` dosyada `0` duplike `array`/`pack8`/`fn`).
 - [x] `native/jytronc.h` ile `selfhost/jytronc.jy` graph builtin'leri parity: `quality`, `read_bin_sha`, `embed8`, `rmsnorm`, `rmsnorm_e`, `quant8`, `lin8`, `rope`, `kv_write`, `gqa`, `silu_mul`, `softmax`, `add_f`, `topk_f` ve `argmax_f`. Mevcut self-host emission handler'ları zaten var; `mod=1/0` graph programı VM/native AOT/self-host AOT arasında sayısal toleransla (`1e-4`) PASS; `read_bin_sha`/`load` success + missing/short/bad-hash RC `0/4/5/6/6` exact PASS. Current `S0->S1` `1,163,042 B`, SHA `83b347f2987bc8c4e6632f780b5557481345517acd4e06ef9aac46b80cdb3245`; mevcut `S2==S3` `892,706 B`, SHA `ab59949b0d1793fa364ea038277a0650735756ea2d8c1aac7652dbe32ec7530f` byte-identical. Bu emulator tabanlı parity'dir; gerçek Linux AOT/self-host `execve` kanıtı değildir.
 - [ ] Gerçek ARM64 `bq-uni-termux` üzerinde `stage2.elf` ve `VQ2D-K16` donanım hız testi (`NEON/SDOT`; repo private olduğundan cihaz doğrudan `git pull` yapamıyor).
 
 ### Faz 2 — Saf Jytron `jquant` (`selfhost/jquant/*.jy`) **[ÇEKİRDEK TAMAMLANDI — 22/22 SHA-256 EXACT]**
 - [x] `selfhost/jquant/vq2d.jy` (1,127 satır): VQ2D-K16 codebook, Lloyd/k-means, auto-clip + Huber `4.0f`, sparse ESC FP16 outlier encoder.
-- [x] `selfhost/jquant/gguf2jtq2.jy` (1,321 satır): **22/22 SHA-256 EXACT vs C** (`3/3` presets `j2/j2h/j2+`, `14/14` GGUF input types `F32..IQ4_XS`, `5/5` `--dimp`/`--gptq` combos). Standalone ARM64 ELF: `336,377 B`.
+- [x] `selfhost/jquant/gguf2jtq2.jy` (1,321 satır): **22/22 SHA-256 EXACT vs C** (`3/3` presets `j2/j2h/j2+`, `13/13` supported GGUF input types `F32..IQ4_XS` (removed `Q2_K`/type 10 is rejected), `5/5` `--dimp`/`--gptq` combos). Standalone ARM64 ELF: `336,377 B`.
 - [x] `selfhost/jquant/selftest_vq2d.jy` (222 satır): `SELFTEST VQ2D ALL PASSED` (`180,376 B`).
 - [x] `selfhost/jquant/iq3_tables.jy` (393 satır): `native/jy_iq3_tables.h` birebir saf Jytron tabloları (`44,844 B`).
 - [x] `selfhost/jquant/cli.jy`: Saf Jytron `jquant` CLI (`--version`, `--help`, `presets`, `selftest`; `S2` derli `4,713 B` ELF, emu OK).
-- [x] `selfhost/jquant/export_bench.jy`: Saf Jytron `jtq2_export_bench.c` RNG + `JTQ2 v3` (`72 B` header + `70/74 B` block) vs `Q2_K` (`84 B`) boyut karşılaştırıcı (`3584×3584`: `4,214,784 B` vs `3,512,392 B`, `166` permille tasarruf; `159,807 B` ELF).
+- [x] `selfhost/jquant/export_bench.jy`: Saf Jytron `jtq2_export_bench.c` RNG + `JTQ2 v3` (`72 B` header + `70/74 B` block) vs supported F16 baseline; removed `Q2_K`/type 10 is rejected (`3584×3584`: `25,690,112 B` vs `3,512,392 B`, `863` permille tasarruf).
 - [ ] Legacy tANS (`j2-tans`) migration sonrası `native/jquant/*` temizliği.
 
 ### Faz 3 — Saf Jytron VM + CLI + Model Yöneticisi (`selfhost/*.jy`) **[DEVAM EDİYOR]**
@@ -61,8 +62,11 @@ Hedef: Repodaki **tüm** dış dil kodunu (`83.748` satır `.c` / `.h` / `.py` /
 - [ ] Gerçek ARM64 engine auto-compilation açık kalıyor. Custom emulator `clone` davranışı `-EAGAIN` döndürdüğü için cache kurulumunun AOT/emülatör sonuçları gerçek `execve` kanıtı sayılmaz.
 
 ### Faz 4 — Optimize MoE & LLM Motoru (`lib/*.jy`)
-- [x] `lib/transformer_stream.jy`: `JTQ2 v3 / VQ2D-K16` (`ttype=100`) prefetch tahmini `(cols+3)/4` → `((cols+255)/256)*80` düzeltildi; `ts_stream_lm_head_batch` için chunked `lo+v0*rb_lm` (`v0>0`) JTQ2 blob bozulma guard'ı eklendi (`test_jtq2.py` 5/5 OK).
+- [x] `lib/transformer_stream.jy`: `JTQ2 v3 / VQ2D-K16` (`ttype=100`) prefetch tahmini `(cols+3)/4` → `((cols+255)/256)*80` düzeltildi; `ts_stream_lm_head_batch` için chunked `lo+v0*rb_lm` (`v0>0`) JTQ2 blob bozulma guard'ı eklendi (`test_jtq2.py` 8/8 OK).
 - [x] `lib/stream_moe.jy` (v2): Scan-resistant **hibrit LRU/LFU** expert cache (`moe_cache_get_hybrid`, `sm_slot_freq[16]`, `moe_cache_hit_rate_permille`, `pinned_saves`) + **`moe_topk_route`** + **`moe_prefetch_plan`** (cache'de olmayan top-k expert listesi) + **`moe_batched_route`** (N-token expert yük dengesi).
+- [x] `lib/joe.jy`: sıfırdan saf-Jytron JoE router; full-softmax → top-k, isteğe bağlı selected-space renormalization ve kapasite sınırlı batch routing. `stream_moe.jy` top-k yolu JoE'ye delegate ediyor; cache/prefetch API'si korundu.
+- [x] `lib/transformer_stream.jy`: `{arch}.expert_weights_norm` GGUF Boolean metadata parsing; explicit key KV sırasından bağımsız, mimari varsayılanından öncelikli. OLMoE chat-format bayrağı ile MoE normalization durumu `ts_moe_cfg` ile ayrıldı. `selfhost/tests/test_moe_metadata.jy` yedi sentetik GGUF durumunda geçti.
+- [ ] `ts_stream_moe_layer` içindeki router bloğunu da JoE'ye delegate etmek; iki routing yolunun numeric parity testini tamamlamak.
 - [ ] Gerçek `madvise` prefetch + batched expert GEMM; `VQ2D-K16` ARM64 çekirdeğini `0.72 ms` C `-O3` sınırına yaklaştırma.
 
 ### Faz 5 — Saf Jytron Jytron (`selfhost/jytron/*.jy`) **[DEVAM EDİYOR — 15 MODÜL BIT-EXACT]**
@@ -91,3 +95,13 @@ Hedef: Repodaki **tüm** dış dil kodunu (`83.748` satır `.c` / `.h` / `.py` /
 ### Faz 7 — `jytron-pack-b/` Taşıma & Son Temizlik **[BAŞLADI]**
 - [x] `selfhost/packb_audit.jy`: Saf Jytron dosya/yedek/dış-dil sınıflandırıcı (`10/10` exact, `S2`: `12,289 B`).
 - [ ] Eski Python/C/Shell araçları/benchmark'ları saf Jytron'a taşınır; `.bak2..17` yedekleri temizlenir (yalnız parity tamamlandıktan sonra).
+
+## JTQ1 / Q2_K format cleanup **[TAMAMLANDI]**
+
+- GGML `Q2_K` tensor type 10 is removed from native VM/AOT dispatch, selfhost type mapping, native and selfhost converters, benchmarks, and public documentation. `gemm_mmap`/`qkv_mmap` reject it by returning `0` without writing output; converters exit nonzero. It is never redirected to another quantization format.
+- `native/jquant/jtq2_export_bench.c` and `selfhost/jquant/export_bench.jy` now use F16 as the supported baseline. The native exporter was run successfully; the selfhost layout check reports `25690112`, `3512392`, and `863` permille.
+- `lib/jtq.jy` JTQ1 types 101–104 and flattened MoE expert dimensions remain in scope. VM and ARM64 AOT probes cover flattened expert ranges; converter rejection and selfhost AOT rejection are covered by regression tests.
+- Current post-removal bootstrap (`/tmp/jytron_q2k_bootstrap_2b`): `stage1.elf` is 1,323,664 B (`sha256=bae7b7dd34303f0f50e3e08ee2f13878cb41140b09e8ed6840824df08d42a6eb`); **`stage2.elf == stage3.elf` is 1,045,136 B** (`sha256=e93e0886c3e7d3549b16c3825c2110ae293afbbae493286675528e29ea01ed40`). S1->S2 took 978,383,683 steps/2517.27s; S2->S3 took 802,293,916 steps/3147.31s. `bootstrap_selfhost.py verify` passed **6/6 ALL PASSED**. Earlier `S2==S3` artifacts and sizes remain historical pre-removal records.
+- Compiler label slot `st[57]` is reserved and unallocated after removing the Q2_K matvec helper and its blob binding. The precompiled-helper diff removes only that helper and the mode-8 dispatch; all remaining references in that helper blob resolve and no `st[57]` references remain. This compiler-label slot is separate from stream-state `ts_st[57]`. GGUF metadata value-size `10`, `mv_mode == 10` (IQ4_XS), and `ts_st[57]` were not confused with tensor type 10 or changed by this cleanup.
+- Verification: `test_jtq2.py` (8/8), `test_phase2.py` (6/6), the combined Phase 4/5/6 run (11/11 in 319.813s), and full `test_phase7.py` (4/4 in 739.862s, including the extended selfhost QKV rejection test) passed. Phase 6 checks both removed type 10 and unsupported type 19 without writing output. Permanent VM, native AOT, and selfhost AOT QKV regression coverage returns `0` and preserves the `123.0`/`456.0`/`789.0` output sentinels. `test_selfhost_phases.py` passed 77 checks in VM and native AOT; `test_mini_llm_gguf.py`, `test_wayland_mock.py`, `make -C native test`, and `jquant selftest` also passed. The 1,000,000-row-offset array, maximum valid row index 999,999 (accepted in VM and native AOT; index 1,000,000 rejected), bounds hardening, supported-format parity, and flattened MoE expert dimensions are preserved.
+- Include handling was audited and regression-tested without adding a native fallback: tests that concatenate `transformer_stream.jy` or `stream_moe.jy` now rewrite their `joe.jy`/`jtq.jy` includes to absolute repository paths through `tests/jy_test_utils.py` or the equivalent local test helper. The former native include fallback remains removed.

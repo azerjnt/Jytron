@@ -1,3 +1,4 @@
+# @jytron-native-sha256-block
 # selfhost/sha256.jy — Pure-Jytron FIPS 180-4 SHA-256 (replaces native/sha256.h)
 # Zero C, zero Python, zero libc.
 
@@ -164,7 +165,7 @@ fn sh_transform_batch(count)
     i = i + 1
   end
   sh_meta[2] = count
-  sha256_block()
+  sha256_block_native()
   i = 0
   while i < 8
     sh_state[i] = u32_read(sh_state_buf, i * 4)

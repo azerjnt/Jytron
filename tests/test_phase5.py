@@ -344,7 +344,7 @@ class TestPhase5(unittest.TestCase):
             self.assertEqual(int(vm[p]), 0)
             self.assertEqual(int(emu[p]), 0)
 
-    def test_p5_2_gemm_mmap_remaining_4_types_14_of_14(self):
+    def test_p5_2_gemm_mmap_remaining_4_types_supported(self):
         rows, cols, m_tok = 5, 256, 6
         specs = [
             (3, "Q4_1", 32, 20, _pack_q4_1),
@@ -494,7 +494,8 @@ class TestPhase5(unittest.TestCase):
                 elf_llm = os.path.join(td, "jytron_llm_p5.elf")
                 _run_cmd([JYTRON_BIN, "build", "examples/jytron_llm.jy", "-o", elf_llm])
             f0_emu = _run_emu(elf_llm, args_f0).strip().splitlines()
-            self.assertEqual(f0_vm[:5], ["10", "12", "4", "15", "6"])
+            # The synthetic attn_output tensor now uses supported Q4_K (not removed Q2_K).
+            self.assertEqual(f0_vm[:5], ["10", "4", "0", "2", "10"])
             self.assertEqual(f0_vm[:5], f1_vm[:5])
             self.assertEqual(f0_vm[:5], f0_emu[:5])
             self.assertEqual(f0_vm[6:-2], f0_emu[6:-2])

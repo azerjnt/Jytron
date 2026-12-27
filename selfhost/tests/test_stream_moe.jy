@@ -116,6 +116,34 @@ if sm_router_weights[0] <= sm_router_weights[1]
   ok = 0
 end
 
+# Batched streaming routing uses the same JoE implementation as single-token
+# routing and produces deterministic per-expert load counts.
+sm_batch_logits[0] = 3.0
+sm_batch_logits[1] = 1.0
+sm_batch_logits[2] = 0.0
+sm_batch_logits[3] = 0.0
+sm_batch_logits[4] = 0.0
+sm_batch_logits[5] = 3.0
+sm_batch_logits[6] = 1.0
+sm_batch_logits[7] = 0.0
+nk = moe_batched_route(2, 4, 1)
+if nk != 2
+  print("FAIL batched route count")
+  ok = 0
+end
+if sm_expert_load[0] != 1
+  print("FAIL batched expert 0 load")
+  ok = 0
+end
+if sm_expert_load[1] != 1
+  print("FAIL batched expert 1 load")
+  ok = 0
+end
+if sm_expert_load[2] != 0
+  print("FAIL batched expert 2 load")
+  ok = 0
+end
+
 if ok == 1
   print("TEST STREAM MOE ALL PASSED")
   print(lru_rate)

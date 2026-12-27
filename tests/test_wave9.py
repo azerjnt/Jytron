@@ -54,43 +54,6 @@ def deq_q4_0_row(raw: bytes, cols: int):
     return vals
 
 
-def pack_q2_k_row(seed: int, cols: int) -> bytes:
-    assert cols % 256 == 0
-    out = bytearray()
-    for b in range(cols // 256):
-        scales = bytes([((seed * 3 + b + i * 5) & 15) | ((((seed + b * 2 + i * 3) & 15)) << 4) for i in range(16)])
-        qs = bytes([(seed * 7 + b * 11 + i * 13) & 0xFF for i in range(64)])
-        d = f32_to_f16_u16(0.015 + ((seed + b) % 5) * 0.004)
-        dmin = f32_to_f16_u16(0.01 + ((seed + b * 2) % 5) * 0.003)
-        out += scales + qs + struct.pack("<HH", d, dmin)
-    return bytes(out)
-
-
-def deq_q2_k_row(raw: bytes, cols: int):
-    vals = []
-    for b in range(cols // 256):
-        off = b * 84
-        d = f16_u16_to_f32(struct.unpack_from("<H", raw, off + 80)[0])
-        dmin = f16_u16_to_f32(struct.unpack_from("<H", raw, off + 82)[0])
-        isb = 0
-        for n in range(0, 256, 128):
-            qp = off + 16 + (n // 4)
-            for sh in (0, 2, 4, 6):
-                sc = raw[off + isb]
-                isb += 1
-                dl = d * (sc & 15)
-                ml = dmin * (sc >> 4)
-                for l in range(16):
-                    vals.append(dl * ((raw[qp + l] >> sh) & 3) - ml)
-                sc = raw[off + isb]
-                isb += 1
-                dl = d * (sc & 15)
-                ml = dmin * (sc >> 4)
-                for l in range(16):
-                    vals.append(dl * ((raw[qp + 16 + l] >> sh) & 3) - ml)
-    return vals
-
-
 def pack_q3_k_row(seed: int, cols: int) -> bytes:
     assert cols % 256 == 0
     out = bytearray()
@@ -389,15 +352,14 @@ class Wave9Tests(unittest.TestCase):
         self.assertEqual(rc, 0, f"emu exit={rc}, stdout={emu.stdout!r}")
         return emu.stdout.decode("utf-8", errors="replace")
 
-    def test_w9_quant_kernels_q4_0_q2_k_q3_k_iq4_xs_vm_and_aot(self):
-        """Verify all 4 new Wave 9.1 quant matvec kernels across Python ref, VM, ARMv8.0, and SDOT.4s."""
+    def test_w9_quant_kernels_supported_vm_and_aot(self):
+        """Verify the supported Wave 9.1 quant matvec kernels across Python ref, VM, ARMv8.0, and SDOT.4s."""
         rows, cols = 4, 512
         x = [math.sin(i * 0.13) * 0.9 for i in range(cols)]
         x[0] = 3.5
         x[1] = -3.5
         cases = [
             ("q4_0_matvec_mmap", pack_q4_0_row, deq_q4_0_row, 0.006),
-            ("q2_k_matvec_mmap", pack_q2_k_row, deq_q2_k_row, 0.008),
             ("q3_k_matvec_mmap", pack_q3_k_row, deq_q3_k_row, 0.008),
             ("iq4_xs_matvec_mmap", pack_iq4_xs_row, deq_iq4_xs_row, 0.008),
         ]
@@ -449,7 +411,7 @@ rc = file_mmap_close(m)
                         self.assertAlmostEqual(got_aot, ref[r], delta=tol, msg=f"{fn_name} AOT({qual}) r={r}")
 
     def test_w9_moe_gguf_reference_parity_vm_and_aot(self):
-        """Synthetic sparse top-2 MoE GGUF-v3 with Q4_0/Q2_K/Q3_K/IQ4_XS experts matches Python float64 ref."""
+        """Synthetic sparse top-2 MoE GGUF-v3 with Q4_0/Q3_K/IQ4_XS experts matches Python float64 ref."""
         d, ffn_e, nh, nkv, nl, vocab = 256, 256, 4, 2, 1, 16
         n_exp, k_use = 4, 2
         hd = d // nh
@@ -468,8 +430,8 @@ rc = file_mmap_close(m)
         router_f = [[math.sin((e + 1) * 0.7 + j * 0.05) * 0.4 for j in range(d)] for e in range(n_exp)]
         router_raw = b"".join(pack_f16_row(row) for row in router_f)
         router_fq = [[f16_u16_to_f32(f32_to_f16_u16(v)) for v in row] for row in router_f]
-        # Experts: gate=Q2_K, up=Q3_K, down=IQ4_XS!
-        gate_exps_raw = b"".join(pack_q2_k_row(100 + e * 7 + r, d) for e in range(n_exp) for r in range(ffn_e))
+        # Experts: gate=Q4_0, up=Q3_K, down=IQ4_XS!
+        gate_exps_raw = b"".join(pack_q4_0_row(100 + e * 7 + r, d) for e in range(n_exp) for r in range(ffn_e))
         up_exps_raw = b"".join(pack_q3_k_row(200 + e * 7 + r, d) for e in range(n_exp) for r in range(ffn_e))
         down_exps_raw = b"".join(pack_iq4_xs_row(300 + e * 7 + r, ffn_e) for e in range(n_exp) for r in range(d))
         # Python ref forward token=3, pos=0
@@ -497,14 +459,14 @@ rc = file_mmap_close(m)
         wsum = sum(r_probs[e] for e in top_e)
         top_w = [r_probs[e] / wsum for e in top_e]
         moe_acc = [0.0] * d
-        rb_g = (d // 256) * 84
+        rb_g = (d // 32) * 18
         rb_u = (d // 256) * 110
         rb_d = (ffn_e // 256) * 136
         for ei, ew in zip(top_e, top_w):
             g_off = ei * ffn_e * rb_g
             u_off = ei * ffn_e * rb_u
             d_off = ei * d * rb_d
-            gf = [deq_q2_k_row(gate_exps_raw[g_off + r * rb_g:g_off + (r + 1) * rb_g], d) for r in range(ffn_e)]
+            gf = [deq_q4_0_row(gate_exps_raw[g_off + r * rb_g:g_off + (r + 1) * rb_g], d) for r in range(ffn_e)]
             uf = [deq_q3_k_row(up_exps_raw[u_off + r * rb_u:u_off + (r + 1) * rb_u], d) for r in range(ffn_e)]
             df = [deq_iq4_xs_row(down_exps_raw[d_off + r * rb_d:d_off + (r + 1) * rb_d], ffn_e) for r in range(d)]
             h_g = matvec(gf, xb)
@@ -539,7 +501,7 @@ rc = file_mmap_close(m)
             ("blk.0.attn_v.weight", [d, kv_dim], 2, wv_raw),
             ("blk.0.attn_output.weight", [d, d], 2, wo_raw),
             ("blk.0.ffn_gate_inp.weight", [d, n_exp], 1, router_raw),
-            ("blk.0.ffn_gate_exps.weight", [d, ffn_e, n_exp], 10, gate_exps_raw),
+            ("blk.0.ffn_gate_exps.weight", [d, ffn_e, n_exp], 2, gate_exps_raw),
             ("blk.0.ffn_up_exps.weight", [d, ffn_e, n_exp], 11, up_exps_raw),
             ("blk.0.ffn_down_exps.weight", [ffn_e, d, n_exp], 23, down_exps_raw),
         ]

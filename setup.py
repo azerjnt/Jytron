@@ -43,7 +43,7 @@ def build_native(build_lib_pkg: Path | None = None) -> Path:
     cc = find_cc()
     if not cc:
         raise SystemExit(
-            "jytron 2.4.2 requires a C11 compiler (cc/gcc/clang) to build the standalone runtime.\n"
+            "jytron 2.5.0 requires a C11 compiler (cc/gcc/clang) to build the standalone runtime.\n"
             "  Termux:        pkg install clang\n"
             "  Debian/Ubuntu: sudo apt install gcc libc6-dev\n"
             "  macOS:         xcode-select --install\n"

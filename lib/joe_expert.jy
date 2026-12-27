@@ -1,0 +1,331 @@
+# lib/joe_expert.jy — clean Jytron JoE expert FFN and MoE forward pass
+#
+# This module implements the expert side of JoE without foreign runtime code:
+# full-softmax routing is provided by joe.jy, and each selected expert evaluates
+# gate = SiLU(Wg*x), hidden = gate * (Wu*x), output = Wd*hidden.  Weights are
+# read from F32, F16 or JTQ1 (GGML types 101..104) tensors.  Other tensor types
+# return an error here; the transformer can retain its legacy adapter for those
+# formats instead of silently treating them as another encoding.
+#
+# All array arguments are global buffers (Jytron function parameters are
+# scalar).  The caller supplies normalized input in je_x and fills je_cfg:
+#   0 fd, 1 d, 2 ffn, 3 current expert,
+#   4 gate tensor base, 5 gate type, 6 gate expert byte stride,
+#   7 up tensor base,   8 up type,   9 up expert byte stride,
+#  10 down tensor base,11 down type,12 down expert byte stride,
+#  15 matvec input selector (0=je_x, 1=je_gate hidden state).
+# For JTQ1, tensor_base is the embedded JTQ header and fixed strides are
+# ignored.  For F32/F16, tensor_base is the payload base and fixed_stride is
+# the number of bytes between adjacent experts (zero means packed rows).
+
+include "joe.jy"
+include "jtq.jy"
+
+f32 je_x[28672]
+f32 je_proj[28672]
+f32 je_gate[28672]
+f32 je_out[8192]
+f32 je_acc[8192]
+pack8 je_io[65536]
+array je_cfg[16]
+# Separate status from the numeric dot result: -1.0 can be a valid dot product.
+array je_row_error[1]
+
+fn je_is_jtq(typ)
+  if typ >= 101
+    if typ <= 104
+      return 1
+    end
+  end
+  return 0
+end
+
+# Numerically stable SiLU using JoE's bounded exponential.  For negative g,
+# exp(g) is computed directly and the equivalent g*exp(g)/(1+exp(g)) form
+# avoids overflow in exp(-g).
+fn joe_silu(g)
+  if g >= 0.0
+    return g / (1.0 + joe_exp_neg(0.0 - g))
+  end
+  eg = joe_exp_neg(g)
+  return g * eg / (1.0 + eg)
+end
+
+# Dot one F32/F16 row with je_x.  Chunks keep the file buffer bounded even for
+# the maximum supported row width.
+fn je_matvec_row(row_base, typ, cols)
+  je_row_error[0] = 0
+  if row_base < 0
+    je_row_error[0] = 1
+    return 0.0 - 1.0
+  end
+  if cols < 1
+    je_row_error[0] = 1
+    return 0.0 - 1.0
+  end
+  if cols > 28672
+    je_row_error[0] = 1
+    return 0.0 - 1.0
+  end
+  if typ == 0
+    value_size = 4
+  else
+    if typ == 1
+      value_size = 2
+    else
+      je_row_error[0] = 1
+      return 0.0 - 1.0
+    end
+  end
+  acc = 0.0
+  col = 0
+  while col < cols
+    count = cols - col
+    if count > 8192
+      count = 8192
+    end
+    src = row_base + col * value_size
+    want = count * value_size
+    got = file_read_at(je_io, je_cfg[0], src, want)
+    if got != want
+      je_row_error[0] = 1
+      return 0.0 - 1.0
+    end
+    i = 0
+    while i < count
+      if typ == 0
+        at = i * 4
+        u = u8_read(je_io, at) | (u8_read(je_io, at + 1) << 8) | (u8_read(je_io, at + 2) << 16) | (u8_read(je_io, at + 3) << 24)
+        w = jtq_f32_bits_to_f64(u)
+      else
+        at = i * 2
+        h = u8_read(je_io, at) | (u8_read(je_io, at + 1) << 8)
+        w = jtq_f16_to_f64(h)
+      end
+      if je_cfg[15] == 1
+        xv = je_gate[col + i]
+      else
+        xv = je_x[col + i]
+      end
+      acc = acc + w * xv
+      i = i + 1
+    end
+    col = col + count
+  end
+  return acc
+end
+
+# Compute a row range of one expert.  The result is written to je_proj[0..rows-1]
+# and the number of rows is returned, or a negative error code.
+fn joe_matvec_expert(tensor_base, typ, expert, rows_per_expert, row, rows, cols, fixed_stride)
+  if je_cfg[15] != 0
+    if je_cfg[15] != 1
+      return 0 - 13
+    end
+  end
+  if tensor_base < 0
+    return 0 - 1
+  end
+  if expert < 0
+    return 0 - 2
+  end
+  if rows_per_expert < 1
+    return 0 - 3
+  end
+  if row < 0
+    return 0 - 4
+  end
+  if rows < 0
+    return 0 - 5
+  end
+  if rows == 0
+    return 0
+  end
+  if row > rows_per_expert
+    return 0 - 6
+  end
+  if rows > rows_per_expert - row
+    return 0 - 6
+  end
+  if cols < 1
+    return 0 - 7
+  end
+  if cols > 28672
+    return 0 - 7
+  end
+  if je_is_jtq(typ) == 1
+    if cols < 256
+      return 0 - 8
+    end
+    if (cols % 256) != 0
+      return 0 - 8
+    end
+    if rows > 28672
+      # je_proj, rather than jtq_mv_out, is the limiting destination buffer.
+      return 0 - 9
+    end
+    first = expert * rows_per_expert + row
+    i = 0
+    while i < cols
+      if je_cfg[15] == 1
+        jtq_mv_x[i] = je_gate[i]
+      else
+        jtq_mv_x[i] = je_x[i]
+      end
+      i = i + 1
+    end
+    rc = jtq_matvec_range_fd(je_cfg[0], tensor_base, first, rows, cols)
+    if rc != rows
+      return 0 - 10
+    end
+    r = 0
+    while r < rows
+      je_proj[r] = jtq_mv_out[r]
+      r = r + 1
+    end
+    return rows
+  end
+  if typ != 0
+    if typ != 1
+      return 0 - 11
+    end
+  end
+  if typ == 0
+    value_size = 4
+  else
+    value_size = 2
+  end
+  row_bytes = cols * value_size
+  if fixed_stride < 0
+    return 0 - 12
+  end
+  if fixed_stride == 0
+    fixed_stride = rows_per_expert * row_bytes
+  end
+  if fixed_stride < rows_per_expert * row_bytes
+    return 0 - 12
+  end
+  expert_base = tensor_base + expert * fixed_stride
+  r = 0
+  while r < rows
+    row_base = expert_base + (row + r) * row_bytes
+    value = je_matvec_row(row_base, typ, cols)
+    if je_row_error[0] != 0
+      return 0 - 14
+    end
+    je_proj[r] = value
+    r = r + 1
+  end
+  return rows
+end
+
+# Evaluate one expert using the descriptors in je_cfg.  The unweighted expert
+# result is returned in je_out[0..d-1].
+fn joe_expert_ffn()
+  d = je_cfg[1]
+  ffn = je_cfg[2]
+  expert = je_cfg[3]
+  if d < 1
+    return 0 - 1
+  end
+  if d > 8192
+    return 0 - 1
+  end
+  if ffn < 1
+    return 0 - 2
+  end
+  if ffn > 28672
+    return 0 - 2
+  end
+  je_cfg[15] = 0
+  rc = joe_matvec_expert(je_cfg[4], je_cfg[5], expert, ffn, 0, ffn, d, je_cfg[6])
+  if rc != ffn
+    return rc
+  end
+  i = 0
+  while i < ffn
+    je_gate[i] = joe_silu(je_proj[i])
+    i = i + 1
+  end
+  rc = joe_matvec_expert(je_cfg[7], je_cfg[8], expert, ffn, 0, ffn, d, je_cfg[9])
+  if rc != ffn
+    return rc
+  end
+  i = 0
+  while i < ffn
+    je_gate[i] = je_gate[i] * je_proj[i]
+    i = i + 1
+  end
+  # The down projection consumes the hidden SwiGLU vector, not je_x.
+  je_cfg[15] = 1
+  rc = joe_matvec_expert(je_cfg[10], je_cfg[11], expert, d, 0, d, ffn, je_cfg[12])
+  je_cfg[15] = 0
+  if rc != d
+    return rc
+  end
+  i = 0
+  while i < d
+    je_out[i] = je_proj[i]
+    i = i + 1
+  end
+  return 0
+end
+
+fn joe_expert_reset(d)
+  if d < 1
+    return 0 - 1
+  end
+  if d > 8192
+    return 0 - 1
+  end
+  i = 0
+  while i < d
+    je_acc[i] = 0.0
+    i = i + 1
+  end
+  return 0
+end
+
+fn joe_expert_accumulate(weight)
+  d = je_cfg[1]
+  if d < 1
+    return 0 - 1
+  end
+  if d > 8192
+    return 0 - 1
+  end
+  i = 0
+  while i < d
+    je_acc[i] = je_acc[i] + weight * je_out[i]
+    i = i + 1
+  end
+  return 0
+end
+
+# Complete sparse MoE forward pass for the currently configured expert tensors.
+# joe_logits contains one router logit per expert and je_x contains the normalized
+# input.  The weighted result is in je_acc; the return value is the selected k.
+fn joe_moe_forward(n_experts, k, renormalize)
+  d = je_cfg[1]
+  if joe_expert_reset(d) != 0
+    return 0 - 1
+  end
+  rc = joe_route(n_experts, k, renormalize)
+  if rc < 0
+    return rc
+  end
+  j = 0
+  while j < rc
+    je_cfg[3] = joe_ids[j]
+    rc2 = joe_expert_ffn()
+    if rc2 != 0
+      return rc2
+    end
+    rc2 = joe_expert_accumulate(joe_weights[j])
+    if rc2 != 0
+      return rc2
+    end
+    j = j + 1
+  end
+  return rc
+end

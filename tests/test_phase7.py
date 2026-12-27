@@ -80,7 +80,9 @@ class TestPhase7SelfhostParity(unittest.TestCase):
         tr_ops = re.findall(r'\{"([^"]+)"', m.group(1))
         # Stage 0 / VM and selfhost/jytronc.jy share full builtin parity,
         # including the process-dispatch builtin added in Phase 3.
-        self.assertEqual(len(tr_ops), 72)
+        # Q2_K/type 10 was removed from the builtin table; 71 supported entries remain.
+        self.assertEqual(len(tr_ops), 71)
+        self.assertNotIn("q2_k_matvec_mmap", tr_ops)
         self.assertIn("jtq2_matvec_mmap", tr_ops)
         self.assertIn("execve", tr_ops)
         self.assertIn("spawn", tr_ops)
@@ -89,7 +91,7 @@ class TestPhase7SelfhostParity(unittest.TestCase):
         missing = [op for op in tr_ops if f'"{op}"' not in sh_src]
         self.assertEqual(missing, [], f"Missing TR_EXPRS in selfhost/jytronc.jy: {missing}")
 
-    def test_p7_2_selfhost_15_builtins_end_to_end_and_q8_14of14(self):
+    def test_p7_2_selfhost_15_builtins_end_to_end_and_q8_supported_types(self):
         s1 = _ensure_stage1()
         with tempfile.TemporaryDirectory(prefix="jyc_p7_b_") as wd:
             # Build weight file:
@@ -293,7 +295,7 @@ class TestPhase7SelfhostParity(unittest.TestCase):
                 "print(ga[0])",
                 "print(ga[15])",
                 "print(ss[0])",
-                # gemm_mmap Q8_0 (14/14!)
+                # gemm_mmap Q8_0 (supported types; Q2_K/type 10 is rejected)
                 "f32 gx[64]",
                 *_fmt_f32_inits("gx", x_vals),
                 *[f"gx[{32+i}] = {v!r}" for i, v in enumerate(x2_vals)],
@@ -303,7 +305,7 @@ class TestPhase7SelfhostParity(unittest.TestCase):
                 "print(go[1])",
                 "print(go[2])",
                 "print(go[3])",
-                # qkv_mmap Q8_0 with use_q8=0 (14/14!)
+                # qkv_mmap Q8_0 with use_q8=0 (supported types; type 10 rejected)
                 "array qd[12]",
                 "qd[0]=192", "qd[1]=8", "qd[2]=2",
                 "qd[3]=260", "qd[4]=8", "qd[5]=1",
@@ -480,6 +482,78 @@ class TestPhase7SelfhostParity(unittest.TestCase):
             e2 = run_arm64_emu.LinuxAArch64Emu(out_e, argv=[out_e], cwd=wd, max_steps=5_000_000)
             self.assertEqual(e2.run(), 0)
             self.assertEqual(bytes(e2.stdout).decode(), "RO_BIG_OK\n")
+
+    def test_p7_4_removed_q2_k_rejected_by_selfhost_aot(self):
+        s1 = _ensure_stage1()
+        with tempfile.TemporaryDirectory(prefix="jyc_p7_q2k_") as wd:
+            raw = os.path.join(wd, "removed_q2_k.bin")
+            with open(raw, "wb") as f:
+                f.write(bytes(256))
+            src_p = os.path.join(wd, "reject.jy")
+            out_e = os.path.join(wd, "reject.elf")
+            with open(src_p, "w") as f:
+                f.write('''pack8 p[256]
+array mm[4]
+array qd[12]
+f32 out[1]
+f32 x[256]
+f32 oq[1]
+f32 ok[1]
+f32 ov[1]
+pack8 xi[256]
+f32 xs[8]
+fn run_test()
+  n = argv(p, 1)
+  rc = file_mmap_open(p, mm, n)
+  if rc != 0
+    return 2
+  end
+  out[0] = 123.0
+  # Unsupported types return 0 and leave the destination untouched.
+  r = gemm_mmap(out, mm, x, 0, 1, 256, 1, 10)
+  print(r)
+  print(out[0])
+  qd[0] = 0
+  qd[1] = 10
+  qd[2] = 1
+  qd[3] = 0
+  qd[4] = 10
+  qd[5] = 1
+  qd[6] = 0
+  qd[7] = 10
+  qd[8] = 1
+  qd[9] = 256
+  qd[10] = 0
+  qd[11] = 1
+  oq[0] = 123.0
+  ok[0] = 456.0
+  ov[0] = 789.0
+  qr = qkv_mmap(oq, ok, ov, qd, mm, x, xi, xs)
+  print(qr)
+  print(oq[0])
+  print(ok[0])
+  print(ov[0])
+  tmp = file_mmap_close(mm)
+  return 0
+end
+run_test()
+''')
+            emu = run_arm64_emu.LinuxAArch64Emu(
+                s1, argv=[s1, src_p, "-o", out_e], cwd=wd, max_steps=300_000_000
+            )
+            rc = emu.run()
+            self.assertEqual(rc, 0, bytes(emu.stdout).decode(errors="replace"))
+            self.assertTrue(os.path.isfile(out_e))
+            e2 = run_arm64_emu.LinuxAArch64Emu(
+                out_e, argv=[out_e, raw], cwd=wd, max_steps=50_000_000
+            )
+            self.assertEqual(e2.run(), 0, bytes(e2.stdout).decode(errors="replace"))
+            lines = bytes(e2.stdout).decode().strip().splitlines()
+            self.assertEqual(len(lines), 6, lines)
+            self.assertEqual(
+                [float(line) for line in lines],
+                [0.0, 123.0, 0.0, 123.0, 456.0, 789.0],
+            )
 
 
 if __name__ == "__main__":

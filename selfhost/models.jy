@@ -15,9 +15,9 @@ fn mdl_init()
   # 1: smollm:135m   -> SmolLM2-135M-Instruct-Q4_0.gguf        (91.9 MB, 256 MB RAM)
   mdl_bytes[1] = 91893088
   mdl_ram_mb[1] = 256
-  # 2: smollm:q2     -> SmolLM2-135M-Instruct-Q2_K.gguf        (88.2 MB, 220 MB RAM)
-  mdl_bytes[2] = 88202080
-  mdl_ram_mb[2] = 220
+  # 2: smollm:q4k    -> SmolLM2-135M-Instruct-Q4_K_M.gguf     (105.5 MB, 320 MB RAM)
+  mdl_bytes[2] = 105454432
+  mdl_ram_mb[2] = 320
   # 3: smollm:q5     -> SmolLM2-135M-Instruct-Q5_K_M.gguf      (112.1 MB, 320 MB RAM)
   mdl_bytes[3] = 112103776
   mdl_ram_mb[3] = 320
@@ -27,24 +27,24 @@ fn mdl_init()
   # 5: qwen:0.5b-q4km -> Qwen2.5-0.5B-Instruct-Q4_K_M.gguf     (398.0 MB, 680 MB RAM)
   mdl_bytes[5] = 398000000
   mdl_ram_mb[5] = 680
-  # 6: qwen:1.5b     -> Qwen2.5-1.5B-Instruct-Q2_K.gguf        (676.3 MB, 950 MB RAM)
-  mdl_bytes[6] = 676304992
-  mdl_ram_mb[6] = 950
-  # 7: qwen:3b       -> Qwen2.5-3B-Instruct-Q2_K.gguf          (1274.8 MB, 1700 MB RAM)
-  mdl_bytes[7] = 1274756256
-  mdl_ram_mb[7] = 1700
+  # 6: qwen:1.5b     -> Qwen2.5-1.5B-Instruct-Q4_K_M.gguf      (986.0 MB, 1400 MB RAM)
+  mdl_bytes[6] = 986048768
+  mdl_ram_mb[6] = 1400
+  # 7: qwen:3b       -> Qwen2.5-3B-Instruct-Q4_K_M.gguf        (1929.9 MB, 2600 MB RAM)
+  mdl_bytes[7] = 1929903264
+  mdl_ram_mb[7] = 2600
   # 8: deepseek      -> DeepSeek-R1-Distill-Qwen-1.5B-IQ4_NL   (1067.6 MB, 1450 MB RAM)
   mdl_bytes[8] = 1067603552
   mdl_ram_mb[8] = 1450
   # 9: deepseek:1.5b -> DeepSeek-R1-Distill-Qwen-1.5B-IQ4_NL   (1067.6 MB, 1450 MB RAM)
   mdl_bytes[9] = 1067603552
   mdl_ram_mb[9] = 1450
-  # 10: olmoe        -> OLMoE-1B-7B-0924-Instruct-Q2_K.gguf    (2562.8 MB, 1200 MB RAM, MoE stream)
-  mdl_bytes[10] = 2562763584
-  mdl_ram_mb[10] = 1200
-  # 11: olmoe:1b-7b  -> OLMoE-1B-7B-0924-Instruct-Q2_K.gguf    (2562.8 MB, 1200 MB RAM, MoE stream)
-  mdl_bytes[11] = 2562763584
-  mdl_ram_mb[11] = 1200
+  # 10: olmoe        -> OLMoE-1B-7B-0924-Instruct-Q4_K_M.gguf  (4213.5 MB, 4300 MB RAM, MoE stream)
+  mdl_bytes[10] = 4213513024
+  mdl_ram_mb[10] = 4300
+  # 11: olmoe:1b-7b  -> OLMoE-1B-7B-0924-Instruct-Q4_K_M.gguf  (4213.5 MB, 4300 MB RAM, MoE stream)
+  mdl_bytes[11] = 4213513024
+  mdl_ram_mb[11] = 4300
   return 0
 end
 
@@ -131,7 +131,7 @@ fn mdl_find_alias(ln)
     return 0
   elif str_eq(mdl_q, 0, ln, "smollm:135m") == 1
     return 1
-  elif str_eq(mdl_q, 0, ln, "smollm:q2") == 1
+  elif str_eq(mdl_q, 0, ln, "smollm:q4k") == 1
     return 2
   elif str_eq(mdl_q, 0, ln, "smollm:q5") == 1
     return 3
@@ -192,7 +192,7 @@ fn mdl_get_catalog(idx)
     mdl_last[1] = str_put(mdl_file, 0, "SmolLM2-135M-Instruct-Q4_0.gguf")
   elif idx == 2
     mdl_last[0] = str_put(mdl_repo, 0, "bartowski/SmolLM2-135M-Instruct-GGUF")
-    mdl_last[1] = str_put(mdl_file, 0, "SmolLM2-135M-Instruct-Q2_K.gguf")
+    mdl_last[1] = str_put(mdl_file, 0, "SmolLM2-135M-Instruct-Q4_K_M.gguf")
   elif idx == 3
     mdl_last[0] = str_put(mdl_repo, 0, "bartowski/SmolLM2-135M-Instruct-GGUF")
     mdl_last[1] = str_put(mdl_file, 0, "SmolLM2-135M-Instruct-Q5_K_M.gguf")
@@ -204,10 +204,10 @@ fn mdl_get_catalog(idx)
     mdl_last[1] = str_put(mdl_file, 0, "Qwen2.5-0.5B-Instruct-Q4_K_M.gguf")
   elif idx == 6
     mdl_last[0] = str_put(mdl_repo, 0, "bartowski/Qwen2.5-1.5B-Instruct-GGUF")
-    mdl_last[1] = str_put(mdl_file, 0, "Qwen2.5-1.5B-Instruct-Q2_K.gguf")
+    mdl_last[1] = str_put(mdl_file, 0, "Qwen2.5-1.5B-Instruct-Q4_K_M.gguf")
   elif idx == 7
     mdl_last[0] = str_put(mdl_repo, 0, "bartowski/Qwen2.5-3B-Instruct-GGUF")
-    mdl_last[1] = str_put(mdl_file, 0, "Qwen2.5-3B-Instruct-Q2_K.gguf")
+    mdl_last[1] = str_put(mdl_file, 0, "Qwen2.5-3B-Instruct-Q4_K_M.gguf")
   elif idx == 8
     mdl_last[0] = str_put(mdl_repo, 0, "bartowski/DeepSeek-R1-Distill-Qwen-1.5B-GGUF")
     mdl_last[1] = str_put(mdl_file, 0, "DeepSeek-R1-Distill-Qwen-1.5B-IQ4_NL.gguf")
@@ -216,10 +216,10 @@ fn mdl_get_catalog(idx)
     mdl_last[1] = str_put(mdl_file, 0, "DeepSeek-R1-Distill-Qwen-1.5B-IQ4_NL.gguf")
   elif idx == 10
     mdl_last[0] = str_put(mdl_repo, 0, "bartowski/OLMoE-1B-7B-0924-Instruct-GGUF")
-    mdl_last[1] = str_put(mdl_file, 0, "OLMoE-1B-7B-0924-Instruct-Q2_K.gguf")
+    mdl_last[1] = str_put(mdl_file, 0, "OLMoE-1B-7B-0924-Instruct-Q4_K_M.gguf")
   elif idx == 11
     mdl_last[0] = str_put(mdl_repo, 0, "bartowski/OLMoE-1B-7B-0924-Instruct-GGUF")
-    mdl_last[1] = str_put(mdl_file, 0, "OLMoE-1B-7B-0924-Instruct-Q2_K.gguf")
+    mdl_last[1] = str_put(mdl_file, 0, "OLMoE-1B-7B-0924-Instruct-Q4_K_M.gguf")
   else
     return 0 - 1
   end
@@ -242,7 +242,7 @@ fn mdl_print_catalog(avail_mb)
     elif i == 1
       print("smollm:135m")
     elif i == 2
-      print("smollm:q2")
+      print("smollm:q4k")
     elif i == 3
       print("smollm:q5")
     elif i == 4

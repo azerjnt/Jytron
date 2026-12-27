@@ -82,6 +82,16 @@ tmm_check(mm_resolve_spec() == 0)
 tmm_check(str_eq(mm_filename, 0, 9, "file.gguf") == 1)
 tmm_check(str_eq(mm_url, 0, 56, "https://huggingface.co/owner/repo/resolve/main/file.gguf") == 1)
 
+# Removed-format matching is exact, not a broad "q2" substring rejection.
+sl = str_put(mm_candidate, 0, "model-Q2_K.gguf")
+tmm_check(mm_candidate_has_q2(sl) == 1)
+sl = str_put(mm_candidate, 0, "model-q2k.gguf")
+tmm_check(mm_candidate_has_q2(sl) == 1)
+sl = str_put(mm_candidate, 0, "model-Q2-K.gguf")
+tmm_check(mm_candidate_has_q2(sl) == 1)
+sl = str_put(mm_candidate, 0, "Qwen2.5-q2-test.gguf")
+tmm_check(mm_candidate_has_q2(sl) == 0)
+
 # Cache and .part path construction.
 cl = str_put(mm_cache, 0, "/tmp/jytron-mm-cache")
 mm_meta[4] = cl

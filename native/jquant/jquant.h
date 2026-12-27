@@ -1,7 +1,8 @@
 /*
  * J-Quant v2 (JTQ2) — Unified Entropy-Coded Dead-Zone Quantization Engine
  * =========================================================================
- * Replaces Q2_0, Q2_K, Q3_K, Q4_0, Q4_K, Q6_K, Q8_0 with ONE unified codec:
+ * Replaces Q2_0, Q3_K, Q4_0, Q4_K, Q6_K, Q8_0 with ONE unified codec.
+ * GGML Q2_K (type 10) is intentionally rejected, not aliased.
  *   1. Dead-zone uniform scalar quantization (no WHT — experimentally proven
  *      -0.05 to -0.40 bpw better on all 7 real LLM tensors & synthetic tests!)
  *   2. Per-row FP16 scale with least-squares refit (beats block-256 on 7/7 real tensors)
@@ -177,7 +178,13 @@ static inline JTQ2Preset jtq_get_preset(const char *name) {
     if (strcmp(name, "j3.5") == 0) return (JTQ2Preset){ "j3.5", 0.40f, 0.50f, 31, 240 };
     if (strcmp(name, "j4")   == 0) return (JTQ2Preset){ "j4",   0.25f, 0.50f, 47, 255 };
     if (strcmp(name, "j5")   == 0) return (JTQ2Preset){ "j5",   0.12f, 0.50f, 95, 255 };
-    if (strcmp(name, "j6")   == 0) return (JTQ2Preset){ "j6",   0.05f, 0.50f, 126, 255 };
+    if (strcmp(name, "j6") == 0) return (JTQ2Preset){ "j6",   0.05f, 0.50f, 126, 255 };
+    /* Device-facing quality profiles.  JTQ8 keeps the existing int8 symbol
+     * domain; JTQ16 uses the format's FP16 escape lane instead of pretending
+     * that an int8 symbol can represent 16 bits.  Both remain ordinary JTQ2
+     * tensors, so the existing zero-copy decoders need no format migration. */
+    if (strcmp(name, "j8") == 0) return (JTQ2Preset){ "j8",   0.01f, 0.00f, 126, 255 };
+    if (strcmp(name, "j16") == 0) return (JTQ2Preset){ "j16",  0.01f, 0.00f, 0, 255 };
     return (JTQ2Preset){ "j2", 0.90f, 0.62f, 15, 192 };
 }
 
@@ -297,6 +304,8 @@ static inline int jtq_encode_matrix(JTQ2Tensor *t, const float *w, uint32_t rows
     uint32_t np_row = cols_pad / 2u;
     size_t n_pad = (size_t)rows_pad * cols_pad;
     int use_1sym = (preset->delta < 0.30f) ? 1 : 0;
+    int force_f16 = (strcmp(preset->name, "j16") == 0) ? 1 : 0;
+    if (force_f16) use_1sym = 1;
 
     t->hdr.rows = rows;
     t->hdr.cols = cols;
@@ -327,6 +336,7 @@ static inline int jtq_encode_matrix(JTQ2Tensor *t, const float *w, uint32_t rows
 
     int km = (int)preset->kmax;
     if (km > 126) km = 126;
+    if (force_f16) km = 0; /* every non-zero quantized value takes the F16 lane */
     double *rw = gptq_U ? (double *)malloc(cols * sizeof(double)) : NULL;
 
     for (uint32_t r = 0; r < rows; r++) {
@@ -397,6 +407,25 @@ static inline int jtq_encode_matrix(JTQ2Tensor *t, const float *w, uint32_t rows
         }
     }
     free(rw);
+
+    if (force_f16) {
+        /* JTQ16 is the format's actual FP16 payload path: every logical and
+         * padded value uses the escape lane.  The tANS stream then carries a
+         * single repeated escape symbol while the FP16 table carries values. */
+        for (uint32_t r = 0; r < rows_pad; r++) {
+            int8_t *qr = q_all + (size_t)r * cols_pad;
+            uint16_t *er = esc_val + (size_t)r * cols_pad;
+            for (uint32_t c = 0; c < cols_pad; c++) {
+                float v = 0.0f;
+                if (r < rows && c < cols) {
+                    float dv = t->d_imp ? t->d_imp[c] : 1.0f;
+                    v = w[(size_t)r * cols + c] * dv;
+                }
+                qr[c] = JTQ2_ESC_SENT;
+                er[c] = jtq_f32_to_f16(v);
+            }
+        }
+    }
 
     /* Step 2: Build 1-sym or top-K 2-sym dictionary across tensor */
     int16_t pmap[JTQ2_Q_LUT_DIM * JTQ2_Q_LUT_DIM];
