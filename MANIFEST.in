@@ -15,6 +15,7 @@ include native/jquant/Makefile
 include native/jquant/README.md
 include native/jquant/jquant.h
 include native/jquant/jquant_fast_tiers.h
+include native/jquant/jquant_jtq2k.h
 include native/jquant/jquant_vq2d.h
 include native/jquant/jquant_cli.c
 include native/jquant/gguf2jtq2.c
@@ -24,5 +25,6 @@ include examples/*.jy
 include lib/*.jy
 include lib/std/*.jy
 include selfhost/*.jy
+include selfhost/jquant/*.jy
 recursive-include jytron *.c *.h
 include tests/*.py
