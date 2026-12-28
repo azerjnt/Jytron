@@ -53,6 +53,8 @@ extern "C" {
 #define JTQ2_FLAG_SUB16 32u         /* VQ2D sub_sz=16 (74 B/256) instead of sub_sz=32 (70 B/256) */
 #define JTQ2_FLAG_VQ4   64u         /* Fast zero-entropy SIMD 4-bit block tier (JTQ4-fast) */
 #define JTQ2_FLAG_IQ8   128u        /* Fast zero-entropy SIMD 8-bit block tier (JTQ8-fast) */
+#define JTQ2_FLAG_JTQ2K 256u        /* JTQ2 v6: 84 B/256 ASYM-16 contiguous + L2-CD3 + Q8g32 */
+#define JTQ2_FLAG_WHT32 512u        /* JTQ2 v6: per-tensor 32-pt sign-flipped FWHT (0 extra bpw) */
 
 /* ==================== FP16 helpers ==================== */
 static inline uint16_t jtq_f32_to_f16(float f) {

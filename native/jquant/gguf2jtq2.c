@@ -7,7 +7,7 @@
  * exact zero-copy mmap layout consumed by Jytron's `jtq2_matvec_mmap` VM & ARM64 kernel.
  *
  * Usage:
- *   ./gguf2jtq2 <in.gguf> <out.gguf> [--preset JTQ2|JTQ2+|JTQ4|JTQ8|JTQ16|j1.5..j6]
+ *   ./gguf2jtq2 <in.gguf> <out.gguf> [--preset JTQ2K|JTQ2|JTQ2+|JTQ4|JTQ8|JTQ16|j1.5..j6]
  *                                    [--threads N] [--keep-embd | --quant-embd]
  *                                    [--dimp <flat_f32_path>]
  */
@@ -20,6 +20,7 @@
 #include <pthread.h>
 #include <unistd.h>
 #include "jquant.h"
+#include "jquant_jtq2k.h"
 
 #define GGML_TYPE_F32    0u
 #define GGML_TYPE_F16    1u
@@ -378,6 +379,170 @@ static int should_convert(const TensorInfo *ti, int quant_embd) {
     if (ti->dims[0] == 0 || ti->dims[1] == 0 || ti->dims[0] > 28672) return 0;
     if (role == JTQ_ROLE_EMBED && !quant_embd) return 0;
     return 1;
+}
+
+/* Streaming multi-threaded JTQ2 v6 (JTQ2K: 84 B/256 ASYM-16 + L2-CD3 + auto-WHT32 + Q8g32) writer.
+ * Emits 40-byte JTQ2TensorHdr with JTQ2_FLAG_JTQ2K (256) and optional JTQ2_FLAG_WHT32 (512).
+ * Uses bounded row bands (<16 MB peak RAM even for 32-36B models!). */
+typedef struct {
+    const float *w_band;
+    uint8_t *enc_band;
+    uint32_t cols, cols_pad, row_start, row_end;
+    uint64_t row_enc_b;
+    int use_wht, calc_sqnr;
+    double sig, err;
+} JTQ2KJob;
+
+static void *jtq2k_band_worker(void *arg) {
+    JTQ2KJob *j = (JTQ2KJob *)arg;
+    float *w_pad = (float *)calloc((size_t)j->cols_pad, 4u);
+    float *w_rec = j->calc_sqnr ? (float *)malloc((size_t)j->cols_pad * 4u) : NULL;
+    if (!w_pad || (j->calc_sqnr && !w_rec)) { free(w_pad); free(w_rec); return NULL; }
+    double sig = 0.0, err = 0.0;
+    for (uint32_t lr = j->row_start; lr < j->row_end; lr++) {
+        const float *src = j->w_band + (size_t)lr * j->cols;
+        memcpy(w_pad, src, (size_t)j->cols * 4u);
+        if (j->cols_pad > j->cols) memset(w_pad + j->cols, 0, (size_t)(j->cols_pad - j->cols) * 4u);
+        JTQ2KBlock *dst = (JTQ2KBlock *)(j->enc_band + (size_t)lr * j->row_enc_b);
+        jtq2k_encode_row(w_pad, dst, j->cols_pad, j->use_wht);
+        if (j->calc_sqnr) {
+            jtq2k_dequant_row(dst, w_rec, j->cols_pad, j->use_wht);
+            for (uint32_t c = 0; c < j->cols; c++) {
+                double d = (double)src[c] - (double)w_rec[c];
+                sig += (double)src[c] * (double)src[c];
+                err += d * d;
+            }
+        }
+    }
+    free(w_pad);
+    free(w_rec);
+    j->sig = sig;
+    j->err = err;
+    return NULL;
+}
+
+static int stream_encode_jtq2k(FILE *fin, FILE *fout, uint64_t data_start, TensorInfo *ti,
+                               int calc_sqnr, int n_threads, int *out_use_wht) {
+    uint32_t cols = (uint32_t)ti->dims[0];
+    uint32_t rows = (uint32_t)ti->dims[1];
+    uint32_t rows_pad = (rows + 3u) & ~3u;
+    uint32_t cols_pad = (cols + 255u) & ~255u;
+    uint32_t nb = cols_pad / 256u;
+    uint64_t row_enc_b = (uint64_t)nb * JTQ2K_BLK_BYTES;
+    uint64_t rb = ti->orig_bytes / rows;
+
+    /* Pass 1: fast sampled auto-WHT32 detection (up to 16 rows across tensor) */
+    int use_wht = 0;
+    {
+        uint8_t *raw = (uint8_t *)malloc((size_t)rb);
+        float *w_row = (float *)malloc((size_t)cols * 4u);
+        if (!raw || !w_row) { free(raw); free(w_row); return -1; }
+        uint32_t rstep = (rows > 16u) ? (rows / 16u) : 1u;
+        double sum_m2 = 0.0, sum_v = 0.0;
+        size_t cnt = 0;
+        for (uint32_t r = 0; r < rows; r += rstep) {
+            if (fseek(fin, (long)(data_start + ti->orig_off + (uint64_t)r * rb), SEEK_SET) != 0 ||
+                fread(raw, 1, (size_t)rb, fin) != rb) {
+                free(raw); free(w_row); return -1;
+            }
+            dequant_row(ti->type, raw, cols, w_row);
+            for (uint32_t b = 0; b + 16u <= cols; b += 16u) {
+                double m = 0.0, e = 0.0;
+                for (int l = 0; l < 16; l++) {
+                    double v = (double)w_row[b + l];
+                    m += v; e += v * v;
+                }
+                m /= 16.0;
+                sum_m2 += m * m;
+                sum_v += e / 16.0;
+                cnt++;
+            }
+        }
+        if (cnt > 0 && sum_v > 0.0 && (sum_m2 / sum_v) < 0.22) use_wht = 1;
+        free(raw); free(w_row);
+    }
+    if (out_use_wht) *out_use_wht = use_wht;
+
+    JTQ2TensorHdr hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.rows = rows;
+    hdr.cols = cols;
+    hdr.rows_pad = rows_pad;
+    hdr.cols_pad = cols_pad;
+    hdr.flags = JTQ2_FLAG_JTQ2K | (use_wht ? JTQ2_FLAG_WHT32 : 0u);
+    hdr.n_sym = 4u;
+    hdr.kmax = 256u;
+    hdr.blob_bytes = (uint64_t)rows_pad * row_enc_b;
+    if (fwrite(&hdr, sizeof(hdr), 1, fout) != 1) return -1;
+
+    uint32_t band_rows = (uint32_t)(8u * 1024u * 1024u / ((size_t)cols * 4u + 1u));
+    if (band_rows < 4u) band_rows = 4u;
+    if (band_rows > 256u) band_rows = 256u;
+    if (band_rows > rows) band_rows = rows;
+
+    uint8_t *raw = (uint8_t *)malloc((size_t)rb);
+    float *w_band = (float *)malloc((size_t)band_rows * cols * 4u);
+    uint8_t *enc_band = (uint8_t *)malloc((size_t)band_rows * (size_t)row_enc_b);
+    if (!raw || !w_band || !enc_band) { free(raw); free(w_band); free(enc_band); return -1; }
+    if (fseek(fin, (long)(data_start + ti->orig_off), SEEK_SET) != 0) {
+        free(raw); free(w_band); free(enc_band); return -1;
+    }
+
+    double sig = 0.0, err = 0.0;
+    for (uint32_t r0 = 0; r0 < rows; r0 += band_rows) {
+        uint32_t bn = rows - r0;
+        if (bn > band_rows) bn = band_rows;
+        for (uint32_t lr = 0; lr < bn; lr++) {
+            if (fread(raw, 1, (size_t)rb, fin) != rb) {
+                free(raw); free(w_band); free(enc_band); return -1;
+            }
+            dequant_row(ti->type, raw, cols, w_band + (size_t)lr * cols);
+        }
+        int nt = n_threads;
+        if (nt > (int)bn) nt = (int)bn;
+        if (nt <= 1) {
+            JTQ2KJob job = { w_band, enc_band, cols, cols_pad, 0, bn, row_enc_b, use_wht, calc_sqnr, 0.0, 0.0 };
+            jtq2k_band_worker(&job);
+            sig += job.sig; err += job.err;
+        } else {
+            pthread_t th[16];
+            JTQ2KJob jobs[16];
+            uint32_t per = (bn + (uint32_t)nt - 1u) / (uint32_t)nt;
+            int spawned = 0;
+            for (int t = 0; t < nt; t++) {
+                uint32_t rs = (uint32_t)t * per;
+                uint32_t re = rs + per;
+                if (rs >= bn) break;
+                if (re > bn) re = bn;
+                jobs[spawned] = (JTQ2KJob){ w_band, enc_band, cols, cols_pad, rs, re, row_enc_b, use_wht, calc_sqnr, 0.0, 0.0 };
+                pthread_create(&th[spawned], NULL, jtq2k_band_worker, &jobs[spawned]);
+                spawned++;
+            }
+            for (int t = 0; t < spawned; t++) {
+                pthread_join(th[t], NULL);
+                sig += jobs[t].sig; err += jobs[t].err;
+            }
+        }
+        size_t wr_b = (size_t)bn * (size_t)row_enc_b;
+        if (fwrite(enc_band, 1, wr_b, fout) != wr_b) {
+            free(raw); free(w_band); free(enc_band); return -1;
+        }
+    }
+    /* Zero-pad rows_pad - rows trailing rows for 4-row tile alignment */
+    if (rows_pad > rows) {
+        memset(enc_band, 0, (size_t)row_enc_b);
+        for (uint32_t r = rows; r < rows_pad; r++) {
+            if (fwrite(enc_band, 1, (size_t)row_enc_b, fout) != (size_t)row_enc_b) {
+                free(raw); free(w_band); free(enc_band); return -1;
+            }
+        }
+    }
+    free(raw); free(w_band); free(enc_band);
+    ti->encoded_len = sizeof(JTQ2TensorHdr) + (size_t)hdr.blob_bytes;
+    ti->new_type = GGML_TYPE_JTQ2;
+    ti->new_bytes = (uint64_t)ti->encoded_len;
+    ti->sqnr = (calc_sqnr && err > 0.0) ? (10.0 * log10(sig / err)) : (calc_sqnr ? 99.9 : 0.0);
+    return 0;
 }
 
 /* Streaming zero-entropy SIMD VQ4 (JTQ4, 4.50 bpw) or IQ8 (JTQ8, 8.50 bpw) writer.
@@ -865,11 +1030,14 @@ int main(int argc, char **argv) {
     if (n_threads < 1) n_threads = 1;
     if (n_threads > 16) n_threads = 16;
 
-    int use_vq2d = 0, vq_sub16 = 0, use_jtq16 = 0, use_fast_blk = 0, fast_is_iq8 = 0;
+    int use_vq2d = 0, vq_sub16 = 0, use_jtq16 = 0, use_fast_blk = 0, fast_is_iq8 = 0, use_jtq2k = 0;
     double vq_esc = 0.0;
     const char *jtq_pname = preset_name;
     /* Keep historical j* aliases and preserve fast-block defaults for JTQ4/JTQ8. */
-    if (strcasecmp(preset_name, "JTQ2") == 0 || strcmp(preset_name, "j2") == 0 ||
+    if (strcasecmp(preset_name, "JTQ2K") == 0 || strcasecmp(preset_name, "j2k") == 0 ||
+        strcasecmp(preset_name, "JTQ2-v6") == 0 || strcasecmp(preset_name, "jtq2v6") == 0) {
+        use_jtq2k = 1;
+    } else if (strcasecmp(preset_name, "JTQ2") == 0 || strcmp(preset_name, "j2") == 0 ||
         strcmp(preset_name, "j2vq") == 0 || strcmp(preset_name, "vq2d32") == 0) {
         use_vq2d = 1; vq_sub16 = 0; vq_esc = 0.0;
     } else if (strcasecmp(preset_name, "JTQ2+") == 0 || strcmp(preset_name, "j2+") == 0 ||
@@ -961,10 +1129,10 @@ int main(int argc, char **argv) {
         if (li > max_layer) max_layer = li;
     }
 
-    /* Process in bounded batches (VQ2D, VQ4, IQ8 & JTQ16 stream row bands in <16 MB peak RAM!) */
+    /* Process in bounded batches (VQ2D, JTQ2K, VQ4, IQ8 & JTQ16 stream row bands in <16 MB peak RAM!) */
     uint64_t cur_off = 0u, tot_orig = 0u, tot_new = 0u, converted = 0u;
     uint64_t prot_routers = 0u, prot_shared = 0u, prot_norms = 0u, edge_upgraded = 0u;
-    if (use_vq2d || use_fast_blk || use_jtq16) {
+    if (use_vq2d || use_jtq2k || use_fast_blk || use_jtq16) {
         for (uint64_t i = 0; i < n_tensors; i++) {
             TensorInfo *ti = &tis[i];
             int role = jtq_tensor_role(ti);
@@ -1054,6 +1222,24 @@ int main(int argc, char **argv) {
                            (unsigned long long)ti->orig_bytes, (unsigned long long)ti->encoded_len,
                            (double)ti->encoded_len * 8.0 / ((double)rows * cols), ti->sqnr,
                            boosted ? " [edge-boost]" : "");
+                }
+            } else if (ti->convert && use_jtq2k) {
+                int uw = 0;
+                if (stream_encode_jtq2k(fin, fout, data_start, ti, calc_sqnr, n_threads, &uw) != 0) {
+                    fprintf(stderr, "jtq2k stream encode error on %s\n", ti->name);
+                    return 1;
+                }
+                uint32_t cols = (uint32_t)ti->dims[0], rows = (uint32_t)ti->dims[1];
+                converted++;
+                if (quiet) {
+                    fprintf(stderr, "\r[jytron] preparing %s... %llu/%llu", preset_name,
+                            (unsigned long long)converted, (unsigned long long)n_tensors);
+                    fflush(stderr);
+                } else {
+                    printf("  [JTQ2K %s] %-36s %4ux%-5u | %8llu -> %8llu B (%.3f bpw) | SQNR=%5.2f dB\n",
+                           uw ? "W32" : "RAW", ti->name, rows, cols,
+                           (unsigned long long)ti->orig_bytes, (unsigned long long)ti->encoded_len,
+                           (double)ti->encoded_len * 8.0 / ((double)rows * cols), ti->sqnr);
                 }
             } else if (ti->convert) {
                 uint32_t cols = (uint32_t)ti->dims[0], rows = (uint32_t)ti->dims[1];

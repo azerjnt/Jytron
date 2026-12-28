@@ -47,7 +47,7 @@
 #include "sha256.h"
 #include "sha256_x86.h"
 
-#define JYTRON_VERSION "2.7.1"
+#define JYTRON_VERSION "2.7.2"
 
 static int g_prog_argc = 0;
 static int g_cpu_spin_budget = 64;
@@ -192,11 +192,149 @@ static float jy_f16_to_f32(uint16_t h) {
     return out;
 }
 
+/* Exact JTQ2 v6 (JTQ2K: 84 B/256 ASYM-16 + L2-CD3 + auto-WHT32 + Q8g32) zero-copy mmap
+ * matvec / batched GEMM helper (VM reference; matches ARM64 jc_jtq2k_* bit-for-bit!). */
+static int jy_jtq2k_gemm_range(const uint8_t *base, int64_t avail, int64_t first_row, int64_t rows,
+                               int64_t cols, int64_t m_tok, const float *xp, float *outp) {
+    if (avail < 0x28) return -1;
+    uint32_t j_rows, j_cols, j_rpad, j_cpad, j_flags;
+    uint64_t j_bbytes;
+    memcpy(&j_rows, base + 0x00, 4);
+    memcpy(&j_cols, base + 0x04, 4);
+    memcpy(&j_rpad, base + 0x08, 4);
+    memcpy(&j_cpad, base + 0x0C, 4);
+    memcpy(&j_flags, base + 0x10, 4);
+    memcpy(&j_bbytes, base + 0x20, 8);
+    if (!(j_flags & 256u)) return -1;
+    if (first_row < 0 || rows < 0 || first_row > (int64_t)j_rows ||
+        rows > (int64_t)j_rows - first_row || (int64_t)j_cols != cols ||
+        j_cpad == 0 || (j_cpad & 255u) != 0 || j_cpad < j_cols || j_cpad > 28672u) return -1;
+    if (j_rpad < j_rows || (j_rpad & 3u) != 0) return -1;
+    uint32_t nb = j_cpad / 256u;
+    uint64_t row_bytes = (uint64_t)nb * 84u;
+    if ((uint64_t)j_rpad * row_bytes > j_bbytes) return -1;
+    if (j_bbytes > (uint64_t)(avail - 0x28)) return -1;
+    int use_wht = (j_flags & 512u) ? 1 : 0;
+    const uint8_t *blks = base + 0x28;
+    uint32_t ng = j_cpad / 32u;
+
+    int8_t *aq = (int8_t *)calloc((size_t)m_tok * j_cpad, 1);
+    int16_t *abs_sum = (int16_t *)calloc((size_t)m_tok * ng * 2u, sizeof(int16_t));
+    float *xd = (float *)malloc((size_t)m_tok * ng * sizeof(float));
+    float *xpad = (float *)calloc(j_cpad, sizeof(float));
+    if (!aq || !abs_sum || !xd || !xpad) { free(aq); free(abs_sum); free(xd); free(xpad); return -1; }
+
+    for (int64_t m = 0; m < m_tok; m++) {
+        memcpy(xpad, xp + m * cols, (size_t)cols * sizeof(float));
+        if (j_cpad > (uint32_t)cols) memset(xpad + cols, 0, (size_t)(j_cpad - (uint32_t)cols) * sizeof(float));
+        int8_t *qm = aq + m * j_cpad;
+        int16_t *bm = abs_sum + m * ng * 2u;
+        float *dm = xd + m * ng;
+        float xbuf[32];
+        for (uint32_t g = 0; g < ng; g++) {
+            const float *xg = xpad + (size_t)g * 32u;
+            if (use_wht) {
+                for (uint32_t i = 0; i < 32u; i++) {
+                    uint32_t h = ((g * 32u + i) & 255u) * 2654435761u;
+                    h ^= h >> 16;
+                    xbuf[i] = (h & 1u) ? -xg[i] : xg[i];
+                }
+                for (int len = 1; len < 32; len <<= 1) {
+                    for (int i = 0; i < 32; i += len << 1) {
+                        for (int j = 0; j < len; j++) {
+                            float a = xbuf[i + j], b = xbuf[i + j + len];
+                            xbuf[i + j] = a + b;
+                            xbuf[i + j + len] = a - b;
+                        }
+                    }
+                }
+                const float inv_sq32 = 0.1767766952966369f;
+                for (int i = 0; i < 32; i++) xbuf[i] *= inv_sq32;
+                xg = xbuf;
+            }
+            float amax = 0.0f;
+            for (int i = 0; i < 32; i++) {
+                float a = fabsf(xg[i]);
+                if (a > amax) amax = a;
+            }
+            float sc = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
+            float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+            dm[g] = sc;
+            int s0 = 0, s1 = 0;
+            for (int i = 0; i < 32; i++) {
+                float fv = xg[i] * inv;
+                int v = (int)nearbyintf(fv);
+                if (v > 127) v = 127;
+                if (v < -127) v = -127;
+                qm[g * 32u + (uint32_t)i] = (int8_t)v;
+                if (i < 16) s0 += v; else s1 += v;
+            }
+            bm[g * 2u] = (int16_t)s0;
+            bm[g * 2u + 1u] = (int16_t)s1;
+        }
+    }
+
+    for (int64_t m = 0; m < m_tok; m++) {
+        const int8_t *qm = aq + m * j_cpad;
+        const int16_t *bm = abs_sum + m * ng * 2u;
+        const float *dm = xd + m * ng;
+        float *ym = outp + m * rows;
+        for (int64_t rr = 0; rr < rows; rr++) {
+            const uint8_t *rp = blks + (size_t)(first_row + rr) * (size_t)row_bytes;
+            float sumf = 0.0f;
+            for (uint32_t b = 0; b < nb; b++) {
+                const uint8_t *bp = rp + (size_t)b * 84u;
+                uint16_t d16, dm16;
+                memcpy(&d16, bp + 80, 2);
+                memcpy(&dm16, bp + 82, 2);
+                float d = jy_f16_to_f32(d16);
+                float dmin = jy_f16_to_f32(dm16);
+                float sd = 0.0f, sm = 0.0f;
+                const uint8_t *qp = bp + 16;
+                for (int h = 0; h < 8; h++) {
+                    uint32_t g = b * 8u + (uint32_t)h;
+                    int32_t hsum = 0, hmin = 0;
+                    for (int hf = 0; hf < 2; hf++) {
+                        uint8_t scb = bp[h * 2 + hf];
+                        int32_t sc = scb & 0xF, mn = scb >> 4;
+                        const uint8_t *qb = qp + hf * 4;
+                        const int8_t *xb = qm + g * 32u + (uint32_t)(hf * 16);
+                        int32_t dot = 0;
+                        for (int i = 0; i < 4; i++) {
+                            uint8_t bt = qb[i];
+                            dot += (int32_t)(bt & 3) * xb[i * 4]
+                                 + (int32_t)((bt >> 2) & 3) * xb[i * 4 + 1]
+                                 + (int32_t)((bt >> 4) & 3) * xb[i * 4 + 2]
+                                 + (int32_t)((bt >> 6) & 3) * xb[i * 4 + 3];
+                        }
+                        hsum += sc * dot;
+                        hmin += mn * (int32_t)bm[g * 2u + (uint32_t)hf];
+                    }
+                    sd += dm[g] * (float)hsum;
+                    sm += dm[g] * (float)hmin;
+                    qp += 8;
+                }
+                sumf += d * sd - dmin * sm;
+            }
+            ym[rr] = sumf;
+        }
+    }
+    free(aq); free(abs_sum); free(xd); free(xpad);
+    return 1;
+}
+
 /* Exact JTQ2 v3 (VQ2D-K16) zero-copy mmap matvec / batched GEMM helper (VM reference).
  * Matches ARM64 TBL1 + SDOT.4s + fcvtns (round-half-to-even) bit-for-bit in integer dot! */
 static int jy_jtq2_vq2d_gemm_range(const uint8_t *base, int64_t avail, int64_t first_row, int64_t rows,
                                    int64_t cols, int64_t m_tok, const float *xp, float *outp,
                                    int allow_legacy_skip) {
+    if (avail >= 0x28) {
+        uint32_t fl_chk;
+        memcpy(&fl_chk, base + 0x10, 4);
+        if (fl_chk & 256u) {
+            return jy_jtq2k_gemm_range(base, avail, first_row, rows, cols, m_tok, xp, outp);
+        }
+    }
     if (avail < 0x48) return -1;
     uint32_t j_rows, j_cols, j_rpad, j_cpad, j_flags, j_nesc;
     uint64_t j_bbytes;
@@ -4945,10 +5083,10 @@ static void vm_run_from(VM *vm, size_t start_pc) {
                     if (first_row > (int64_t)j_rows || rows > (int64_t)j_rows - first_row || (int64_t)j_cols != cols) {
                         die(2, "jtq2_matvec_mmap: shape mismatch");
                     }
-                    if (j_flags & 8u) {
+                    if (j_flags & (8u | 256u)) {
                         if (jy_jtq2_vq2d_gemm_range(base, sz - aoff, first_row, rows, cols, 1,
                                                     (const float *)xa->data, (float *)outa->data, 0) != 1) {
-                            die(2, "jtq2_matvec_mmap: bad vq2d tensor");
+                            die(2, (j_flags & 256u) ? "jtq2_matvec_mmap: bad jtq2k tensor" : "jtq2_matvec_mmap: bad vq2d tensor");
                         }
                         vm_push(vm, val_int(rows));
                     } else if (j_flags & 64u) {
