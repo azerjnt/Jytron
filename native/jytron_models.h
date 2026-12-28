@@ -132,13 +132,14 @@ static uint64_t jm_jtq_est_file_mb(double params_m, int tier_idx) {
 
 static uint64_t jm_jtq_est_ram_mb(double params_m, int tier_idx, bool is_sparse_joe) {
     uint64_t fmb = jm_jtq_est_file_mb(params_m, tier_idx);
-    /* Sparse JoE models stream only hot experts (~45% max, capped at 1200 MiB) + dense layers */
+    /* Sparse JoE models stream only hot experts (~35%, capped at 1200 MiB) + dense layers */
     if (is_sparse_joe) {
         uint64_t active = (fmb * 35ULL) / 100ULL;
         if (active > 1200ULL) active = 1200ULL;
         return active + 512ULL;
     }
-    return (uint64_t)((double)fmb * 1.25) + 512ULL;
+    /* Zero-copy mmap dense working set (~0.90x file size + runtime/KV overhead) */
+    return (uint64_t)((double)fmb * 0.90) + 512ULL;
 }
 
 static int jm_select_jtq_tier(uint64_t avail_mb, double params_m, bool is_sparse_joe,
@@ -182,7 +183,7 @@ static int jm_select_jtq_tier(uint64_t avail_mb, double params_m, bool is_sparse
     for (int t = 0; t < 4; t++) {
         if (!interactive && !fits[t]) continue;
         const char *tag = (t == rec) ? "  [recommended]" : (!fits[t] ? "  (may exceed RAM)" : "");
-        fprintf(stderr, "  %-6s ~%5llu MiB file | ~%5llu MiB RAM | %s%s\n",
+        fprintf(stderr, "  %-6s ~%5llu MiB disk | ~%5llu MiB est. mmap RAM | %s%s\n",
                 JY_JTQ_TIERS[t].name,
                 (unsigned long long)jm_jtq_est_file_mb(params_m, t),
                 (unsigned long long)jm_jtq_est_ram_mb(params_m, t, is_sparse_joe),
@@ -1250,6 +1251,13 @@ static bool jm_resolve_jtq_model(const char *argv0, const char *spec, const char
         return false;
     }
     char stage_path[1280];
+    if (resolved_approx > 0 && resolved_approx > (uint64_t)jm_jtq_est_file_mb(params_m, tier) * 1048576ULL * 5ULL / 4ULL) {
+        fprintf(stderr, "[jytron] note: no prebuilt %s mirror configured (set JYTRON_JTQ_MIRROR for direct ~%llu MiB download); fetching %.1f MB source once, final disk size ~%llu MiB.\n",
+                JY_JTQ_TIERS[tier].name,
+                (unsigned long long)jm_jtq_est_file_mb(params_m, tier),
+                (double)resolved_approx / 1048576.0,
+                (unsigned long long)jm_jtq_est_file_mb(params_m, tier));
+    }
     if (!jm_download_model_ex(dl_url, stage_dir, dl_fname, resolved_approx, explicit_sha,
                               jtq_name, stage_path, sizeof(stage_path))) {
         return false;
@@ -1389,10 +1397,11 @@ static bool jm_convert_to_jtq(const char *argv0, const char *upstream_path, int 
     int ncpu = jm_online_cpus();
     char th_buf[16];
     snprintf(th_buf, sizeof(th_buf), "%d", ncpu > 8 ? 8 : (ncpu > 0 ? ncpu : 1));
-    fprintf(stderr, "[jytron] converting to %s (routers protected at JTQ16/FP16)...\n",
-            JY_JTQ_TIERS[tier_idx].name);
+    fprintf(stderr, "[jytron] preparing %s model (%sT)...\n",
+            JY_JTQ_TIERS[tier_idx].name, th_buf);
     char *av[] = {conv, (char *)upstream_path, tmp_out, (char *)"--preset",
-                  (char *)JY_JTQ_TIERS[tier_idx].preset, (char *)"--threads", th_buf, NULL};
+                  (char *)JY_JTQ_TIERS[tier_idx].preset, (char *)"--threads", th_buf,
+                  (char *)"--quiet", NULL};
     int rc = jm_run_argv_wait(av);
     if (rc != 0) {
         (void)unlink(tmp_out);

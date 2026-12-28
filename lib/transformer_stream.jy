@@ -4497,6 +4497,30 @@ fn ts_matvec_tensor(base_off, typ, first_row, rows, cols, src_sel)
     end
     return 1
   end
+  if typ == 100
+    if rows <= 0
+      return 0
+    end
+    if rows > 32768
+      return 0
+    end
+    if cols <= 0
+      return 0
+    end
+    if cols > 28672
+      return 0
+    end
+    if first_row < 0
+      return 0
+    end
+    tmp = ts_ensure_mv_x(src_sel, cols)
+    nt = ts_st[24]
+    if nt < 1
+      nt = 1
+    end
+    rc = jtq2_matvec_range_mmap(ts_mv_out, ts_mmap_meta, ts_mv_x, base_off, first_row, rows, cols, nt)
+    return 1
+  end
   rb = ts_row_bytes(typ, cols)
   if rb <= 0
     return 0
@@ -5449,6 +5473,11 @@ fn ts_stream_lm_head(vocab, d, target_id)
       chunk = 32768
     end
     used_mm = ts_matvec_tensor(lo, lt, v0, chunk, d, 1)
+    if used_mm == 0
+      if lt == 100
+        return 0 - 1
+      end
+    end
     k = 0
     while k < chunk
       v = v0 + k
@@ -5524,11 +5553,13 @@ fn ts_stream_lm_head(vocab, d, target_id)
       k = k + 1
     end
     if ts_st[25] == 1
-      if ts_evict_any() == 1
-        p_lo = (lo + v0 * rb_lm + 4095) & (0 - 4096)
-        p_hi = (lo + (v0 + chunk) * rb_lm) & (0 - 4096)
-        if p_hi > p_lo
-          tmp = file_madvise(ts_mmap_meta, p_lo, p_hi - p_lo, 4)
+      if lt != 100
+        if ts_evict_any() == 1
+          p_lo = (lo + v0 * rb_lm + 4095) & (0 - 4096)
+          p_hi = (lo + (v0 + chunk) * rb_lm) & (0 - 4096)
+          if p_hi > p_lo
+            tmp = file_madvise(ts_mmap_meta, p_lo, p_hi - p_lo, 4)
+          end
         end
       end
     end

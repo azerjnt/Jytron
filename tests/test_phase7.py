@@ -80,10 +80,11 @@ class TestPhase7SelfhostParity(unittest.TestCase):
         tr_ops = re.findall(r'\{"([^"]+)"', m.group(1))
         # Stage 0 / VM and selfhost/jytronc.jy share full builtin parity,
         # including the process-dispatch builtin added in Phase 3.
-        # Q2_K/type 10 was removed from the builtin table; 71 supported entries remain.
-        self.assertEqual(len(tr_ops), 71)
+        # Q2_K/type 10 was removed from the builtin table; jtq2_matvec_range_mmap brings total to 72.
+        self.assertEqual(len(tr_ops), 72)
         self.assertNotIn("q2_k_matvec_mmap", tr_ops)
         self.assertIn("jtq2_matvec_mmap", tr_ops)
+        self.assertIn("jtq2_matvec_range_mmap", tr_ops)
         self.assertIn("execve", tr_ops)
         self.assertIn("spawn", tr_ops)
         with open(SELFHOST_SRC) as f:

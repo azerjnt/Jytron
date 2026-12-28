@@ -112,6 +112,20 @@ class LinuxAArch64Emu(arm64_emu.AArch64Emu):
             rd, rn, rm = w & 0x1F, (w >> 5) & 0x1F, (w >> 16) & 0x1F
             self._sx(rd, self._gx(rn) & self._gx(rm))
             return
+        # LDRH (unsigned offset): Wt = u16[Xn + imm12*2]
+        if (w & 0xFFC00000) == 0x79400000:
+            rt, rn, imm = w & 0x1F, (w >> 5) & 0x1F, ((w >> 10) & 0xFFF) * 2
+            addr = self._gx(rn) + imm
+            b0 = self.mem.read_u8(addr)
+            b1 = self.mem.read_u8(addr + 1)
+            self._sx(rt, b0 | (b1 << 8))
+            return
+        # CSEL 32-bit: Wd = cond ? Wn : Wm (zero-extended into Xd)
+        if (w & 0xFFE00C00) == 0x1A800000:
+            rd, rn, rm, cond = w & 0x1F, (w >> 5) & 0x1F, (w >> 16) & 0x1F, (w >> 12) & 0xF
+            val = self._gx(rn) if self._cond(cond) else self._gx(rm)
+            self._sx(rd, val & 0xFFFFFFFF)
+            return
         # EOR (shifted register, 64-bit, shift=0): Xd = Xn ^ Xm
         if (w & 0xFFE0FC00) == 0xCA000000:
             rd, rn, rm = w & 0x1F, (w >> 5) & 0x1F, (w >> 16) & 0x1F

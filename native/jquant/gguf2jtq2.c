@@ -841,11 +841,11 @@ static float *load_dimp(const char *path, uint32_t *out_cols) {
 
 int main(int argc, char **argv) {
     if (argc < 3) {
-        fprintf(stderr, "usage: %s <in.gguf> <out.gguf> [--preset j2] [--threads N] [--keep-embd|--quant-embd] [--dimp file.f32]\n", argv[0]);
+        fprintf(stderr, "usage: %s <in.gguf> <out.gguf> [--preset j2] [--threads N] [--keep-embd|--quant-embd] [--dimp file.f32] [--quiet]\n", argv[0]);
         return 1;
     }
     const char *in_path = argv[1], *out_path = argv[2], *preset_name = "j2", *dimp_path = NULL;
-    int quant_embd = 0, use_gptq = 0, calc_sqnr = 1, edge_boost = 0;
+    int quant_embd = 0, use_gptq = 0, calc_sqnr = 1, edge_boost = 0, quiet = 0;
     double esc_override = -1.0;
     long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
     int n_threads = (ncpu > 0) ? (int)(ncpu > 8 ? 8 : ncpu) : 1;
@@ -857,6 +857,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--gptq") == 0) use_gptq = 1;
         else if (strcmp(argv[i], "--edge-boost") == 0) edge_boost = 1;
         else if (strcmp(argv[i], "--no-sqnr") == 0) calc_sqnr = 0;
+        else if (strcmp(argv[i], "--quiet") == 0 || strcmp(argv[i], "-q") == 0) quiet = 1;
         else if (strcmp(argv[i], "--quant-embd") == 0) quant_embd = 1;
         else if (strcmp(argv[i], "--keep-embd") == 0) quant_embd = 0;
         else { fprintf(stderr, "unknown flag: %s\n", argv[i]); return 1; }
@@ -981,9 +982,11 @@ int main(int argc, char **argv) {
                         fprintf(stderr, "router f16 promote error on %s\n", ti->name);
                         return 1;
                     }
-                    printf("  [JTQ16 RTR ] %-36s %4llux%-5llu | %8llu -> %8llu B (protected router)\n",
-                           ti->name, (unsigned long long)ti->dims[1], (unsigned long long)ti->dims[0],
-                           (unsigned long long)ti->orig_bytes, (unsigned long long)ti->new_bytes);
+                    if (!quiet) {
+                        printf("  [JTQ16 RTR ] %-36s %4llux%-5llu | %8llu -> %8llu B (protected router)\n",
+                               ti->name, (unsigned long long)ti->dims[1], (unsigned long long)ti->dims[0],
+                               (unsigned long long)ti->orig_bytes, (unsigned long long)ti->new_bytes);
+                    }
                 } else {
                     if (fseek(fin, (long)(data_start + ti->orig_off), SEEK_SET) != 0) { perror("fseek copy"); return 1; }
                     copy_bytes(fin, fout, ti->orig_bytes);
@@ -998,10 +1001,16 @@ int main(int argc, char **argv) {
                     return 1;
                 }
                 uint32_t cols = (uint32_t)ti->dims[0], rows = (uint32_t)ti->dims[1];
-                printf("  [JTQ16 F16 ] %-36s %4ux%-5u | %8llu -> %8llu B (16.000 bpw) | SQNR=%5.2f dB\n",
-                       ti->name, rows, cols,
-                       (unsigned long long)ti->orig_bytes, (unsigned long long)ti->encoded_len, ti->sqnr);
                 converted++;
+                if (quiet) {
+                    fprintf(stderr, "\r[jytron] preparing %s... %llu/%llu", preset_name,
+                            (unsigned long long)converted, (unsigned long long)n_tensors);
+                    fflush(stderr);
+                } else {
+                    printf("  [JTQ16 F16 ] %-36s %4ux%-5u | %8llu -> %8llu B (16.000 bpw) | SQNR=%5.2f dB\n",
+                           ti->name, rows, cols,
+                           (unsigned long long)ti->orig_bytes, (unsigned long long)ti->encoded_len, ti->sqnr);
+                }
             } else if (ti->convert && role == JTQ_ROLE_SHARED_EXPERT) {
                 /* Upgrade always-active heavy-tailed shared experts to fast IQ8 (JTQ8 floor)! */
                 prot_shared++;
@@ -1009,11 +1018,17 @@ int main(int argc, char **argv) {
                     fprintf(stderr, "shared expert jtq8 encode error on %s\n", ti->name); return 1;
                 }
                 uint32_t cols = (uint32_t)ti->dims[0], rows = (uint32_t)ti->dims[1];
-                printf("  [JTQ8  IQ8 ] %-36s %4ux%-5u | %8llu -> %8llu B (%.3f bpw) | SQNR=%5.2f dB [shared]\n",
-                       ti->name, rows, cols,
-                       (unsigned long long)ti->orig_bytes, (unsigned long long)ti->encoded_len,
-                       (double)ti->encoded_len * 8.0 / ((double)rows * cols), ti->sqnr);
                 converted++;
+                if (quiet) {
+                    fprintf(stderr, "\r[jytron] preparing %s... %llu/%llu", preset_name,
+                            (unsigned long long)converted, (unsigned long long)n_tensors);
+                    fflush(stderr);
+                } else {
+                    printf("  [JTQ8  IQ8 ] %-36s %4ux%-5u | %8llu -> %8llu B (%.3f bpw) | SQNR=%5.2f dB [shared]\n",
+                           ti->name, rows, cols,
+                           (unsigned long long)ti->orig_bytes, (unsigned long long)ti->encoded_len,
+                           (double)ti->encoded_len * 8.0 / ((double)rows * cols), ti->sqnr);
+                }
             } else if (ti->convert && use_fast_blk) {
                 int is_iq8_t = fast_is_iq8;
                 int boosted = 0;
@@ -1027,13 +1042,19 @@ int main(int argc, char **argv) {
                     return 1;
                 }
                 uint32_t cols = (uint32_t)ti->dims[0], rows = (uint32_t)ti->dims[1];
-                printf("  [%s %-4s] %-36s %4ux%-5u | %8llu -> %8llu B (%.3f bpw) | SQNR=%5.2f dB%s\n",
-                       is_iq8_t ? "JTQ8" : "JTQ4", is_iq8_t ? "IQ8" : "VQ4",
-                       ti->name, rows, cols,
-                       (unsigned long long)ti->orig_bytes, (unsigned long long)ti->encoded_len,
-                       (double)ti->encoded_len * 8.0 / ((double)rows * cols), ti->sqnr,
-                       boosted ? " [edge-boost]" : "");
                 converted++;
+                if (quiet) {
+                    fprintf(stderr, "\r[jytron] preparing %s... %llu/%llu", preset_name,
+                            (unsigned long long)converted, (unsigned long long)n_tensors);
+                    fflush(stderr);
+                } else {
+                    printf("  [%s %-4s] %-36s %4ux%-5u | %8llu -> %8llu B (%.3f bpw) | SQNR=%5.2f dB%s\n",
+                           is_iq8_t ? "JTQ8" : "JTQ4", is_iq8_t ? "IQ8" : "VQ4",
+                           ti->name, rows, cols,
+                           (unsigned long long)ti->orig_bytes, (unsigned long long)ti->encoded_len,
+                           (double)ti->encoded_len * 8.0 / ((double)rows * cols), ti->sqnr,
+                           boosted ? " [edge-boost]" : "");
+                }
             } else if (ti->convert) {
                 uint32_t cols = (uint32_t)ti->dims[0], rows = (uint32_t)ti->dims[1];
                 const float *dp = (dimp && dimp_cols == cols) ? dimp : NULL;
@@ -1050,12 +1071,18 @@ int main(int argc, char **argv) {
                     fprintf(stderr, "vq2d stream encode error on %s\n", ti->name);
                     return 1;
                 }
-                printf("  [VQ2D %-6s] %-36s %4ux%-5u | %8llu -> %8llu B (%.3f bpw) | SQNR=%5.2f dB%s\n",
-                       boosted ? "JTQ2+" : preset_name, ti->name, rows, cols,
-                       (unsigned long long)ti->orig_bytes, (unsigned long long)ti->encoded_len,
-                       (double)ti->encoded_len * 8.0 / ((double)rows * cols), ti->sqnr,
-                       boosted ? " [edge-boost]" : "");
                 converted++;
+                if (quiet) {
+                    fprintf(stderr, "\r[jytron] preparing %s... %llu/%llu", preset_name,
+                            (unsigned long long)converted, (unsigned long long)n_tensors);
+                    fflush(stderr);
+                } else {
+                    printf("  [VQ2D %-6s] %-36s %4ux%-5u | %8llu -> %8llu B (%.3f bpw) | SQNR=%5.2f dB%s\n",
+                           boosted ? "JTQ2+" : preset_name, ti->name, rows, cols,
+                           (unsigned long long)ti->orig_bytes, (unsigned long long)ti->encoded_len,
+                           (double)ti->encoded_len * 8.0 / ((double)rows * cols), ti->sqnr,
+                           boosted ? " [edge-boost]" : "");
+                }
             } else {
                 if (fseek(fin, (long)(data_start + ti->orig_off), SEEK_SET) != 0) { perror("fseek copy"); return 1; }
                 copy_bytes(fin, fout, ti->orig_bytes);
@@ -1126,9 +1153,11 @@ int main(int argc, char **argv) {
                         fprintf(stderr, "router f16 promote error on %s\n", ti->name);
                         return 1;
                     }
-                    printf("  [JTQ16 RTR ] %-36s %4llux%-5llu | %8llu -> %8llu B (protected router)\n",
-                           ti->name, (unsigned long long)ti->dims[1], (unsigned long long)ti->dims[0],
-                           (unsigned long long)ti->orig_bytes, (unsigned long long)ti->new_bytes);
+                    if (!quiet) {
+                        printf("  [JTQ16 RTR ] %-36s %4llux%-5llu | %8llu -> %8llu B (protected router)\n",
+                               ti->name, (unsigned long long)ti->dims[1], (unsigned long long)ti->dims[0],
+                               (unsigned long long)ti->orig_bytes, (unsigned long long)ti->new_bytes);
+                    }
                 } else {
                     if (fseek(fin, (long)(data_start + ti->orig_off), SEEK_SET) != 0) { perror("fseek copy"); return 1; }
                     copy_bytes(fin, fout, ti->orig_bytes);
@@ -1140,12 +1169,18 @@ int main(int argc, char **argv) {
             } else if (ti->convert) {
                 if (fwrite(ti->encoded, 1, ti->encoded_len, fout) != ti->encoded_len) { perror("write jtq2"); return 1; }
                 uint32_t cols = (uint32_t)ti->dims[0], rows = (uint32_t)ti->dims[1];
-                printf("  [JTQ2 %-6s] %-36s %4ux%-5u | %8llu -> %8llu B (%.3f bpw) | SQNR=%5.2f dB\n",
-                       preset_name, ti->name, rows, cols,
-                       (unsigned long long)ti->orig_bytes, (unsigned long long)ti->encoded_len,
-                       (double)ti->encoded_len * 8.0 / ((double)rows * cols), ti->sqnr);
                 free(ti->encoded); ti->encoded = NULL;
                 converted++;
+                if (quiet) {
+                    fprintf(stderr, "\r[jytron] preparing %s... %llu/%llu", preset_name,
+                            (unsigned long long)converted, (unsigned long long)n_tensors);
+                    fflush(stderr);
+                } else {
+                    printf("  [JTQ2 %-6s] %-36s %4ux%-5u | %8llu -> %8llu B (%.3f bpw) | SQNR=%5.2f dB\n",
+                           preset_name, ti->name, rows, cols,
+                           (unsigned long long)ti->orig_bytes, (unsigned long long)ti->encoded_len,
+                           (double)ti->encoded_len * 8.0 / ((double)rows * cols), ti->sqnr);
+                }
             } else {
                 if (fseek(fin, (long)(data_start + ti->orig_off), SEEK_SET) != 0) { perror("fseek copy"); return 1; }
                 copy_bytes(fin, fout, ti->orig_bytes);
@@ -1165,13 +1200,19 @@ int main(int argc, char **argv) {
         wr_u64(fout, tis[i].new_off);
     }
     fclose(fin); fclose(fout);
-    printf("DONE %s -> %s | preset=%s | threads=%d | converted=%llu/%llu | protected routers=%llu shared_jtq8=%llu norms=%llu edge_boost=%llu | payload %.2f -> %.2f MiB (%.1f%% smaller)\n",
-           in_path, out_path, preset_name, n_threads,
-           (unsigned long long)converted, (unsigned long long)n_tensors,
-           (unsigned long long)prot_routers, (unsigned long long)prot_shared, (unsigned long long)prot_norms,
-           (unsigned long long)edge_upgraded,
-           (double)tot_orig / (1024.0 * 1024.0), (double)tot_new / (1024.0 * 1024.0),
-           tot_orig ? (1.0 - (double)tot_new / (double)tot_orig) * 100.0 : 0.0);
+    if (quiet) {
+        fprintf(stderr, "\r[jytron] %s ready (%.1f MiB, %llu tensors)          \n",
+                preset_name, (double)tot_new / (1024.0 * 1024.0), (unsigned long long)converted);
+        fflush(stderr);
+    } else {
+        printf("DONE %s -> %s | preset=%s | threads=%d | converted=%llu/%llu | protected routers=%llu shared_jtq8=%llu norms=%llu edge_boost=%llu | payload %.2f -> %.2f MiB (%.1f%% smaller)\n",
+               in_path, out_path, preset_name, n_threads,
+               (unsigned long long)converted, (unsigned long long)n_tensors,
+               (unsigned long long)prot_routers, (unsigned long long)prot_shared, (unsigned long long)prot_norms,
+               (unsigned long long)edge_upgraded,
+               (double)tot_orig / (1024.0 * 1024.0), (double)tot_new / (1024.0 * 1024.0),
+               tot_orig ? (1.0 - (double)tot_new / (double)tot_orig) * 100.0 : 0.0);
+    }
     for (uint64_t i = 0; i < n_tensors; i++) free(tis[i].name);
     free(tis); free(dimp);
     return 0;

@@ -575,5 +575,96 @@ jrc = joe_int_main()
                 srv.wait(timeout=5)
 
 
+    def test_jtq2_matvec_range_mmap_all_tiers_and_quiet_flag(self) -> None:
+        """Regression test for Qwen2.5-7B lm_head chunking crash: jtq2_matvec_range_mmap across VQ2D/VQ4/IQ8/tANS."""
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "range_src.gguf"
+            rows, cols = 13, 256
+            w_bytes = struct.pack(
+                f"<{rows * cols}f",
+                *[((r * 257 + c * 17) % 29 - 14) * 0.05 for r in range(rows) for c in range(cols)],
+            )
+            _write_gguf_v3(src, [("output.weight", (cols, rows), 0, w_bytes)])
+            for tier in ("JTQ2", "JTQ4", "JTQ8", "j2"):
+                out_gguf = Path(td) / f"range_{tier}.gguf"
+                r = subprocess.run(
+                    [GGUF2JTQ2_BIN, str(src), str(out_gguf), "--preset", tier, "--threads", "1", "--quiet"],
+                    capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                # --quiet must suppress per-tensor spam and staging path leaks
+                self.assertNotIn("[VQ2D", r.stdout + r.stderr)
+                self.assertNotIn("[JTQ4", r.stdout + r.stderr)
+                self.assertNotIn("[JTQ8", r.stdout + r.stderr)
+                self.assertNotIn(str(src), r.stdout + r.stderr)
+                raw = out_gguf.read_bytes()
+                pos = 24
+                kl = struct.unpack_from("<Q", raw, pos)[0]; pos += 8 + kl + 4
+                vl = struct.unpack_from("<Q", raw, pos)[0]; pos += 8 + vl
+                nl = struct.unpack_from("<Q", raw, pos)[0]; pos += 8 + nl
+                nd = struct.unpack_from("<I", raw, pos)[0]; pos += 4 + 8 * nd + 12
+                data_start = (pos + 31) & ~31
+                for first_row, count in ((0, rows), (4, 7), (3, 8)):
+                    prog = Path(td) / f"rng_{tier}_{first_row}.jy"
+                    prog.write_text(
+                        f"""pack8 pbuf[512]
+array mm[4]
+f32 x[{cols}]
+f32 full[{rows}]
+f32 part[{count}]
+fn main_rng()
+  pl = argv(pbuf, 1)
+  sz = file_mmap_open(pbuf, mm, pl)
+  if sz < 0
+    return 1
+  end
+  i = 0
+  while i < {cols}
+    x[i] = float((i % 13) - 6) * 0.1
+    i = i + 1
+  end
+  rc0 = jtq2_matvec_mmap(full, mm, x, {data_start}, {rows}, {cols}, 1)
+  if rc0 != {rows}
+    return 2
+  end
+  rc1 = jtq2_matvec_range_mmap(part, mm, x, {data_start}, {first_row}, {count}, {cols}, 1)
+  if rc1 != {count}
+    return 3
+  end
+  i = 0
+  while i < {count}
+    print(full[{first_row} + i])
+    print(part[i])
+    i = i + 1
+  end
+  file_mmap_close(mm)
+  return 0
+end
+m_rc = main_rng()
+""",
+                        encoding="utf-8",
+                    )
+                    vm = subprocess.run([JYTRON_BIN, str(prog), str(out_gguf)], capture_output=True, text=True, timeout=30)
+                    self.assertEqual(vm.returncode, 0, f"{tier} first={first_row}: {vm.stdout}{vm.stderr}")
+                    nums = [float(ln) for ln in vm.stdout.strip().splitlines()]
+                    self.assertEqual(len(nums), 2 * count)
+                    for k in range(count):
+                        self.assertAlmostEqual(nums[2 * k], nums[2 * k + 1], places=4, msg=f"{tier} VM range mismatch")
+
+                    elf = Path(td) / f"rng_{tier}_{first_row}.elf"
+                    cc = subprocess.run([JYTRONC_BIN, str(prog), "-o", str(elf)], capture_output=True, text=True, timeout=30)
+                    self.assertEqual(cc.returncode, 0, cc.stdout + cc.stderr)
+                    emu = subprocess.run(
+                        [sys.executable, str(ROOT / "tests" / "run_arm64_emu.py"), str(elf), str(out_gguf)],
+                        capture_output=True, text=True, timeout=30,
+                    )
+                    self.assertEqual(emu.returncode, 0, f"{tier} ARM64 first={first_row}: {emu.stdout}{emu.stderr}")
+                    enums = [float(ln) for ln in emu.stdout.strip().splitlines()]
+                    self.assertEqual(len(enums), 2 * count)
+                    for k in range(count):
+                        self.assertAlmostEqual(enums[2 * k], enums[2 * k + 1], places=4, msg=f"{tier} ARM64 range mismatch")
+                        self.assertAlmostEqual(nums[2 * k + 1], enums[2 * k + 1], places=4, msg=f"{tier} VM vs ARM64 mismatch")
+
+
 if __name__ == "__main__":
     unittest.main()
