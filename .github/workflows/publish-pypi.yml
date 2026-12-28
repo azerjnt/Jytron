@@ -23,6 +23,16 @@ on:
         required: false
         type: boolean
         default: false
+      skip_macos:
+        description: "Skip macOS arm64 wheel build (e.g. during GitHub macOS runner outage)"
+        required: false
+        type: boolean
+        default: false
+      skip_full_tests:
+        description: "Skip full unittest discover when publishing an already-tested commit"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -69,7 +79,11 @@ jobs:
           test -s /tmp/hi.elf
           /tmp/jy-venv/bin/jytron build /tmp/hi.jy -o /tmp/hi2.elf
           cmp /tmp/hi.elf /tmp/hi2.elf
-          python -m unittest discover -s tests -v
+          if [ "${{ inputs.skip_full_tests }}" != "true" ]; then
+            python -m unittest discover -s tests -v
+          else
+            echo "Skipping full unittest discover per workflow_dispatch input (already passed on target commit)."
+          fi
 
       - uses: actions/upload-artifact@v4
         with:
@@ -166,8 +180,8 @@ jobs:
 
   build-macos-arm64:
     name: Build macOS arm64 wheel
-    # macOS runners consume GitHub Actions minutes 10x faster; run on releases/manual dispatch only.
-    if: github.event_name != 'pull_request'
+    # macOS runners consume GitHub Actions minutes 10x faster; skip on PRs or when skip_macos=true.
+    if: github.event_name != 'pull_request' && inputs.skip_macos != true
     runs-on: macos-latest
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
