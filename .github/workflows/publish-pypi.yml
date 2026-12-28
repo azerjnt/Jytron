@@ -241,8 +241,9 @@ jobs:
     name: Publish to PyPI (Trusted Publishing)
     needs: [check-dist]
     if: >-
-      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
-      (github.event_name == 'workflow_dispatch' && inputs.publish == true)
+      always() && needs.check-dist.result == 'success' &&
+      ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+      (github.event_name == 'workflow_dispatch' && (inputs.publish == true || inputs.publish == 'true')))
     runs-on: ubuntu-latest
     environment:
       name: pypi
