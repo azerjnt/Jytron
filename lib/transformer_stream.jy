@@ -2679,8 +2679,8 @@ fn ts_row_bytes(ttyp, cols)
     end
   end
   if ttyp == 100
-    # Upper-ish prefetch estimate for JTQ2 v3 / VQ2D-K16 (70B/256 sub32, 74B/256 sub16, ~80B/256 w/ ESC)
-    return ((cols + 255) / 256) * 80
+    # Upper-ish prefetch estimate for JTQ2 v3/v6 (70B sub32, 74B sub16, 84B JTQ2K v6)
+    return ((cols + 255) / 256) * 84
   end
   if ttyp == 11
     if (cols % 256) != 0
