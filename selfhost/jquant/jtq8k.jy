@@ -1,0 +1,323 @@
+# selfhost/jquant/jtq8k.jy — Pure-Jytron JTQ8 v6 (JTQ8K: 34 B/32 = 8.500 bpw)
+# ==============================================================================
+# Zero C, zero Python, zero libc/libm. Exact byte-for-byte parity with
+# native/jquant/jquant_jtq8k.h.
+#
+# Block layout (34 B / 32 weights = 8.500 bpw, zero-entropy SIMD-native):
+#   [0..1]   d_f16:   block scale (FP16 LE)
+#   [2..33]  qs[32]:  symmetric int8 [-127..+127] (stored as u8 two's complement)
+
+include "vq2d.jy"
+
+array j8k_w[1024]
+array j8k_x[1024]
+array j8k_dq[1024]
+array j8k_tmp[32]
+array j8k_qx[1024]
+array j8k_xd[32]
+# Up to 16 rows x 1024 cols = 512 blocks * 34 B = 17408 B
+array j8k_blob[17408]
+
+fn j8k_wht_sign(idx)
+  h = ((idx & 255) * 2654435761) & 4294967295
+  h = (h ^ (h >> 16)) & 4294967295
+  if (h & 1) == 1
+    return 0.0 - 1.0
+  end
+  return 1.0
+end
+
+fn j8k_fwht32_tmp()
+  ln = 1
+  while ln < 32
+    step = ln * 2
+    i = 0
+    while i < 32
+      j = 0
+      while j < ln
+        a = bits_f64(j8k_tmp[i + j])
+        b = bits_f64(j8k_tmp[i + j + ln])
+        j8k_tmp[i + j] = f64_bits(a + b)
+        j8k_tmp[i + j + ln] = f64_bits(a - b)
+        j = j + 1
+      end
+      i = i + step
+    end
+    ln = step
+  end
+  inv = jq_f32_bits_to_f64(1043662067)
+  i = 0
+  while i < 32
+    j8k_tmp[i] = f64_bits(jq_f32_bits_to_f64(jq_f64_to_f32_bits(bits_f64(j8k_tmp[i]) * inv)))
+    i = i + 1
+  end
+  return 0
+end
+
+fn j8k_f32_rt(v)
+  return jq_f32_bits_to_f64(jq_f64_to_f32_bits(v))
+end
+
+fn j8k_rint_even(v)
+  fv = j8k_f32_rt(v)
+  if fv < 0.0
+    av = 0.0 - fv
+    fl = int(av)
+    fr = av - float(fl)
+    if fr > 0.5
+      return 0 - (fl + 1)
+    end
+    if fr == 0.5
+      if (fl & 1) == 1
+        return 0 - (fl + 1)
+      end
+    end
+    return 0 - fl
+  end
+  fl = int(fv)
+  fr = fv - float(fl)
+  if fr > 0.5
+    return fl + 1
+  end
+  if fr == 0.5
+    if (fl & 1) == 1
+      return fl + 1
+    end
+  end
+  return fl
+end
+
+fn j8k_clamp_s8(q)
+  if q < (0 - 127)
+    return 0 - 127
+  end
+  if q > 127
+    return 127
+  end
+  return q
+end
+
+fn j8k_s8_from_u8(u)
+  if u >= 128
+    return u - 256
+  end
+  return u
+end
+
+fn j8k_encode_row(cols, rboff, use_wht)
+  nb = cols >> 5
+  b = 0
+  while b < nb
+    base = b * 32
+    i = 0
+    while i < 32
+      wv = bits_f64(j8k_w[base + i])
+      if use_wht == 1
+        wv = j8k_f32_rt(wv * j8k_wht_sign(base + i))
+      end
+      j8k_tmp[i] = f64_bits(wv)
+      i = i + 1
+    end
+    if use_wht == 1
+      j8k_fwht32_tmp()
+    end
+    am = 0.0
+    i = 0
+    while i < 32
+      a = jq_fabs(bits_f64(j8k_tmp[i]))
+      if a > am
+        am = a
+      end
+      i = i + 1
+    end
+    df = 0
+    dr = 0.0
+    if am > 0.0
+      df = jq_f64_to_f16(j8k_f32_rt(am / 127.0))
+      dr = jq_f16_to_f64(df)
+    end
+    if dr > 0.0
+      inv0 = j8k_f32_rt(1.0 / dr)
+      qx = 0.0
+      qq = 0.0
+      i = 0
+      while i < 32
+        xv = bits_f64(j8k_tmp[i])
+        q = j8k_clamp_s8(j8k_rint_even(j8k_f32_rt(xv * inv0)))
+        qf = float(q)
+        qx = qx + qf * xv
+        qq = qq + qf * qf
+        i = i + 1
+      end
+      if qq > 0.0
+        if qx > 0.0
+          df = jq_f64_to_f16(j8k_f32_rt(qx / qq))
+          dr = jq_f16_to_f64(df)
+        end
+      end
+    end
+    boff = rboff + b * 34
+    j8k_blob[boff] = df & 255
+    j8k_blob[boff + 1] = (df >> 8) & 255
+    inv = 0.0
+    if dr > 0.0
+      inv = j8k_f32_rt(1.0 / dr)
+    end
+    i = 0
+    while i < 32
+      q = j8k_clamp_s8(j8k_rint_even(j8k_f32_rt(bits_f64(j8k_tmp[i]) * inv)))
+      j8k_blob[boff + 2 + i] = q & 255
+      i = i + 1
+    end
+    b = b + 1
+  end
+  return 0
+end
+
+fn j8k_dequant_row(rboff, cols, use_wht)
+  nb = cols >> 5
+  b = 0
+  while b < nb
+    base = b * 32
+    boff = rboff + b * 34
+    df = j8k_blob[boff] | (j8k_blob[boff + 1] << 8)
+    d = jq_f16_to_f64(df)
+    i = 0
+    while i < 32
+      q = j8k_s8_from_u8(j8k_blob[boff + 2 + i])
+      j8k_tmp[i] = f64_bits(j8k_f32_rt(d * float(q)))
+      i = i + 1
+    end
+    if use_wht == 1
+      j8k_fwht32_tmp()
+      i = 0
+      while i < 32
+        j8k_dq[base + i] = f64_bits(j8k_f32_rt(bits_f64(j8k_tmp[i]) * j8k_wht_sign(base + i)))
+        i = i + 1
+      end
+    else
+      i = 0
+      while i < 32
+        j8k_dq[base + i] = j8k_tmp[i]
+        i = i + 1
+      end
+    end
+    b = b + 1
+  end
+  return 0
+end
+
+fn j8k_quant_x_q8g32(cols, use_wht)
+  ng = cols >> 5
+  g = 0
+  while g < ng
+    base = g * 32
+    i = 0
+    while i < 32
+      xv = bits_f64(j8k_x[base + i])
+      if use_wht == 1
+        xv = j8k_f32_rt(xv * j8k_wht_sign(base + i))
+      end
+      j8k_tmp[i] = f64_bits(xv)
+      i = i + 1
+    end
+    if use_wht == 1
+      j8k_fwht32_tmp()
+    end
+    am = 0.0
+    i = 0
+    while i < 32
+      a = jq_fabs(bits_f64(j8k_tmp[i]))
+      if a > am
+        am = a
+      end
+      i = i + 1
+    end
+    sc = 0.0
+    inv = 0.0
+    if am > 0.0
+      sc = j8k_f32_rt(am / 127.0)
+      inv = j8k_f32_rt(1.0 / sc)
+    end
+    j8k_xd[g] = f64_bits(sc)
+    i = 0
+    while i < 32
+      q = j8k_clamp_s8(j8k_rint_even(j8k_f32_rt(bits_f64(j8k_tmp[i]) * inv)))
+      j8k_qx[base + i] = q
+      i = i + 1
+    end
+    g = g + 1
+  end
+  return 0
+end
+
+fn j8k_dot_row_q8g32(rboff, cols)
+  nb = cols >> 5
+  sumf = 0.0
+  b = 0
+  while b < nb
+    boff = rboff + b * 34
+    df = j8k_blob[boff] | (j8k_blob[boff + 1] << 8)
+    d = jq_f16_to_f64(df)
+    isum = 0
+    base = b * 32
+    i = 0
+    while i < 32
+      q = j8k_s8_from_u8(j8k_blob[boff + 2 + i])
+      isum = isum + q * j8k_qx[base + i]
+      i = i + 1
+    end
+    term = j8k_f32_rt(j8k_f32_rt(d * bits_f64(j8k_xd[b])) * float(isum))
+    sumf = j8k_f32_rt(sumf + term)
+    b = b + 1
+  end
+  return sumf
+end
+
+fn j8k_selftest()
+  C = 256
+  R = 4
+  mode = 0
+  while mode < 2
+    csum = 0
+    r = 0
+    while r < R
+      c = 0
+      while c < C
+        v = float(((r * 97 + c * 31 + 13) % 101) - 50) * 0.01
+        if mode == 1
+          if c == 17
+            v = v * 20.0
+          end
+          if c == 203
+            v = v * 20.0
+          end
+        end
+        j8k_w[c] = f64_bits(j8k_f32_rt(v))
+        xv = float(((c * 19 + 7) % 61) - 30) * 0.03
+        j8k_x[c] = f64_bits(j8k_f32_rt(xv))
+        c = c + 1
+      end
+      rboff = r * (C >> 5) * 34
+      j8k_encode_row(C, rboff, mode)
+      j8k_dequant_row(rboff, C, mode)
+      if r == 0
+        j8k_quant_x_q8g32(C, mode)
+      end
+      nb = (C >> 5) * 34
+      k = 0
+      while k < nb
+        csum = (csum * 131 + j8k_blob[rboff + k]) & 2147483647
+        k = k + 1
+      end
+      dot = j8k_dot_row_q8g32(rboff, C)
+      r = r + 1
+    end
+    print(mode)
+    print(csum)
+    mode = mode + 1
+  end
+  return 0
+end
+
+j8k_selftest()

@@ -16,6 +16,8 @@ include native/jquant/README.md
 include native/jquant/jquant.h
 include native/jquant/jquant_fast_tiers.h
 include native/jquant/jquant_jtq2k.h
+include native/jquant/jquant_jtq4k.h
+include native/jquant/jquant_jtq8k.h
 include native/jquant/jquant_vq2d.h
 include native/jquant/jquant_cli.c
 include native/jquant/gguf2jtq2.c

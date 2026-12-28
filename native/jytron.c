@@ -47,7 +47,7 @@
 #include "sha256.h"
 #include "sha256_x86.h"
 
-#define JYTRON_VERSION "2.7.3"
+#define JYTRON_VERSION "2.7.4"
 
 static int g_prog_argc = 0;
 static int g_cpu_spin_budget = 64;
@@ -325,6 +325,134 @@ static int jy_jtq2k_gemm_range(const uint8_t *base, int64_t avail, int64_t first
 
 /* Exact JTQ2 v3 (VQ2D-K16) zero-copy mmap matvec / batched GEMM helper (VM reference).
  * Matches ARM64 TBL1 + SDOT.4s + fcvtns (round-half-to-even) bit-for-bit in integer dot! */
+/* Exact JTQ4 v6 (JTQ4K: 1024u, 18 B/32) & JTQ8 v6 (JTQ8K: 2048u, 34 B/32) zero-copy mmap
+ * matvec / batched GEMM helper (VM reference; matches ARM64 jc_jtq4k/8k_* bit-for-bit!). */
+static int jy_jtq48k_gemm_range(const uint8_t *base, int64_t avail, int64_t first_row, int64_t rows,
+                                int64_t cols, int64_t m_tok, const float *xp, float *outp) {
+    if (avail < 0x28) return -1;
+    uint32_t j_rows, j_cols, j_rpad, j_cpad, j_flags;
+    uint64_t j_bbytes;
+    memcpy(&j_rows, base + 0x00, 4);
+    memcpy(&j_cols, base + 0x04, 4);
+    memcpy(&j_rpad, base + 0x08, 4);
+    memcpy(&j_cpad, base + 0x0C, 4);
+    memcpy(&j_flags, base + 0x10, 4);
+    memcpy(&j_bbytes, base + 0x20, 8);
+    int is_8k = (j_flags & 2048u) ? 1 : 0;
+    if (!(j_flags & (1024u | 2048u))) return -1;
+    if (first_row < 0 || rows < 0 || first_row > (int64_t)j_rows ||
+        rows > (int64_t)j_rows - first_row || (int64_t)j_cols != cols ||
+        j_cpad == 0 || (j_cpad & 31u) != 0 || j_cpad < j_cols || j_cpad > 28672u) return -1;
+    if (j_rpad < j_rows || (j_rpad & 3u) != 0) return -1;
+    uint32_t nb = j_cpad / 32u;
+    uint32_t blk_b = is_8k ? 34u : 18u;
+    uint64_t row_bytes = (uint64_t)nb * blk_b;
+    if ((uint64_t)j_rpad * row_bytes > j_bbytes) return -1;
+    if (j_bbytes > (uint64_t)(avail - 0x28)) return -1;
+    int use_wht = (j_flags & 512u) ? 1 : 0;
+    const uint8_t *blks = base + 0x28;
+
+    int8_t *aq = (int8_t *)calloc((size_t)m_tok * j_cpad, 1);
+    float *xd = (float *)malloc((size_t)m_tok * nb * sizeof(float));
+    float *xpad = (float *)calloc(j_cpad, sizeof(float));
+    if (!aq || !xd || !xpad) { free(aq); free(xd); free(xpad); return -1; }
+
+    for (int64_t m = 0; m < m_tok; m++) {
+        memcpy(xpad, xp + m * cols, (size_t)cols * sizeof(float));
+        if (j_cpad > (uint32_t)cols) memset(xpad + cols, 0, (size_t)(j_cpad - (uint32_t)cols) * sizeof(float));
+        int8_t *qm = aq + m * j_cpad;
+        float *dm = xd + m * nb;
+        float xbuf[32];
+        for (uint32_t g = 0; g < nb; g++) {
+            const float *xg = xpad + (size_t)g * 32u;
+            if (use_wht) {
+                for (uint32_t i = 0; i < 32u; i++) {
+                    uint32_t h = ((g * 32u + i) & 255u) * 2654435761u;
+                    h ^= h >> 16;
+                    xbuf[i] = (h & 1u) ? -xg[i] : xg[i];
+                }
+                for (int len = 1; len < 32; len <<= 1) {
+                    for (int i = 0; i < 32; i += len << 1) {
+                        for (int j = 0; j < len; j++) {
+                            float a = xbuf[i + j], b = xbuf[i + j + len];
+                            xbuf[i + j] = a + b; xbuf[i + j + len] = a - b;
+                        }
+                    }
+                }
+                const float inv_sq = 0.176776695f;
+                for (uint32_t i = 0; i < 32u; i++) xbuf[i] *= inv_sq;
+            } else {
+                memcpy(xbuf, xg, 32u * sizeof(float));
+            }
+            float am = 0.0f;
+            for (uint32_t i = 0; i < 32u; i++) {
+                float a = fabsf(xbuf[i]);
+                if (a > am) am = a;
+            }
+            float sc = (am > 0.0f) ? (am * (1.0f / 127.0f)) : 0.0f;
+            float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+            dm[g] = sc;
+            for (uint32_t i = 0; i < 32u; i++) {
+                float v = xbuf[i] * inv;
+                int q = (int)rintf(v);
+                if (q < -127) q = -127;
+                if (q > 127) q = 127;
+                qm[g * 32u + i] = (int8_t)q;
+            }
+        }
+    }
+
+    for (int64_t m = 0; m < m_tok; m++) {
+        const int8_t *qm = aq + m * j_cpad;
+        const float *dm = xd + m * nb;
+        float *om = outp + m * rows;
+        for (int64_t r = 0; r < rows; r++) {
+            const uint8_t *rp = blks + (uint64_t)(first_row + r) * row_bytes;
+            float acc = 0.0f;
+            for (uint32_t b = 0; b < nb; b++) {
+                const uint8_t *bp = rp + (uint64_t)b * blk_b;
+                uint16_t dh = (uint16_t)bp[0] | ((uint16_t)bp[1] << 8);
+                uint32_t sign = (uint32_t)(dh & 0x8000u) << 16;
+                uint32_t exp = (dh >> 10) & 0x1Fu;
+                uint32_t mant = dh & 0x3FFu;
+                uint32_t fb;
+                if (exp == 0) {
+                    if (mant == 0) fb = sign;
+                    else {
+                        exp = 1;
+                        while (!(mant & 0x400u)) { mant <<= 1; exp--; }
+                        mant &= 0x3FFu;
+                        fb = sign | ((exp + 112u) << 23) | (mant << 13);
+                    }
+                } else if (exp == 31) {
+                    fb = sign | 0x7F800000u | (mant << 13);
+                } else {
+                    fb = sign | ((exp + 112u) << 23) | (mant << 13);
+                }
+                float d; memcpy(&d, &fb, 4);
+                const int8_t *qb = qm + b * 32u;
+                int32_t isum = 0;
+                if (is_8k) {
+                    const int8_t *qs = (const int8_t *)(bp + 2);
+                    for (int i = 0; i < 32; i++) isum += (int32_t)qs[i] * (int32_t)qb[i];
+                } else {
+                    const uint8_t *qs = bp + 2;
+                    for (int i = 0; i < 16; i++) {
+                        int32_t q0 = (int32_t)(qs[i] & 15u) - 8;
+                        int32_t q1 = (int32_t)(qs[i] >> 4) - 8;
+                        isum += q0 * (int32_t)qb[i] + q1 * (int32_t)qb[i + 16];
+                    }
+                }
+                acc += (d * dm[b]) * (float)isum;
+            }
+            om[r] = acc;
+        }
+    }
+
+    free(aq); free(xd); free(xpad);
+    return 1;
+}
+
 static int jy_jtq2_vq2d_gemm_range(const uint8_t *base, int64_t avail, int64_t first_row, int64_t rows,
                                    int64_t cols, int64_t m_tok, const float *xp, float *outp,
                                    int allow_legacy_skip) {
@@ -333,6 +461,9 @@ static int jy_jtq2_vq2d_gemm_range(const uint8_t *base, int64_t avail, int64_t f
         memcpy(&fl_chk, base + 0x10, 4);
         if (fl_chk & 256u) {
             return jy_jtq2k_gemm_range(base, avail, first_row, rows, cols, m_tok, xp, outp);
+        }
+        if (fl_chk & (1024u | 2048u)) {
+            return jy_jtq48k_gemm_range(base, avail, first_row, rows, cols, m_tok, xp, outp);
         }
     }
     if (avail < 0x48) return -1;
@@ -5083,10 +5214,13 @@ static void vm_run_from(VM *vm, size_t start_pc) {
                     if (first_row > (int64_t)j_rows || rows > (int64_t)j_rows - first_row || (int64_t)j_cols != cols) {
                         die(2, "jtq2_matvec_mmap: shape mismatch");
                     }
-                    if (j_flags & (8u | 256u)) {
+                    if (j_flags & (8u | 256u | 1024u | 2048u)) {
                         if (jy_jtq2_vq2d_gemm_range(base, sz - aoff, first_row, rows, cols, 1,
                                                     (const float *)xa->data, (float *)outa->data, 0) != 1) {
-                            die(2, (j_flags & 256u) ? "jtq2_matvec_mmap: bad jtq2k tensor" : "jtq2_matvec_mmap: bad vq2d tensor");
+                            die(2, (j_flags & 2048u) ? "jtq2_matvec_mmap: bad jtq8k tensor" :
+                                   (j_flags & 1024u) ? "jtq2_matvec_mmap: bad jtq4k tensor" :
+                                   (j_flags & 256u)  ? "jtq2_matvec_mmap: bad jtq2k tensor" :
+                                                       "jtq2_matvec_mmap: bad vq2d tensor");
                         }
                         vm_push(vm, val_int(rows));
                     } else if (j_flags & 64u) {

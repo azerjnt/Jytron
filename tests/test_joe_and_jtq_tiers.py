@@ -318,7 +318,7 @@ class TestJoEAndJtqTiers(unittest.TestCase):
                 in_gguf,
                 [("w.weight", (cols, rows), GGML_TYPE_F32, _make_f32_bytes(rows * cols))],
             )
-            for tier, expect_flag in (("JTQ4", 64), ("JTQ8", 128)):
+            for tier, expect_flag in (("JTQ4", 1024), ("JTQ8", 2048), ("vq4", 64), ("iq8", 128)):
                 out_gguf = Path(td) / f"odd_{tier}.gguf"
                 res = subprocess.run(
                     [GGUF2JTQ2_BIN, str(in_gguf), str(out_gguf), "--preset", tier, "--threads", "1"],
@@ -338,7 +338,7 @@ class TestJoEAndJtqTiers(unittest.TestCase):
                 nd = struct.unpack_from("<I", raw, pos)[0]; pos += 4 + 8 * nd + 12
                 data_start = (pos + 31) & ~31
                 flag = struct.unpack_from("<I", raw, data_start + 0x10)[0]
-                self.assertEqual(flag, expect_flag, f"{tier}: expected flag {expect_flag}, got {flag}")
+                self.assertEqual(flag & ~512, expect_flag, f"{tier}: expected flag {expect_flag}, got {flag}")
 
                 prog = Path(td) / f"mv_{tier}.jy"
                 prog.write_text(
