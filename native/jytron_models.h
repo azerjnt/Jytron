@@ -62,8 +62,8 @@ typedef struct {
 
 static const JyJtqTier JY_JTQ_TIERS[4] = {
     {"JTQ2",  "JTQ2K", 2.63, "max compression, WHT32 + INT8-g32 (best for tight RAM)"},
-    {"JTQ4",  "JTQ4",  4.50, "balanced quality/size, fast 4-bit"},
-    {"JTQ8",  "JTQ8",  8.50, "high precision, near-lossless fast 8-bit"},
+    {"JTQ4",  "JTQ4K", 4.50, "balanced 4-bit, WHT32 + L2-refit + INT8-g32"},
+    {"JTQ8",  "JTQ8K", 8.50, "high precision 8-bit, WHT32 + L2-refit + INT8-g32"},
     {"JTQ16", "JTQ16", 16.00, "FP16 full-range precision (router/head safe)"},
 };
 
@@ -73,8 +73,8 @@ static int jm_parse_jtq_tier(const char *s) {
         strcasecmp(s, "raw") == 0 || strcasecmp(s, "orig") == 0 ||
         strcasecmp(s, "original") == 0) return JM_TIER_KEEP_ORIG;
     if (strcasecmp(s, "JTQ2") == 0 || strcasecmp(s, "JTQ2K") == 0 || strcmp(s, "2") == 0) return 0;
-    if (strcasecmp(s, "JTQ4") == 0 || strcmp(s, "4") == 0) return 1;
-    if (strcasecmp(s, "JTQ8") == 0 || strcmp(s, "8") == 0) return 2;
+    if (strcasecmp(s, "JTQ4") == 0 || strcasecmp(s, "JTQ4K") == 0 || strcmp(s, "4") == 0) return 1;
+    if (strcasecmp(s, "JTQ8") == 0 || strcasecmp(s, "JTQ8K") == 0 || strcmp(s, "8") == 0) return 2;
     if (strcasecmp(s, "JTQ16") == 0 || strcmp(s, "16") == 0) return 3;
     return -1;
 }
