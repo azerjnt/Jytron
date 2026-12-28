@@ -11,11 +11,24 @@
 #   Q3_K(11), Q4_K(12), Q5_K(13), Q6_K(14), IQ4_NL(20), IQ4_XS(23)
 
 include "vq2d.jy"
+include "jtq_v6_common.jy"
+# Codec self-tests are for direct execution only; this frontend is a library
+# consumer and must not run them while loading the three v6 implementations.
+j6_library_mode[0] = 1
+include "jtq2k.jy"
+include "jtq4k.jy"
+include "jtq8k.jy"
 
 # ---------- Global buffers ----------
+# 0=legacy VQ2D, 2=JTQ2K, 4=JTQ4K, 8=JTQ8K.
+array g2_v6_mode[1]
+array g2_j6_sig[2]
+array g2_j6_err[2]
 pack8 g2_in_path[4096]
 pack8 g2_out_path[4096]
 pack8 g2_dimp_path[4096]
+pack8 g2_preset_ci[4096]
+pack8 g2_pattern[32]
 pack8 g2_arg[4096]
 pack8 g2_io[65536]
 array g2_er_mm[4]
@@ -43,6 +56,8 @@ array g2_t_noff_out[4096]
 array g2_t_conv[4096]
 array g2_t_info_pos[4096]
 pack8 g2_names[262144]
+
+include "gguf2jtq2_report.jy"
 
 # ESC working arrays (bounded per-row top-k candidates; f64 bits stored in array for exact double tie-break)
 array g2_esc_roff[65537]
@@ -262,6 +277,58 @@ fn g2_name_has_norm_or_bias(noff, nlen)
   return 0
 end
 
+fn g2_name_has_pattern(noff, nlen, poff, plen)
+  if plen <= 0
+    return 0
+  end
+  if nlen < plen
+    return 0
+  end
+  i = 0
+  while i <= nlen - plen
+    j = 0
+    same = 1
+    while j < plen
+      if u8_read(g2_names, noff + i + j) != u8_read(g2_pattern, poff + j)
+        same = 0
+      end
+      j = j + 1
+    end
+    if same == 1
+      return 1
+    end
+    i = i + 1
+  end
+  return 0
+end
+
+fn g2_name_has_shared_expert(noff, nlen)
+  plen = str_put(g2_pattern, 0, "shexp")
+  if g2_name_has_pattern(noff, nlen, 0, plen) == 1
+    return 1
+  end
+  plen = str_put(g2_pattern, 0, "shared_expert")
+  return g2_name_has_pattern(noff, nlen, 0, plen)
+end
+
+fn g2_is_router_tensor(idx)
+  if g2_t_nd[idx] != 2
+    return 0
+  end
+  noff = g2_t_noff[idx]
+  nlen = g2_t_nlen[idx]
+  if g2_name_has_norm_or_bias(noff, nlen) == 1
+    return 0
+  end
+  if g2_name_has_gate_inp(noff, nlen) == 1
+    return 1
+  end
+  if g2_name_has_router(noff, nlen) == 1
+    return 1
+  end
+  return 0
+end
+
 fn g2_name_layer_idx(noff, nlen)
   # parse "blk.<N>." -> N, or -1
   if nlen < 6
@@ -323,24 +390,29 @@ fn g2_should_convert(idx, quant_embd)
   end
   cols = g2_t_d0[idx]
   rows = g2_t_d1[idx]
-  if rows < 4
+  # Native's streaming converters accept every nonempty 2-D shape up to the
+  # codec width.  The old pure-VQ2D row/column guards were an unnecessary
+  # parity break: output.weight and small tensors must follow the same role
+  # rules in both implementations.
+  if rows < 1
     return 0
   end
-  if cols < 256
+  if cols < 1
     return 0
   end
-  if (cols % 256) != 0
+  if cols > 28672
     return 0
   end
   if quant_embd == 0
     if str_eq(g2_names, noff, nlen, "token_embd.weight") == 1
       return 0
     end
-    if str_eq(g2_names, noff, nlen, "output.weight") == 1
-      return 0
-    end
   end
   return 1
+end
+
+fn g2_f32_rt(v)
+  return jq_f32_bits_to_f64(jq_f64_to_f32_bits(v))
 end
 
 # Dequantize one row from mmap handle src_mm at byte offset rp into float32 w_mm[0..cols-1]
@@ -438,8 +510,8 @@ fn g2_dequant_row(typ, rp, cols)
         bv = mm_u8_read(jq_src_mm, bp + 8 + l)
         q0 = (bv & 15) | (((qh >> l) & 1) << 4)
         q1 = (bv >> 4) | (((qh >> (l + 16)) & 1) << 4)
-        mm_f32_write(jq_w_mm, ob + l, d * float(q0) + m)
-        mm_f32_write(jq_w_mm, ob + 16 + l, d * float(q1) + m)
+        mm_f32_write(jq_w_mm, ob + l, g2_f32_rt(d * float(q0)) + m)
+        mm_f32_write(jq_w_mm, ob + 16 + l, g2_f32_rt(d * float(q1)) + m)
         l = l + 1
       end
       b = b + 1
@@ -649,10 +721,10 @@ fn g2_dequant_row(typ, rp, cols)
           q2 = ((b32 & 15) | (((hv >> 2) & 3) << 4)) - 32
           q3 = ((b0 >> 4) | (((hv >> 4) & 3) << 4)) - 32
           q4 = ((b32 >> 4) | (((hv >> 6) & 3) << 4)) - 32
-          mm_f32_write(jq_w_mm, ob + l, d * float(jq_s8(mm_u8_read(jq_src_mm, scp + is_b + 0))) * float(q1))
-          mm_f32_write(jq_w_mm, ob + l + 32, d * float(jq_s8(mm_u8_read(jq_src_mm, scp + is_b + 2))) * float(q2))
-          mm_f32_write(jq_w_mm, ob + l + 64, d * float(jq_s8(mm_u8_read(jq_src_mm, scp + is_b + 4))) * float(q3))
-          mm_f32_write(jq_w_mm, ob + l + 96, d * float(jq_s8(mm_u8_read(jq_src_mm, scp + is_b + 6))) * float(q4))
+          mm_f32_write(jq_w_mm, ob + l, d * float(jq_s8(mm_u8_read(jq_src_mm, scp + is_b + 0)) * q1))
+          mm_f32_write(jq_w_mm, ob + l + 32, d * float(jq_s8(mm_u8_read(jq_src_mm, scp + is_b + 2)) * q2))
+          mm_f32_write(jq_w_mm, ob + l + 64, d * float(jq_s8(mm_u8_read(jq_src_mm, scp + is_b + 4)) * q3))
+          mm_f32_write(jq_w_mm, ob + l + 96, d * float(jq_s8(mm_u8_read(jq_src_mm, scp + is_b + 6)) * q4))
           l = l + 1
         end
         n = n + 1
@@ -778,6 +850,490 @@ fn g2_wr_ed_to_fd(src_off, fd, dst_off, cnt)
     rem = rem - ch
   end
   return doff
+end
+
+# ---------- Pure-Jytron JTQ v6 streaming encoder ----------
+
+fn g2_j6_load_row(kind, cols, cols_pad)
+  c = 0
+  while c < cols_pad
+    v = 0.0
+    if c < cols
+      v = mm_f32_read(jq_w_mm, c)
+    end
+    if kind == 2
+      j2k_w[c] = f64_bits(v)
+    elif kind == 4
+      j4k_w[c] = f64_bits(v)
+    else
+      j8k_w[c] = f64_bits(v)
+    end
+    c = c + 1
+  end
+  return 0
+end
+
+fn g2_j6_copy_blob(kind, row_enc_b)
+  k = 0
+  while k < row_enc_b
+    v = 0
+    if kind == 2
+      v = j2k_blob[k]
+    elif kind == 4
+      v = j4k_blob[k]
+    else
+      v = j8k_blob[k]
+    end
+    mm_u8_write(jq_dst_mm, k, v & 255)
+    k = k + 1
+  end
+  return 0
+end
+
+fn g2_j6_encode_row(kind, cols, cols_pad, use_wht, row_enc_b)
+  g2_j6_load_row(kind, cols, cols_pad)
+  if kind == 2
+    j2k_encode_row(cols_pad, 0, use_wht)
+  elif kind == 4
+    j4k_encode_row(cols_pad, 0, use_wht)
+  else
+    j8k_encode_row(cols_pad, 0, use_wht)
+  end
+  g2_j6_copy_blob(kind, row_enc_b)
+  return 0
+end
+
+fn g2_j6_accumulate_sqnr(kind, cols)
+  sig = bits_f64(g2_j6_sig[0])
+  err = bits_f64(g2_j6_err[0])
+  c = 0
+  while c < cols
+    wv = mm_f32_read(jq_w_mm, c)
+    rv = 0.0
+    if kind == 2
+      rv = bits_f64(j2k_dq[c])
+    elif kind == 4
+      rv = bits_f64(j4k_dq[c])
+    else
+      rv = bits_f64(j8k_dq[c])
+    end
+    df = wv - rv
+    sig = sig + wv * wv
+    err = err + df * df
+    c = c + 1
+  end
+  g2_j6_sig[0] = f64_bits(sig)
+  g2_j6_err[0] = f64_bits(err)
+  return 0
+end
+
+# Match stream_encode_jtq2k's sampled detector (including its row step).
+fn g2_j6_detect_2k(typ, orig_off, rows, cols, row_in_b)
+  rstep = 1
+  if rows > 16
+    rstep = rows / 16
+  end
+  sum_m2 = 0.0
+  sum_v = 0.0
+  cnt = 0
+  r = 0
+  while r < rows
+    g2_dequant_row(typ, orig_off + r * row_in_b, cols)
+    b = 0
+    while b + 16 <= cols
+      m = 0.0
+      e = 0.0
+      l = 0
+      while l < 16
+        v = mm_f32_read(jq_w_mm, b + l)
+        m = m + v
+        e = e + v * v
+        l = l + 1
+      end
+      m = m / 16.0
+      sum_m2 = sum_m2 + m * m
+      sum_v = sum_v + e / 16.0
+      cnt = cnt + 1
+      b = b + 16
+    end
+    r = r + rstep
+  end
+  if cnt == 0
+    return 0
+  end
+  if sum_v <= 0.0
+    return 0
+  end
+  if (sum_m2 / sum_v) < 0.22
+    return 1
+  end
+  return 0
+end
+
+# JTQ4K/JTQ8K first sample up to 64 rows, then run the shared detector on
+# those samples.  Reading the selected rows directly avoids a second large
+# sample buffer while preserving the same row and padding sequence.
+fn g2_j6_detect_48k(typ, orig_off, rows, cols, cols_pad, row_in_b)
+  sample_rows = rows
+  if sample_rows > 64
+    sample_rows = 64
+  end
+  step = 1
+  if sample_rows < rows
+    step = rows / sample_rows
+  end
+  rstep = 1
+  if sample_rows > 16
+    rstep = sample_rows / 16
+  end
+  sum_m2 = 0.0
+  sum_v = 0.0
+  cnt = 0
+  s = 0
+  while s < sample_rows
+    r = s * step
+    if r >= rows
+      r = rows - 1
+    end
+    g2_dequant_row(typ, orig_off + r * row_in_b, cols)
+    b = 0
+    while b + 16 <= cols_pad
+      m = 0.0
+      e = 0.0
+      l = 0
+      while l < 16
+        v = 0.0
+        if b + l < cols
+          v = mm_f32_read(jq_w_mm, b + l)
+        end
+        m = m + v
+        e = e + v * v
+        l = l + 1
+      end
+      m = m / 16.0
+      sum_m2 = sum_m2 + m * m
+      sum_v = sum_v + e / 16.0
+      cnt = cnt + 1
+      b = b + 16
+    end
+    s = s + rstep
+  end
+  if cnt == 0
+    return 0
+  end
+  if sum_v <= 0.0
+    return 0
+  end
+  if (sum_m2 / sum_v) < 0.22
+    return 1
+  end
+  return 0
+end
+
+fn g2_j6_mm_u16(off, v)
+  mm_u8_write(jq_dst_mm, off, v & 255)
+  mm_u8_write(jq_dst_mm, off + 1, (v >> 8) & 255)
+  return 0
+end
+
+fn g2_j6_mm_u32(off, v)
+  mm_u8_write(jq_dst_mm, off, v & 255)
+  mm_u8_write(jq_dst_mm, off + 1, (v >> 8) & 255)
+  mm_u8_write(jq_dst_mm, off + 2, (v >> 16) & 255)
+  mm_u8_write(jq_dst_mm, off + 3, (v >> 24) & 255)
+  return 0
+end
+
+fn g2_j6_mm_u64(off, v)
+  g2_j6_mm_u32(off, v & 4294967295)
+  g2_j6_mm_u32(off + 4, (v >> 32) & 4294967295)
+  return 0
+end
+
+fn g2_j6_write_header(fd, hdr_pos, rows, cols, rows_pad, cols_pad, flags, n_sym, kmax, blob_bytes)
+  k = 0
+  while k < 40
+    mm_u8_write(jq_dst_mm, k, 0)
+    k = k + 1
+  end
+  g2_j6_mm_u32(0, rows)
+  g2_j6_mm_u32(4, cols)
+  g2_j6_mm_u32(8, rows_pad)
+  g2_j6_mm_u32(12, cols_pad)
+  g2_j6_mm_u32(16, flags)
+  g2_j6_mm_u16(20, n_sym)
+  g2_j6_mm_u16(22, kmax)
+  g2_j6_mm_u64(32, blob_bytes)
+  return g2_wr_mm_to_fd(0, fd, hdr_pos, 40)
+end
+
+fn g2_encode_tensor_jtq_v6(idx, data_start, fd, out_pos, kind, calc_sqnr)
+  cols = g2_t_d0[idx]
+  rows = g2_t_d1[idx]
+  if rows < 1
+    return 0 - 1
+  end
+  if cols < 1
+    return 0 - 1
+  end
+  if cols > 28672
+    return 0 - 1
+  end
+  typ = g2_t_typ[idx]
+  orig_off = data_start + g2_t_ooff[idx]
+  row_in_b = g2_t_obyt[idx] / rows
+  rows_pad = (rows + 3) & (0 - 4)
+  if kind == 2
+    cols_pad = (cols + 255) & (0 - 256)
+    row_enc_b = (cols_pad >> 8) * 84
+    flags = 256
+    n_sym = 4
+    kmax = 256
+  elif kind == 4
+    cols_pad = (cols + 31) & (0 - 32)
+    row_enc_b = (cols_pad >> 5) * 18
+    flags = 1024
+    n_sym = 16
+    kmax = 32
+  elif kind == 8
+    cols_pad = (cols + 31) & (0 - 32)
+    row_enc_b = (cols_pad >> 5) * 34
+    flags = 2048
+    n_sym = 255
+    kmax = 32
+  else
+    return 0 - 1
+  end
+  use_wht = 0
+  if kind == 2
+    use_wht = g2_j6_detect_2k(typ, orig_off, rows, cols, row_in_b)
+  else
+    use_wht = g2_j6_detect_48k(typ, orig_off, rows, cols, cols_pad, row_in_b)
+  end
+  if use_wht != 0
+    flags = flags | 512
+  end
+  blob_bytes = rows_pad * row_enc_b
+  hdr_pos = out_pos
+  cur = g2_wr_zeros(fd, out_pos, 40)
+  rc = mm_alloc_rw(jq_dst_mm, row_enc_b)
+  if rc != 0
+    return 0 - 1
+  end
+  g2_j6_sig[0] = f64_bits(0.0)
+  g2_j6_err[0] = f64_bits(0.0)
+  r = 0
+  while r < rows
+    g2_dequant_row(typ, orig_off + r * row_in_b, cols)
+    g2_j6_encode_row(kind, cols, cols_pad, use_wht, row_enc_b)
+    if calc_sqnr != 0
+      if kind == 2
+        j2k_dequant_row(0, cols_pad, use_wht)
+      elif kind == 4
+        j4k_dequant_row(0, cols_pad, use_wht)
+      else
+        j8k_dequant_row(0, cols_pad, use_wht)
+      end
+      g2_j6_accumulate_sqnr(kind, cols)
+    end
+    cur = g2_wr_mm_to_fd(0, fd, cur, row_enc_b)
+    r = r + 1
+  end
+  while r < rows_pad
+    cur = g2_wr_zeros(fd, cur, row_enc_b)
+    r = r + 1
+  end
+  mm_free(jq_dst_mm)
+  rc = mm_alloc_rw(jq_dst_mm, 40)
+  if rc != 0
+    return 0 - 1
+  end
+  g2_j6_write_header(fd, hdr_pos, rows, cols, rows_pad, cols_pad, flags, n_sym, kmax, blob_bytes)
+  mm_free(jq_dst_mm)
+  if calc_sqnr != 0
+    sqnr = 99.9
+    if bits_f64(g2_j6_err[0]) > 0.0
+      sqnr = 10.0 * jq_log10(bits_f64(g2_j6_sig[0]) / bits_f64(g2_j6_err[0]))
+    end
+    g2_esc_e2_cap[0] = sqnr
+    g2_t_sqnr[idx] = f64_bits(sqnr)
+  else
+    g2_esc_e2_cap[0] = 0.0
+    g2_t_sqnr[idx] = f64_bits(0.0)
+  end
+  g2_t_wht[idx] = use_wht
+  g2_t_new_size[idx] = 40 + blob_bytes
+  return 40 + blob_bytes
+end
+
+# Legacy shared experts use native's fast IQ8 precision floor (34 B/32),
+# rather than the v6 JTQ8K refit/WHT codec.  Keep this writer byte-compatible
+# with stream_encode_fast_block(..., is_iq8=1).
+fn g2_encode_tensor_iq8(idx, data_start, fd, out_pos, calc_sqnr)
+  cols = g2_t_d0[idx]
+  rows = g2_t_d1[idx]
+  if rows < 1
+    return 0 - 1
+  end
+  if cols < 1
+    return 0 - 1
+  end
+  if cols > 28672
+    return 0 - 1
+  end
+  typ = g2_t_typ[idx]
+  orig_off = data_start + g2_t_ooff[idx]
+  row_in_b = g2_t_obyt[idx] / rows
+  rows_pad = (rows + 3) & (0 - 4)
+  cols_pad = (cols + 31) & (0 - 32)
+  row_enc_b = (cols_pad >> 5) * 34
+  blob_bytes = rows * row_enc_b
+
+  hdr_pos = out_pos
+  cur = g2_wr_zeros(fd, out_pos, 40)
+  rc = mm_alloc_rw(jq_dst_mm, row_enc_b)
+  if rc != 0
+    return 0 - 1
+  end
+  tot_sig = 0.0
+  tot_err = 0.0
+  r = 0
+  while r < rows
+    g2_dequant_row(typ, orig_off + r * row_in_b, cols)
+    block = 0
+    while block < (cols_pad >> 5)
+      base = block * 32
+      am = 0.0
+      i = 0
+      while i < 32
+        wv = 0.0
+        if base + i < cols
+          wv = mm_f32_read(jq_w_mm, base + i)
+        end
+        av = jq_fabs(wv)
+        if av > am
+          am = av
+        end
+        i = i + 1
+      end
+      df = 0
+      dr = 0.0
+      if am > 0.0
+        d = g2_f32_rt(am / 127.0)
+        df = jq_f64_to_f16(d)
+        dr = jq_f16_lut[df]
+      end
+      inv = 0.0
+      if dr > 0.0
+        inv = g2_f32_rt(1.0 / dr)
+      end
+      boff = block * 34
+      mm_u8_write(jq_dst_mm, boff, df & 255)
+      mm_u8_write(jq_dst_mm, boff + 1, (df >> 8) & 255)
+      i = 0
+      while i < 32
+        wv = 0.0
+        if base + i < cols
+          wv = mm_f32_read(jq_w_mm, base + i)
+        end
+        q = 0
+        if dr > 0.0
+          q = j8k_clamp_s8(jq_rint_even(g2_f32_rt(wv * inv)))
+        end
+        mm_u8_write(jq_dst_mm, boff + 2 + i, q & 255)
+        if calc_sqnr != 0
+          if base + i < cols
+            rv = g2_f32_rt(dr * float(q))
+            df_err = wv - rv
+            tot_sig = tot_sig + wv * wv
+            tot_err = tot_err + df_err * df_err
+          end
+        end
+        i = i + 1
+      end
+      block = block + 1
+    end
+    cur = g2_wr_mm_to_fd(0, fd, cur, row_enc_b)
+    r = r + 1
+  end
+  mm_free(jq_dst_mm)
+  rc = mm_alloc_rw(jq_dst_mm, 40)
+  if rc != 0
+    return 0 - 1
+  end
+  g2_j6_write_header(fd, hdr_pos, rows, cols, rows_pad, cols_pad, 128, 255, 32, blob_bytes)
+  mm_free(jq_dst_mm)
+  if calc_sqnr != 0
+    sqnr = 99.9
+    if tot_err > 0.0
+      sqnr = 10.0 * jq_log10(tot_sig / tot_err)
+    end
+    g2_esc_e2_cap[0] = sqnr
+    g2_t_sqnr[idx] = f64_bits(sqnr)
+  else
+    g2_esc_e2_cap[0] = 0.0
+    g2_t_sqnr[idx] = f64_bits(0.0)
+  end
+  g2_t_wht[idx] = 0
+  g2_t_new_size[idx] = 40 + blob_bytes
+  return 40 + blob_bytes
+end
+
+# Native's protected-router path promotes supported quantized inputs to raw
+# FP16.  This is deliberately separate from the v6 block codecs: the F16
+# representation has no JTQ tensor header or row padding.
+fn g2_encode_tensor_f16(idx, data_start, fd, out_pos, calc_sqnr)
+  cols = g2_t_d0[idx]
+  rows = g2_t_d1[idx]
+  if rows < 1
+    return 0 - 1
+  end
+  if cols < 1
+    return 0 - 1
+  end
+  typ = g2_t_typ[idx]
+  orig_off = data_start + g2_t_ooff[idx]
+  row_in_b = g2_t_obyt[idx] / rows
+  rc = mm_alloc_rw(jq_dst_mm, cols * 2)
+  if rc != 0
+    return 0 - 1
+  end
+  cur = out_pos
+  tot_sig = 0.0
+  tot_err = 0.0
+  r = 0
+  while r < rows
+    g2_dequant_row(typ, orig_off + r * row_in_b, cols)
+    c = 0
+    while c < cols
+      wv = mm_f32_read(jq_w_mm, c)
+      h = jq_f64_to_f16(wv)
+      if calc_sqnr != 0
+        rv = jq_f16_lut[h]
+        df = wv - rv
+        tot_sig = tot_sig + wv * wv
+        tot_err = tot_err + df * df
+      end
+      mm_u8_write(jq_dst_mm, c * 2, h & 255)
+      mm_u8_write(jq_dst_mm, c * 2 + 1, (h >> 8) & 255)
+      c = c + 1
+    end
+    cur = g2_wr_mm_to_fd(0, fd, cur, cols * 2)
+    r = r + 1
+  end
+  mm_free(jq_dst_mm)
+  if calc_sqnr != 0
+    sqnr = 99.9
+    if tot_err > 0.0
+      sqnr = 10.0 * jq_log10(tot_sig / tot_err)
+    end
+    g2_t_sqnr[idx] = f64_bits(sqnr)
+  else
+    g2_t_sqnr[idx] = f64_bits(0.0)
+  end
+  g2_t_wht[idx] = 0
+  g2_t_new_size[idx] = rows * cols * 2
+  return rows * cols * 2
 end
 
 fn g2_encode_tensor_vq2d(idx, data_start, fd, out_pos, sub16, esc_frac, use_gptq, use_dimp, dimp_cols, calc_sqnr)
@@ -1053,7 +1609,12 @@ fn g2_encode_tensor_vq2d(idx, data_start, fd, out_pos, sub16, esc_frac, use_gptq
       sqnr = 10.0 * jq_log10(tot_sig / tot_err)
     end
     g2_esc_e2_cap[0] = sqnr
+    g2_t_sqnr[idx] = f64_bits(sqnr)
+  else
+    g2_t_sqnr[idx] = f64_bits(0.0)
   end
+  g2_t_wht[idx] = 0
+  g2_t_new_size[idx] = 72 + blob_bytes
   return 72 + blob_bytes
 end
 
@@ -1090,15 +1651,17 @@ end
 fn g2_main()
   g2_init_iq4nl()
   vq2d_init_tables()
+  g2_report_init()
   na = argc()
   if na < 3
-    print("usage: gguf2jtq2 <in.gguf> <out.gguf> [--preset j2|j2h|j2+] [--esc F] [--gptq] [--keep-embd|--quant-embd] [--no-sqnr] [--dimp file.f32]")
+    print("usage: gguf2jtq2 <in.gguf> <out.gguf> [--preset JTQ2K|JTQ4K|JTQ8K|j2|j2h|j2+] [--esc F] [--gptq] [--keep-embd|--quant-embd] [--no-sqnr] [--dimp file.f32]")
     return 1
   end
   in_len = argv(g2_in_path, 1)
   out_len = argv(g2_out_path, 2)
   sub16 = 0
   esc_frac = 0.0
+  g2_v6_mode[0] = 2
   esc_override = 0 - 1.0
   use_gptq = 0
   edge_boost = 0
@@ -1107,19 +1670,77 @@ fn g2_main()
   use_dimp = 0
   dimp_len = 0
   dimp_cols = 0
+  # Match native's sysconf(_SC_NPROCESSORS_ONLN) default (capped at eight).
+  # An explicit --threads value is still clamped to the native 1..16 range
+  # below; this default is reporting-only in the pure streaming encoder.
+  n_threads = nproc()
+  if n_threads < 1
+    n_threads = 1
+  end
+  if n_threads > 8
+    n_threads = 8
+  end
+  quiet = 0
+  preset_len = str_put(g2_preset, 0, "JTQ2K")
 
   ai = 3
   while ai < na
     al = argv(g2_arg, ai)
     if str_eq(g2_arg, 0, al, "--preset") == 1
       ai = ai + 1
+      if ai >= na
+        print("gguf2jtq2: missing preset")
+        return 1
+      end
       pl = argv(g2_arg, ai)
-      if str_eq(g2_arg, 0, pl, "JTQ2") == 1
-        sub16 = 0
-        esc_frac = 0.0
-      elif str_eq(g2_arg, 0, pl, "jtq2") == 1
-        sub16 = 0
-        esc_frac = 0.0
+      if pl >= 4096
+        print("gguf2jtq2: unsupported preset")
+        return 1
+      end
+      preset_len = pl
+      ci = 0
+      while ci < pl
+        c = u8_read(g2_arg, ci)
+        u8_write(g2_preset, ci, c)
+        if c >= 65
+          if c <= 90
+            c = c + 32
+          end
+        end
+        u8_write(g2_preset_ci, ci, c)
+        ci = ci + 1
+      end
+      preset_v6 = 0
+      if str_eq(g2_preset_ci, 0, pl, "jtq2") == 1
+        preset_v6 = 2
+      elif str_eq(g2_preset_ci, 0, pl, "jtq2k") == 1
+        preset_v6 = 2
+      elif str_eq(g2_preset_ci, 0, pl, "j2k") == 1
+        preset_v6 = 2
+      elif str_eq(g2_preset_ci, 0, pl, "jtq2-v6") == 1
+        preset_v6 = 2
+      elif str_eq(g2_preset_ci, 0, pl, "jtq2v6") == 1
+        preset_v6 = 2
+      elif str_eq(g2_preset_ci, 0, pl, "jtq4") == 1
+        preset_v6 = 4
+      elif str_eq(g2_preset_ci, 0, pl, "jtq4k") == 1
+        preset_v6 = 4
+      elif str_eq(g2_preset_ci, 0, pl, "j4k") == 1
+        preset_v6 = 4
+      elif str_eq(g2_preset_ci, 0, pl, "jtq4-v6") == 1
+        preset_v6 = 4
+      elif str_eq(g2_preset_ci, 0, pl, "jtq4v6") == 1
+        preset_v6 = 4
+      elif str_eq(g2_preset_ci, 0, pl, "jtq8") == 1
+        preset_v6 = 8
+      elif str_eq(g2_preset_ci, 0, pl, "jtq8k") == 1
+        preset_v6 = 8
+      elif str_eq(g2_preset_ci, 0, pl, "j8k") == 1
+        preset_v6 = 8
+      elif str_eq(g2_preset_ci, 0, pl, "jtq8-v6") == 1
+        preset_v6 = 8
+      elif str_eq(g2_preset_ci, 0, pl, "jtq8v6") == 1
+        preset_v6 = 8
       elif str_eq(g2_arg, 0, pl, "j2") == 1
         sub16 = 0
         esc_frac = 0.0
@@ -1135,10 +1756,7 @@ fn g2_main()
       elif str_eq(g2_arg, 0, pl, "j2vq16") == 1
         sub16 = 1
         esc_frac = 0.0
-      elif str_eq(g2_arg, 0, pl, "JTQ2+") == 1
-        sub16 = 1
-        esc_frac = 0.002
-      elif str_eq(g2_arg, 0, pl, "jtq2+") == 1
+      elif str_eq(g2_preset_ci, 0, pl, "jtq2+") == 1
         sub16 = 1
         esc_frac = 0.002
       elif str_eq(g2_arg, 0, pl, "j2+") == 1
@@ -1148,9 +1766,10 @@ fn g2_main()
         sub16 = 1
         esc_frac = 0.002
       else
-        print("gguf2jtq2: unsupported preset (use JTQ2, JTQ2+, j2, j2h, j2+)")
+        print("gguf2jtq2: unsupported preset")
         return 1
       end
+      g2_v6_mode[0] = preset_v6
     elif str_eq(g2_arg, 0, al, "--edge-boost") == 1
       edge_boost = 1
     elif str_eq(g2_arg, 0, al, "--esc") == 1
@@ -1167,12 +1786,35 @@ fn g2_main()
       quant_embd = 0
     elif str_eq(g2_arg, 0, al, "--threads") == 1
       ai = ai + 1
+      if ai >= na
+        print("gguf2jtq2: missing thread count")
+        return 1
+      end
+      tl = argv(g2_arg, ai)
+      n_threads = int(g2_parse_f64(tl))
+    elif str_eq(g2_arg, 0, al, "--quiet") == 1
+      quiet = 1
+    elif str_eq(g2_arg, 0, al, "-q") == 1
+      quiet = 1
     elif str_eq(g2_arg, 0, al, "--dimp") == 1
       ai = ai + 1
+      if ai >= na
+        print("gguf2jtq2: missing dimp path")
+        return 1
+      end
       dimp_len = argv(g2_dimp_path, ai)
       use_dimp = 1
+    else
+      print("gguf2jtq2: unknown flag")
+      return 1
     end
     ai = ai + 1
+  end
+  if n_threads < 1
+    n_threads = 1
+  end
+  if n_threads > 16
+    n_threads = 16
   end
   if esc_override >= 0.0
     esc_frac = esc_override
@@ -1310,6 +1952,9 @@ fn g2_main()
     g2_t_ooff[i] = ooff
     g2_t_obyt[i] = obyt
     g2_t_ntyp[i] = typ
+    g2_t_sqnr[i] = f64_bits(0.0)
+    g2_t_wht[i] = 0
+    g2_t_new_size[i] = obyt
     conv = g2_should_convert(i, quant_embd)
     g2_t_conv[i] = conv
     if conv != 0
@@ -1385,6 +2030,10 @@ fn g2_main()
   tot_orig = 0
   tot_new = 0
   converted = 0
+  prot_routers = 0
+  prot_shared = 0
+  prot_norms = 0
+  edge_upgraded = 0
   i = 0
   while i < n_tensors
     aligned = vq2d_align_up(cur_off, align)
@@ -1395,28 +2044,129 @@ fn g2_main()
     g2_t_noff_out[i] = cur_off
     obyt = g2_t_obyt[i]
     tot_orig = tot_orig + obyt
-    if g2_t_conv[i] != 0
-      use_s16 = sub16
-      use_ef = esc_frac
-      if edge_boost != 0
-        if max_layer >= 3
-          li = g2_name_layer_idx(g2_t_noff[i], g2_t_nlen[i])
-          if li >= 0
-            if li < 2
-              use_s16 = 1
-              if use_ef <= 0.0
-                use_ef = 0.002
-              end
-            elif li > max_layer - 2
-              use_s16 = 1
-              if use_ef <= 0.0
-                use_ef = 0.002
+    router_f16 = 0
+    report_kind = -1
+    report_shared = 0
+    report_boost = 0
+    report_protected = 0
+    is_router = g2_is_router_tensor(i)
+    is_norm = 0
+    if g2_t_nd[i] != 2
+      is_norm = 1
+    elif g2_name_has_norm_or_bias(g2_t_noff[i], g2_t_nlen[i]) == 1
+      is_norm = 1
+    end
+    if is_router == 1
+      prot_routers = prot_routers + 1
+    elif is_norm == 1
+      prot_norms = prot_norms + 1
+    end
+    if is_router == 1
+      if g2_t_typ[i] != 0
+        if g2_t_typ[i] != 1
+          if g2_dequant_supported(g2_t_typ[i]) == 1
+            router_f16 = 1
+          end
+        end
+      end
+    end
+    if router_f16 == 1
+      nbyt = g2_encode_tensor_f16(i, data_start, fd, out_pos, calc_sqnr)
+      report_kind = 16
+      report_protected = 1
+      if nbyt < 0
+        print("gguf2jtq2: tensor encoding failed")
+        file_close(fd)
+        file_mmap_close(jq_src_mm)
+        return 1
+      end
+      g2_t_ntyp[i] = 1
+      out_pos = out_pos + nbyt
+      cur_off = cur_off + nbyt
+      tot_new = tot_new + nbyt
+    elif g2_t_conv[i] != 0
+      if g2_v6_mode[0] != 0
+        v6kind = g2_v6_mode[0]
+        if g2_name_has_shared_expert(g2_t_noff[i], g2_t_nlen[i]) == 1
+          v6kind = 8
+          report_shared = 1
+          prot_shared = prot_shared + 1
+        end
+        old_v6kind = v6kind
+        if edge_boost != 0
+          if max_layer >= 3
+            li = g2_name_layer_idx(g2_t_noff[i], g2_t_nlen[i])
+            if li >= 0
+              if li < 2
+                if v6kind == 2
+                  v6kind = 4
+                elif v6kind == 4
+                  v6kind = 8
+                end
+              elif li > max_layer - 2
+                if v6kind == 2
+                  v6kind = 4
+                elif v6kind == 4
+                  v6kind = 8
+                end
               end
             end
           end
         end
+        if v6kind != old_v6kind
+          report_boost = 1
+          edge_upgraded = edge_upgraded + 1
+        end
+        report_kind = v6kind
+        nbyt = g2_encode_tensor_jtq_v6(i, data_start, fd, out_pos, v6kind, calc_sqnr)
+      else
+        if g2_name_has_shared_expert(g2_t_noff[i], g2_t_nlen[i]) == 1
+          # Native's legacy shared-expert floor is fast IQ8, not VQ2D and
+          # not the distinct v6 JTQ8K representation.
+          report_shared = 1
+          prot_shared = prot_shared + 1
+          report_kind = 24
+          nbyt = g2_encode_tensor_iq8(i, data_start, fd, out_pos, calc_sqnr)
+        else
+          use_s16 = sub16
+          use_ef = esc_frac
+          old_use_s16 = use_s16
+          old_use_ef = use_ef
+          if edge_boost != 0
+            if max_layer >= 3
+              li = g2_name_layer_idx(g2_t_noff[i], g2_t_nlen[i])
+              if li >= 0
+                if li < 2
+                  use_s16 = 1
+                  if use_ef <= 0.0
+                    use_ef = 0.002
+                  end
+                elif li > max_layer - 2
+                  use_s16 = 1
+                  if use_ef <= 0.0
+                    use_ef = 0.002
+                  end
+                end
+              end
+            end
+          end
+          if use_s16 != old_use_s16
+            report_boost = 1
+            edge_upgraded = edge_upgraded + 1
+          elif use_ef != old_use_ef
+            report_boost = 1
+            edge_upgraded = edge_upgraded + 1
+          end
+          report_kind = 0
+          nbyt = g2_encode_tensor_vq2d(i, data_start, fd, out_pos, use_s16, use_ef, use_gptq, use_dimp, dimp_cols, calc_sqnr)
+        end
       end
-      nbyt = g2_encode_tensor_vq2d(i, data_start, fd, out_pos, use_s16, use_ef, use_gptq, use_dimp, dimp_cols, calc_sqnr)
+      if nbyt < 0
+        print("gguf2jtq2: tensor encoding failed")
+        file_close(fd)
+        file_mmap_close(jq_src_mm)
+        return 1
+      end
       out_pos = out_pos + nbyt
       cur_off = cur_off + nbyt
       tot_new = tot_new + nbyt
@@ -1426,6 +2176,11 @@ fn g2_main()
       out_pos = g2_copy_mmap_to_fd( data_start + g2_t_ooff[i], fd, out_pos, obyt)
       cur_off = cur_off + obyt
       tot_new = tot_new + obyt
+    end
+    if quiet == 0
+      if report_kind >= 0
+        g2_report_tensor(i, report_kind, nbyt, report_shared, report_boost, report_protected, preset_len)
+      end
     end
     i = i + 1
   end
@@ -1448,14 +2203,8 @@ fn g2_main()
     file_mmap_close(jq_dimp_mm)
   end
 
-  print("gguf2jtq2.jy done:")
-  print(converted)
-  print(tot_orig)
-  print(tot_new)
-  if calc_sqnr != 0
-    if converted > 0
-      print(g2_esc_e2_cap[0])
-    end
+  if quiet == 0
+    g2_report_final(in_len, out_len, preset_len, n_threads, converted, n_tensors, prot_routers, prot_shared, prot_norms, edge_upgraded, tot_orig, tot_new)
   end
   return 0
 end

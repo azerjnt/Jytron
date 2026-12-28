@@ -140,6 +140,22 @@ fn kp_find_lit(src_id, off, endp, pat)
   return 0 - 1
 end
 
+fn kp_path_safe(plen)
+  if plen <= 0
+    return 0
+  end
+  if plen >= 4096
+    return 0
+  end
+  if u8_read(kp_path, 0) == 47
+    return 0
+  end
+  if kp_find_lit(1, 0, plen, 10) >= 0
+    return 0
+  end
+  return 1
+end
+
 fn kp_parse_int(p, endp)
   scanning = 1
   while scanning == 1
@@ -470,8 +486,8 @@ fn kp_cmd_init()
 end
 
 fn kp_cmd_add(plen)
-  if kp_find_lit(1, 0, plen, 10) >= 0
-    print("jytron-pkg: refusing path traversal")
+  if kp_path_safe(plen) == 0
+    print("jytron-pkg: refusing path traversal or absolute path")
     return 3
   end
   slen = kp_read_file_to_buf(0, plen)
@@ -586,12 +602,26 @@ fn kp_cmd_verify()
               end
             end
             plen = sp1 - p
-            j = 0
-            while j < plen
-              u8_write(kp_path, j, u8_read(kp_lock, p + j))
-              j = j + 1
+            path_ok = 1
+            if plen <= 0
+              path_ok = 0
             end
-            u8_write(kp_path, plen, 0)
+            if plen >= 4096
+              path_ok = 0
+            end
+            if path_ok == 1
+              j = 0
+              while j < plen
+                u8_write(kp_path, j, u8_read(kp_lock, p + j))
+                j = j + 1
+              end
+              u8_write(kp_path, plen, 0)
+            end
+            path_ok = kp_path_safe(plen)
+            if path_ok == 0
+              print("FAIL unsafe path")
+              failed = failed + 1
+            end
             hp = sp1 + 1
             hscan = 1
             while hscan == 1
@@ -602,6 +632,9 @@ fn kp_cmd_verify()
               else
                 hscan = 0
               end
+            end
+            if path_ok == 0
+              hp = le + 1
             end
             if hp + 64 <= le
               slen = kp_read_file_to_buf(0, plen)
@@ -744,4 +777,4 @@ fn kp_main()
   return 1
 end
 
-kp_rc = kp_main()
+return kp_main()

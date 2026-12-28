@@ -8,15 +8,16 @@
 #   [2..33]  qs[32]:  symmetric int8 [-127..+127] (stored as u8 two's complement)
 
 include "vq2d.jy"
+include "jtq_v6_common.jy"
 
-array j8k_w[1024]
-array j8k_x[1024]
-array j8k_dq[1024]
+# One maximum-width converter row: 28672 / 32 blocks * 34 B.
+array j8k_w[28672]
+array j8k_x[28672]
+array j8k_dq[28672]
 array j8k_tmp[32]
-array j8k_qx[1024]
+array j8k_qx[28672]
 array j8k_xd[32]
-# Up to 16 rows x 1024 cols = 512 blocks * 34 B = 17408 B
-array j8k_blob[17408]
+array j8k_blob[30464]
 
 fn j8k_wht_sign(idx)
   h = ((idx & 255) * 2654435761) & 4294967295
@@ -37,8 +38,8 @@ fn j8k_fwht32_tmp()
       while j < ln
         a = bits_f64(j8k_tmp[i + j])
         b = bits_f64(j8k_tmp[i + j + ln])
-        j8k_tmp[i + j] = f64_bits(a + b)
-        j8k_tmp[i + j + ln] = f64_bits(a - b)
+        j8k_tmp[i + j] = f64_bits(jq_f32_bits_to_f64(jq_f64_to_f32_bits(a + b)))
+        j8k_tmp[i + j + ln] = f64_bits(jq_f32_bits_to_f64(jq_f64_to_f32_bits(a - b)))
         j = j + 1
       end
       i = i + step
@@ -320,4 +321,6 @@ fn j8k_selftest()
   return 0
 end
 
-j8k_selftest()
+if j6_library_mode[0] == 0
+  j8k_selftest()
+end

@@ -1,0 +1,402 @@
+# Native-compatible text reporting for gguf2jtq2.jy.
+# This file is pure Jytron: no libc, Python, or C helper is involved.
+
+pack8 g2_preset[4096]
+pack8 g2_report_line[65536]
+pack8 g2_report_digits[64]
+pack8 g2_report_literals[2048]
+array g2_report_line_pos[1]
+array g2_report_lit_len[64]
+
+# Tensor report metadata.  SQNR values are stored as f64 bits; the old
+# g2_esc_e2_cap f32 slot was only suitable for the previous debug output.
+array g2_t_sqnr[4096]
+array g2_t_wht[4096]
+array g2_t_new_size[4096]
+
+fn g2_report_init()
+  # Every literal occupies a 32-byte slot.  Keeping the table in a pack8
+  # buffer lets the rest of the converter append text without string values.
+  g2_report_lit_len[0] = str_put(g2_report_literals, 0 * 32, "  [")
+  g2_report_lit_len[1] = str_put(g2_report_literals, 1 * 32, "]")
+  g2_report_lit_len[2] = str_put(g2_report_literals, 2 * 32, " ")
+  g2_report_lit_len[3] = str_put(g2_report_literals, 3 * 32, "x")
+  g2_report_lit_len[4] = str_put(g2_report_literals, 4 * 32, " | ")
+  g2_report_lit_len[5] = str_put(g2_report_literals, 5 * 32, " -> ")
+  g2_report_lit_len[6] = str_put(g2_report_literals, 6 * 32, " B (")
+  g2_report_lit_len[7] = str_put(g2_report_literals, 7 * 32, " bpw) | SQNR=")
+  g2_report_lit_len[8] = str_put(g2_report_literals, 8 * 32, " dB")
+  g2_report_lit_len[9] = str_put(g2_report_literals, 9 * 32, " [edge-boost]")
+  g2_report_lit_len[10] = str_put(g2_report_literals, 10 * 32, " [shared]")
+  g2_report_lit_len[11] = str_put(g2_report_literals, 11 * 32, " B (protected router)")
+  g2_report_lit_len[12] = str_put(g2_report_literals, 12 * 32, "JTQ2K")
+  g2_report_lit_len[13] = str_put(g2_report_literals, 13 * 32, "JTQ4K")
+  g2_report_lit_len[14] = str_put(g2_report_literals, 14 * 32, "JTQ8K")
+  g2_report_lit_len[15] = str_put(g2_report_literals, 15 * 32, "JTQ16")
+  g2_report_lit_len[16] = str_put(g2_report_literals, 16 * 32, "W32")
+  g2_report_lit_len[17] = str_put(g2_report_literals, 17 * 32, "RAW")
+  g2_report_lit_len[18] = str_put(g2_report_literals, 18 * 32, "F16 ")
+  g2_report_lit_len[19] = str_put(g2_report_literals, 19 * 32, "RTR ")
+  g2_report_lit_len[20] = str_put(g2_report_literals, 20 * 32, "VQ2D ")
+  g2_report_lit_len[21] = str_put(g2_report_literals, 21 * 32, "JTQ2+")
+  g2_report_lit_len[22] = str_put(g2_report_literals, 22 * 32, "DONE ")
+  g2_report_lit_len[23] = str_put(g2_report_literals, 23 * 32, " | preset=")
+  g2_report_lit_len[24] = str_put(g2_report_literals, 24 * 32, " | threads=")
+  g2_report_lit_len[25] = str_put(g2_report_literals, 25 * 32, " | converted=")
+  g2_report_lit_len[26] = str_put(g2_report_literals, 26 * 32, "/")
+  g2_report_lit_len[27] = str_put(g2_report_literals, 27 * 32, " | protected routers=")
+  g2_report_lit_len[28] = str_put(g2_report_literals, 28 * 32, " shared_jtq8=")
+  g2_report_lit_len[29] = str_put(g2_report_literals, 29 * 32, " norms=")
+  g2_report_lit_len[30] = str_put(g2_report_literals, 30 * 32, " edge_boost=")
+  g2_report_lit_len[31] = str_put(g2_report_literals, 31 * 32, " | payload ")
+  g2_report_lit_len[32] = str_put(g2_report_literals, 32 * 32, " MiB (")
+  g2_report_lit_len[33] = str_put(g2_report_literals, 33 * 32, "% smaller)")
+  g2_report_lit_len[34] = str_put(g2_report_literals, 34 * 32, "JTQ8 ")
+  g2_report_lit_len[35] = str_put(g2_report_literals, 35 * 32, "IQ8 ")
+  return 0
+end
+
+fn g2_report_line_reset()
+  g2_report_line_pos[0] = 0
+  return 0
+end
+
+fn g2_report_line_char(ch)
+  p = g2_report_line_pos[0]
+  u8_write(g2_report_line, p, ch)
+  g2_report_line_pos[0] = p + 1
+  return 0
+end
+
+# Buffer arguments cannot be passed as values in Jytron.  Use a small kind
+# selector and keep every buffer access as a direct pack8 operation.
+fn g2_report_read(kind, off)
+  if kind == 0
+    return u8_read(g2_report_literals, off)
+  elif kind == 1
+    return u8_read(g2_names, off)
+  elif kind == 2
+    return u8_read(g2_preset, off)
+  elif kind == 3
+    return u8_read(g2_in_path, off)
+  else
+    return u8_read(g2_out_path, off)
+  end
+end
+
+fn g2_report_line_bytes(kind, off, len)
+  i = 0
+  while i < len
+    g2_report_line_char(g2_report_read(kind, off + i))
+    i = i + 1
+  end
+  return 0
+end
+
+fn g2_report_lit(id)
+  return g2_report_line_bytes(0, id * 32, g2_report_lit_len[id])
+end
+
+fn g2_report_pad(count)
+  while count > 0
+    g2_report_line_char(32)
+    count = count - 1
+  end
+  return 0
+end
+
+fn g2_report_uint_count(v)
+  if v == 0
+    return 1
+  end
+  n = 0
+  while v > 0
+    n = n + 1
+    v = v / 10
+  end
+  return n
+end
+
+# Store decimal digits least-significant first and return their count.
+fn g2_report_fmt_uint(v)
+  n = 0
+  if v == 0
+    g2_report_digits[0] = 0
+    return 1
+  end
+  while v > 0
+    g2_report_digits[n] = v % 10
+    n = n + 1
+    v = v / 10
+  end
+  return n
+end
+
+fn g2_report_uint(v)
+  n = g2_report_fmt_uint(v)
+  while n > 0
+    n = n - 1
+    g2_report_line_char(48 + g2_report_digits[n])
+  end
+  return 0
+end
+
+fn g2_report_uint_right(v, width)
+  n = g2_report_uint_count(v)
+  g2_report_pad(width - n)
+  return g2_report_uint(v)
+end
+
+fn g2_report_uint_left(v, width)
+  n = g2_report_uint_count(v)
+  g2_report_uint(v)
+  return g2_report_pad(width - n)
+end
+
+# Round an exact binary64 value after multiplication by 10^dec.  Doing the
+# scaling in floating point first can turn a value just below a decimal tie
+# into an exact tie (for example, 2.675 * 100), which is not what printf does.
+# Decompose the binary64 significand instead; the largest intermediate here is
+# below 2^60 for the three precisions used by the converter.
+fn g2_report_round_scaled(v, dec)
+  b = f64_bits(v)
+  eb = (b >> 52) & 0x7FF
+  frac = b & 0x000FFFFFFFFFFFFF
+  if eb == 0
+    mant = frac
+    e = 0 - 1074
+  else
+    mant = frac | 0x0010000000000000
+    e = eb - 1075
+  end
+  p5 = 1
+  i = 0
+  while i < dec
+    p5 = p5 * 5
+    i = i + 1
+  end
+  n = mant * p5
+  sh = e + dec
+  if sh >= 0
+    return n << sh
+  end
+  k = 0 - sh
+  # n < 2^60, so at this point the magnitude is below half an integer.
+  if k >= 61
+    return 0
+  end
+  q = n >> k
+  rem = n & ((1 << k) - 1)
+  hlf = 1 << (k - 1)
+  if rem > hlf
+    return q + 1
+  end
+  if rem == hlf
+    if (q & 1) == 1
+      return q + 1
+    end
+  end
+  return q
+end
+
+fn g2_report_special(neg, nan_flag, width)
+  total = 3
+  if neg == 1
+    total = total + 1
+  end
+  g2_report_pad(width - total)
+  if neg == 1
+    g2_report_line_char(45)
+  end
+  if nan_flag != 0
+    g2_report_line_char(110)
+    g2_report_line_char(97)
+    g2_report_line_char(110)
+  else
+    g2_report_line_char(105)
+    g2_report_line_char(110)
+    g2_report_line_char(102)
+  end
+  return 0
+end
+
+# printf-style fixed-point output for the values used by the converter.
+fn g2_report_fixed(v, dec, width)
+  b = f64_bits(v)
+  neg = (b >> 63) & 1
+  eb = (b >> 52) & 0x7FF
+  frac = b & 0x000FFFFFFFFFFFFF
+  if eb == 0x7FF
+    nan_flag = 0
+    if frac != 0
+      nan_flag = 1
+    end
+    return g2_report_special(neg, nan_flag, width)
+  end
+  if neg == 1
+    v = bits_f64(b & 0x7FFFFFFFFFFFFFFF)
+  end
+  scale = 1
+  i = 0
+  while i < dec
+    scale = scale * 10
+    i = i + 1
+  end
+  scaled = g2_report_round_scaled(v, dec)
+  ip = scaled / scale
+  fp = scaled % scale
+  total = g2_report_uint_count(ip) + dec
+  if dec > 0
+    total = total + 1
+  end
+  if neg == 1
+    total = total + 1
+  end
+  g2_report_pad(width - total)
+  if neg == 1
+    g2_report_line_char(45)
+  end
+  g2_report_uint(ip)
+  if dec > 0
+    g2_report_line_char(46)
+  end
+  place = scale
+  i = 0
+  while i < dec
+    place = place / 10
+    g2_report_line_char(48 + (fp / place) % 10)
+    i = i + 1
+  end
+  return 0
+end
+
+fn g2_report_emit()
+  i = 0
+  while i < g2_report_line_pos[0]
+    putb(u8_read(g2_report_line, i))
+    i = i + 1
+  end
+  putb(10)
+  return 0
+end
+
+# kind: 0=legacy VQ2D, 2/4/8=v6 codec, 16=F16, 24=legacy fast IQ8.
+# protected_router selects native's special router-promotion line.
+fn g2_report_tensor(idx, kind, new_bytes, shared_flag, boosted, protected_router, preset_len)
+  rows = g2_t_d1[idx]
+  cols = g2_t_d0[idx]
+  g2_report_line_reset()
+  g2_report_lit(0)
+  if protected_router != 0
+    g2_report_lit(15)
+    g2_report_lit(2)
+    g2_report_lit(19)
+  elif kind == 0
+    g2_report_lit(20)
+    if boosted != 0
+      g2_report_line_bytes(0, 21 * 32, g2_report_lit_len[21])
+    else
+      g2_report_line_bytes(2, 0, preset_len)
+    end
+    preset_nlen = preset_len
+    if boosted != 0
+      preset_nlen = 5
+    end
+    if preset_nlen < 6
+      g2_report_pad(6 - preset_nlen)
+    end
+  elif kind == 24
+    g2_report_lit(34)
+    g2_report_lit(2)
+    g2_report_lit(35)
+  else
+    if kind == 2
+      g2_report_lit(12)
+    elif kind == 4
+      g2_report_lit(13)
+    elif kind == 8
+      g2_report_lit(14)
+    else
+      g2_report_lit(15)
+    end
+    g2_report_lit(2)
+    if kind == 16
+      g2_report_lit(18)
+    elif g2_t_wht[idx] != 0
+      g2_report_lit(16)
+    else
+      g2_report_lit(17)
+    end
+  end
+  g2_report_lit(1)
+  g2_report_lit(2)
+  nlen = g2_t_nlen[idx]
+  g2_report_line_bytes(1, g2_t_noff[idx], nlen)
+  if nlen < 36
+    g2_report_pad(36 - nlen)
+  end
+  g2_report_lit(2)
+  g2_report_uint_right(rows, 4)
+  g2_report_lit(3)
+  g2_report_uint_left(cols, 5)
+  g2_report_lit(4)
+  g2_report_uint_right(g2_t_obyt[idx], 8)
+  g2_report_lit(5)
+  g2_report_uint_right(new_bytes, 8)
+  if protected_router != 0
+    g2_report_lit(11)
+    return g2_report_emit()
+  end
+  g2_report_lit(6)
+  if kind == 16
+    g2_report_fixed(16.0, 3, 0)
+  else
+    bpw = float(new_bytes) * 8.0 / (float(rows) * float(cols))
+    g2_report_fixed(bpw, 3, 0)
+  end
+  g2_report_lit(7)
+  g2_report_fixed(bits_f64(g2_t_sqnr[idx]), 2, 5)
+  g2_report_lit(8)
+  if boosted != 0
+    g2_report_lit(9)
+  elif shared_flag != 0
+    g2_report_lit(10)
+  end
+  return g2_report_emit()
+end
+
+fn g2_report_final(in_len, out_len, preset_len, threads, converted, tensor_count, prot_routers, prot_shared, prot_norms, edge_upgraded, tot_orig, tot_new)
+  g2_report_line_reset()
+  g2_report_lit(22)
+  g2_report_line_bytes(3, 0, in_len)
+  g2_report_lit(5)
+  g2_report_line_bytes(4, 0, out_len)
+  g2_report_lit(23)
+  g2_report_line_bytes(2, 0, preset_len)
+  g2_report_lit(24)
+  g2_report_uint(threads)
+  g2_report_lit(25)
+  g2_report_uint(converted)
+  g2_report_lit(26)
+  g2_report_uint(tensor_count)
+  g2_report_lit(27)
+  g2_report_uint(prot_routers)
+  g2_report_lit(28)
+  g2_report_uint(prot_shared)
+  g2_report_lit(29)
+  g2_report_uint(prot_norms)
+  g2_report_lit(30)
+  g2_report_uint(edge_upgraded)
+  g2_report_lit(31)
+  g2_report_fixed(float(tot_orig) / 1048576.0, 2, 0)
+  g2_report_lit(5)
+  g2_report_fixed(float(tot_new) / 1048576.0, 2, 0)
+  g2_report_lit(32)
+  pct = 0.0
+  if tot_orig > 0
+    pct = (1.0 - float(tot_new) / float(tot_orig)) * 100.0
+  end
+  g2_report_fixed(pct, 1, 0)
+  g2_report_lit(33)
+  return g2_report_emit()
+end

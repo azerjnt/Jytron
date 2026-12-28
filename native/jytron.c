@@ -3416,6 +3416,7 @@ static void vm_exec_tr_op(VM *vm, const Instr *ins) {
         ArrayBuf *ga = vm_req_arr(vm, ins->names[0], ARR_F32, "silu_mul");
         ArrayBuf *ua = vm_req_arr(vm, ins->names[1], ARR_F32, "silu_mul");
         int64_t n = vals[0];
+        if (n < 0 || n > ga->len || n > ua->len) die(2, "silu_mul: out of bounds");
         float *g = ga->data; const float *u = ua->data;
         for (int64_t i = 0; i < n; i++) {
             double gv = (double)g[i];
@@ -3426,6 +3427,7 @@ static void vm_exec_tr_op(VM *vm, const Instr *ins) {
         ArrayBuf *xa = vm_req_arr(vm, ins->names[0], ARR_F32, "softmax");
         ArrayBuf *oa = vm_req_arr(vm, ins->names[1], ARR_F32, "softmax");
         int64_t n = vals[0];
+        if (n < 0 || n > xa->len || n > oa->len) die(2, "softmax: out of bounds");
         const float *x = xa->data; float *o = oa->data;
         float mx = x[0];
         for (int64_t i = 1; i < n; i++) if (x[i] > mx) mx = x[i];
@@ -3444,6 +3446,7 @@ static void vm_exec_tr_op(VM *vm, const Instr *ins) {
         ArrayBuf *aa = vm_req_arr(vm, ins->names[0], ARR_F32, "add_f");
         ArrayBuf *ba = vm_req_arr(vm, ins->names[1], ARR_F32, "add_f");
         int64_t n = vals[0];
+        if (n < 0 || n > aa->len || n > ba->len) die(2, "add_f: out of bounds");
         float *a = aa->data; const float *b = ba->data;
         for (int64_t i = 0; i < n; i++) a[i] = a[i] + b[i];
     } else if (strcmp(op, "topk_f") == 0) {

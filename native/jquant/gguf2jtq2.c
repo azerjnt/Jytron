@@ -1230,6 +1230,15 @@ int main(int argc, char **argv) {
         use_jtq16 = 1;
     } else if (strcmp(preset_name, "j2-tans") == 0) {
         jtq_pname = "j2";
+    } else if (strcmp(preset_name, "j1.5") == 0 || strcmp(preset_name, "j1.7") == 0 ||
+               strcmp(preset_name, "j2.5") == 0 || strcmp(preset_name, "j3") == 0 ||
+               strcmp(preset_name, "j3.5") == 0 || strcmp(preset_name, "j4") == 0 ||
+               strcmp(preset_name, "j5") == 0 || strcmp(preset_name, "j6") == 0 ||
+               strcmp(preset_name, "j8") == 0 || strcmp(preset_name, "j16") == 0) {
+        /* Explicit tANS quality presets; jtq_get_preset handles these names. */
+    } else {
+        fprintf(stderr, "unsupported preset: %s\n", preset_name);
+        return 1;
     }
     if (esc_override >= 0.0) vq_esc = esc_override;
     JTQ2Preset preset = jtq_get_preset(jtq_pname);

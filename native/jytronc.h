@@ -2422,7 +2422,16 @@ static inline void jc_emit_tr_op(JcCtx *c, const Instr *ins) {
         int ia = jc_find_arr(c, ins->names[0]);
         int ib = jc_find_arr(c, ins->names[1]);
         if (ia < 0 || ib < 0) { jc_fail(c, "%s: unknown buffer", op); return; }
-        jc_pop_as_i64(c, 2);
+        jc_pop_as_i64(c, 2); /* n */
+        /* The elementwise kernels use n as an element count.  Reject negative
+           counts and counts beyond either input/output buffer before entering
+           the native loop; otherwise a malformed program can access memory
+           outside the statically allocated arena arrays. */
+        ja_e(a, ja_cmp_i(2, 0)); ja_bcond(a, JA_LT, "jc_oob");
+        ja_load_u64(a, 10, (uint64_t)c->arrs[ia].len);
+        ja_e(a, ja_cmp_r(2, 10)); ja_bcond(a, JA_HI, "jc_oob");
+        ja_load_u64(a, 10, (uint64_t)c->arrs[ib].len);
+        ja_e(a, ja_cmp_r(2, 10)); ja_bcond(a, JA_HI, "jc_oob");
         jc_arr_base(a, 0, c->arrs[ia].off);
         jc_arr_base(a, 1, c->arrs[ib].off);
         if (strcmp(op, "silu_mul") == 0) ja_bl(a, "jc_silu_mul");

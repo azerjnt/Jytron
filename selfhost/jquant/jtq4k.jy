@@ -8,15 +8,16 @@
 #   [2..17]  qs[16]:  lo4 = w[0..15] + 8, hi4 = w[16..31] + 8 (signed [-8..+7])
 
 include "vq2d.jy"
+include "jtq_v6_common.jy"
 
-array j4k_w[1024]
-array j4k_x[1024]
-array j4k_dq[1024]
+# One maximum-width converter row: 28672 / 32 blocks * 18 B.
+array j4k_w[28672]
+array j4k_x[28672]
+array j4k_dq[28672]
 array j4k_tmp[32]
-array j4k_qx[1024]
+array j4k_qx[28672]
 array j4k_xd[32]
-# Up to 16 rows x 1024 cols = 512 blocks * 18 B = 9216 B
-array j4k_blob[9216]
+array j4k_blob[16128]
 
 fn j4k_wht_sign(idx)
   h = ((idx & 255) * 2654435761) & 4294967295
@@ -37,8 +38,8 @@ fn j4k_fwht32_tmp()
       while j < ln
         a = bits_f64(j4k_tmp[i + j])
         b = bits_f64(j4k_tmp[i + j + ln])
-        j4k_tmp[i + j] = f64_bits(a + b)
-        j4k_tmp[i + j + ln] = f64_bits(a - b)
+        j4k_tmp[i + j] = f64_bits(jq_f32_bits_to_f64(jq_f64_to_f32_bits(a + b)))
+        j4k_tmp[i + j + ln] = f64_bits(jq_f32_bits_to_f64(jq_f64_to_f32_bits(a - b)))
         j = j + 1
       end
       i = i + step
@@ -143,7 +144,7 @@ fn j4k_encode_row(cols, rboff, use_wht)
       best_err = 100000000000000000000.0
       m = 0
       while m < 5
-        fac = j4k_f32_rt(1.0 - 0.04 * float(m))
+        fac = j4k_f32_rt(1.0 - j4k_f32_rt(0.04 * float(m)))
         df = jq_f64_to_f16(j4k_f32_rt(j4k_f32_rt(am * fac) / 7.0))
         d = jq_f16_to_f64(df)
         if d > 0.0
@@ -359,4 +360,6 @@ fn j4k_selftest()
   return 0
 end
 
-j4k_selftest()
+if j6_library_mode[0] == 0
+  j4k_selftest()
+end
