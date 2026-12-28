@@ -47,7 +47,7 @@
 #include "sha256.h"
 #include "sha256_x86.h"
 
-#define JYTRON_VERSION "2.7.0"
+#define JYTRON_VERSION "2.7.1"
 
 static int g_prog_argc = 0;
 static int g_cpu_spin_budget = 64;
@@ -194,8 +194,9 @@ static float jy_f16_to_f32(uint16_t h) {
 
 /* Exact JTQ2 v3 (VQ2D-K16) zero-copy mmap matvec / batched GEMM helper (VM reference).
  * Matches ARM64 TBL1 + SDOT.4s + fcvtns (round-half-to-even) bit-for-bit in integer dot! */
-static int jy_jtq2_vq2d_gemm(const uint8_t *base, int64_t avail, int64_t rows, int64_t cols,
-                             int64_t m_tok, const float *xp, float *outp, int allow_legacy_skip) {
+static int jy_jtq2_vq2d_gemm_range(const uint8_t *base, int64_t avail, int64_t first_row, int64_t rows,
+                                   int64_t cols, int64_t m_tok, const float *xp, float *outp,
+                                   int allow_legacy_skip) {
     if (avail < 0x48) return -1;
     uint32_t j_rows, j_cols, j_rpad, j_cpad, j_flags, j_nesc;
     uint64_t j_bbytes;
@@ -207,7 +208,9 @@ static int jy_jtq2_vq2d_gemm(const uint8_t *base, int64_t avail, int64_t rows, i
     memcpy(&j_nesc, base + 0x1C, 4);
     memcpy(&j_bbytes, base + 0x20, 8);
     if (!(j_flags & 8u)) return allow_legacy_skip ? 0 : -1;
-    if ((int64_t)j_rows < rows || (int64_t)j_cols != cols || j_cpad == 0 || (j_cpad & 255u) != 0 || j_cpad < j_cols) return -1;
+    if (first_row < 0 || rows < 0 || first_row > (int64_t)j_rows ||
+        rows > (int64_t)j_rows - first_row || (int64_t)j_cols != cols ||
+        j_cpad == 0 || (j_cpad & 255u) != 0 || j_cpad < j_cols) return -1;
     if (j_rpad < j_rows || (j_rpad & 3u) != 0) return -1;
     if (j_bbytes > (uint64_t)(avail - 0x48)) return -1;
     int sub16 = (j_flags & 32u) ? 1 : 0;
@@ -262,7 +265,8 @@ static int jy_jtq2_vq2d_gemm(const uint8_t *base, int64_t avail, int64_t rows, i
             }
         }
     }
-    for (int64_t r = 0; r < rows; r++) {
+    for (int64_t ri = 0; ri < rows; ri++) {
+        int64_t r = first_row + ri;
         const uint8_t *rp = blks + (size_t)r * row_bytes;
         uint32_t es = 0, ee = 0;
         if (has_esc) {
@@ -322,11 +326,16 @@ static int jy_jtq2_vq2d_gemm(const uint8_t *base, int64_t avail, int64_t rows, i
                     if (col_i < j_cols) total += jy_f16_to_f32(d16) * xm[col_i];
                 }
             }
-            outp[m * rows + r] = total;
+            outp[m * rows + ri] = total;
         }
     }
     free(ae); free(ao); free(xsc);
     return 1;
+}
+
+static int jy_jtq2_vq2d_gemm(const uint8_t *base, int64_t avail, int64_t rows, int64_t cols,
+                             int64_t m_tok, const float *xp, float *outp, int allow_legacy_skip) {
+    return jy_jtq2_vq2d_gemm_range(base, avail, 0, rows, cols, m_tok, xp, outp, allow_legacy_skip);
 }
 
 static int jy_ttype_info(int ttype, int *blk_n, int *blk_b) {
@@ -984,6 +993,7 @@ static const TrSpec TR_EXPRS[] = {
     {"q5_k_matvec_mmap", 0, 3, 4},
     {"iq3_xxs_matvec_mmap", 0, 3, 4},
     {"jtq2_matvec_mmap", 0, 3, 4},
+    {"jtq2_matvec_range_mmap", 0, 3, 5},
     {"mm_alloc_rw",      0, 1, 1},
     {"mm_free",          0, 1, 0},
     {"mm_u8_read",       0, 1, 1},
@@ -4905,17 +4915,21 @@ static void vm_run_from(VM *vm, size_t start_pc) {
                         outp[r] = acc;
                     }
                     vm_push(vm, val_int(rows));
-                } else if (strcmp(op, "jtq2_matvec_mmap") == 0) {
-                    ArrayBuf *outa = vm_req_arr(vm, ins->names[0], ARR_F32, "jtq2_matvec_mmap");
-                    ArrayBuf *ma = vm_req_arr(vm, ins->names[1], ARR_I64, "jtq2_matvec_mmap");
-                    ArrayBuf *xa = vm_req_arr(vm, ins->names[2], ARR_F32, "jtq2_matvec_mmap");
-                    int64_t aoff = vals[0], rows = vals[1], cols = vals[2];
-                    (void)vals[3];
+                } else if (strcmp(op, "jtq2_matvec_mmap") == 0 || strcmp(op, "jtq2_matvec_range_mmap") == 0) {
+                    int is_range = (strcmp(op, "jtq2_matvec_range_mmap") == 0);
+                    ArrayBuf *outa = vm_req_arr(vm, ins->names[0], ARR_F32, op);
+                    ArrayBuf *ma = vm_req_arr(vm, ins->names[1], ARR_I64, op);
+                    ArrayBuf *xa = vm_req_arr(vm, ins->names[2], ARR_F32, op);
+                    int64_t aoff = vals[0];
+                    int64_t first_row = is_range ? vals[1] : 0;
+                    int64_t rows = is_range ? vals[2] : vals[1];
+                    int64_t cols = is_range ? vals[3] : vals[2];
+                    (void)(is_range ? vals[4] : vals[3]);
                     if (ma->len < 3) die(2, "jtq2_matvec_mmap: bad meta");
                     int64_t sz = ((int64_t *)ma->data)[1];
                     int64_t addr = ((int64_t *)ma->data)[2];
-                    if (rows < 0 || cols <= 0 || aoff < 0 || rows > outa->len || cols > xa->len ||
-                        addr == 0 || aoff + 0x48 > sz) {
+                    if (first_row < 0 || rows < 0 || cols <= 0 || aoff < 0 || rows > outa->len || cols > xa->len ||
+                        addr == 0 || aoff + 0x28 > sz) {
                         die(2, "jtq2_matvec_mmap: out of bounds");
                     }
                     const uint8_t *base = (const uint8_t *)(uintptr_t)addr + aoff;
@@ -4927,9 +4941,13 @@ static void vm_run_from(VM *vm, size_t start_pc) {
                     memcpy(&j_cpad, base + 0x0C, 4);
                     memcpy(&j_flags, base + 0x10, 4);
                     memcpy(&j_bbytes, base + 0x20, 8);
+                    int64_t end_row = first_row + rows;
+                    if (first_row > (int64_t)j_rows || rows > (int64_t)j_rows - first_row || (int64_t)j_cols != cols) {
+                        die(2, "jtq2_matvec_mmap: shape mismatch");
+                    }
                     if (j_flags & 8u) {
-                        if (jy_jtq2_vq2d_gemm(base, sz - aoff, rows, cols, 1,
-                                              (const float *)xa->data, (float *)outa->data, 0) != 1) {
+                        if (jy_jtq2_vq2d_gemm_range(base, sz - aoff, first_row, rows, cols, 1,
+                                                    (const float *)xa->data, (float *)outa->data, 0) != 1) {
                             die(2, "jtq2_matvec_mmap: bad vq2d tensor");
                         }
                         vm_push(vm, val_int(rows));
@@ -4937,14 +4955,14 @@ static void vm_run_from(VM *vm, size_t start_pc) {
                         /* Fast zero-entropy JTQ4 (VQ4, 18 B/32 weights = 4.500 bpw) */
                         uint32_t nb = j_cpad / 32u;
                         size_t row_b = (size_t)nb * 18u;
-                        if ((int64_t)j_rows < rows || (int64_t)j_cols != cols ||
-                            aoff + 0x28 + (int64_t)rows * (int64_t)row_b > sz) {
+                        if (aoff + 0x28 + end_row * (int64_t)row_b > sz) {
                             die(2, "jtq2_matvec_mmap: bad vq4 tensor");
                         }
                         const float *xp = (const float *)xa->data;
                         float *outp = (float *)outa->data;
                         const uint8_t *bp0 = base + 0x28;
-                        for (int64_t r = 0; r < rows; r++) {
+                        for (int64_t ri = 0; ri < rows; ri++) {
+                            int64_t r = first_row + ri;
                             const uint8_t *rp = bp0 + (size_t)r * row_b;
                             float acc = 0.0f;
                             for (uint32_t b = 0; b < nb; b++) {
@@ -4962,21 +4980,21 @@ static void vm_run_from(VM *vm, size_t start_pc) {
                                 }
                                 acc += d * s;
                             }
-                            outp[r] = acc;
+                            outp[ri] = acc;
                         }
                         vm_push(vm, val_int(rows));
                     } else if (j_flags & 128u) {
                         /* Fast zero-entropy JTQ8 (IQ8, 34 B/32 weights = 8.500 bpw) */
                         uint32_t nb = j_cpad / 32u;
                         size_t row_b = (size_t)nb * 34u;
-                        if ((int64_t)j_rows < rows || (int64_t)j_cols != cols ||
-                            aoff + 0x28 + (int64_t)rows * (int64_t)row_b > sz) {
+                        if (aoff + 0x28 + end_row * (int64_t)row_b > sz) {
                             die(2, "jtq2_matvec_mmap: bad iq8 tensor");
                         }
                         const float *xp = (const float *)xa->data;
                         float *outp = (float *)outa->data;
                         const uint8_t *bp0 = base + 0x28;
-                        for (int64_t r = 0; r < rows; r++) {
+                        for (int64_t ri = 0; ri < rows; ri++) {
+                            int64_t r = first_row + ri;
                             const uint8_t *rp = bp0 + (size_t)r * row_b;
                             float acc = 0.0f;
                             for (uint32_t b = 0; b < nb; b++) {
@@ -4991,7 +5009,7 @@ static void vm_run_from(VM *vm, size_t start_pc) {
                                 }
                                 acc += d * s;
                             }
-                            outp[r] = acc;
+                            outp[ri] = acc;
                         }
                         vm_push(vm, val_int(rows));
                     } else {
@@ -5043,7 +5061,10 @@ static void vm_run_from(VM *vm, size_t start_pc) {
                         j_xi8[jc] = (int8_t)jq;
                     }
                     uint32_t j_np = j_cpad / 2u;
-                    for (uint32_t jti = 0; jti < j_nt; jti++) {
+                    uint32_t j_ti0 = (uint32_t)(first_row / 4);
+                    uint32_t j_tie = (uint32_t)((end_row + 3) / 4);
+                    if (j_tie > j_nt) j_tie = j_nt;
+                    for (uint32_t jti = j_ti0; jti < j_tie; jti++) {
                         const uint8_t *jtp = j_blob + j_toff[jti];
                         const uint8_t *jte = j_blob + j_toff[jti + 1u];
                         uint16_t js[4], jrs[4], jnpe, jnfe;
@@ -5129,8 +5150,8 @@ static void vm_run_from(VM *vm, size_t start_pc) {
                         }
                         for (int jl = 0; jl < 4; jl++) {
                             int64_t jr = (int64_t)jti * 4 + jl;
-                            if (jr < rows) {
-                                outp[jr] = (float)jacc[jl] * (jy_f16_to_f32(jrs[jl]) * j_xs) + je[jl];
+                            if (jr >= first_row && jr < end_row) {
+                                outp[jr - first_row] = (float)jacc[jl] * (jy_f16_to_f32(jrs[jl]) * j_xs) + je[jl];
                             }
                         }
                     }

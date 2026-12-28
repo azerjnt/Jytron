@@ -9943,6 +9943,115 @@ fn parse_atom()
         emit_push_i64(4)
         return 0
       end
+      if str_eq(pool, off, ln, "jtq2_matvec_range_mmap") == 1
+        ot = expect_id()
+        expect_sym1(',')
+        mt = expect_id()
+        expect_sym1(',')
+        xt = expect_id()
+        expect_sym1(',')
+        parse_cond()
+        expect_sym1(',')
+        parse_cond()
+        expect_sym1(',')
+        parse_cond()
+        expect_sym1(',')
+        parse_cond()
+        expect_sym1(',')
+        parse_cond()
+        expect_sym1(')')
+        io = find_arr(tok_off[ot], tok_len[ot])
+        im = find_arr(tok_off[mt], tok_len[mt])
+        ix = find_arr(tok_off[xt], tok_len[xt])
+        if io < 0
+          fail(957)
+          return 0
+        end
+        if im < 0
+          fail(957)
+          return 0
+        end
+        if ix < 0
+          fail(957)
+          return 0
+        end
+        if arr_kind[io] != 3
+          fail(957)
+          return 0
+        end
+        if arr_kind[im] != 0
+          fail(957)
+          return 0
+        end
+        if arr_kind[ix] != 3
+          fail(957)
+          return 0
+        end
+        st[78] = 1
+        emit_pop_as_i64(7)
+        emit_pop_as_i64(5)
+        emit_pop_as_i64(4)
+        emit_pop_as_i64(15)
+        emit_pop_as_i64(9)
+        # Non-zero first_row in selfhost stage1 awaits full VQ2D row-base sync; fail closed if != 0
+        emit_cbnz(15, st[28])
+        emit(ja_cmp_i(4, 0))
+        emit_bcond(11, st[28])
+        emit(ja_cmp_i(5, 0))
+        emit_bcond(13, st[28])
+        emit(ja_cmp_i(9, 0))
+        emit_bcond(11, st[28])
+        emit_load_u64(10, arr_elem[io])
+        emit(ja_cmp_r(4, 10))
+        emit_bcond(12, st[28])
+        emit_load_u64(10, arr_elem[ix])
+        emit(ja_cmp_r(5, 10))
+        emit_bcond(12, st[28])
+        emit_arr_base(10, arr_aoff[im])
+        emit(ja_ldr_o(11, 10, 8))
+        emit(ja_ldr_o(12, 10, 16))
+        emit_cbz(12, st[28])
+        emit(ja_cmp_r(9, 11))
+        emit_bcond(12, st[28])
+        emit(ja_sub_r(11, 11, 9))
+        emit_load_u64(13, 0x48)
+        emit(ja_cmp_r(13, 11))
+        emit_bcond(12, st[28])
+        emit(ja_add_r(1, 12, 9))
+        emit(ja_ldr_w_o(14, 1, 0x00))
+        emit(ja_cmp_r(4, 14))
+        emit_bcond(12, st[28])
+        emit(ja_ldr_w_o(14, 1, 0x04))
+        emit(ja_cmp_r(5, 14))
+        emit_bcond(1, st[28])
+        emit(ja_ldr_w_o(14, 1, 0x08))
+        emit(ja_ldr_w_o(15, 1, 0x0C))
+        emit(ja_ldr_w_o(16, 1, 0x10))
+        emit(ja_ldr_o(6, 1, 0x20))
+        emit_load_u64(17, 32768)
+        emit(ja_cmp_r(15, 17))
+        emit_bcond(12, st[28])
+        emit(ja_lsr_i(17, 16, 3))
+        emit(ja_and_1(17, 17))
+        emit_cbz(17, st[28])
+        emit_cbz(15, st[28])
+        emit(ja_and_ff(17, 15))
+        emit_cbnz(17, st[28])
+        emit(ja_cmp_r(15, 5))
+        emit_bcond(11, st[28])
+        emit(ja_cmp_r(14, 4))
+        emit_bcond(11, st[28])
+        emit(ja_sub_r(17, 11, 13))
+        emit(ja_cmp_r(6, 17))
+        emit_bcond(8, st[28])
+        emit_arr_base(0, arr_aoff[io])
+        emit_arr_base(2, arr_aoff[ix])
+        emit(ja_movz(3, 0, 0))
+        emit(ja_movz(8, 31, 0))
+        emit_bl(st[79])
+        emit_push_i64(4)
+        return 0
+      end
       if str_eq(pool, off, ln, "mm_alloc_rw") == 1
         mt = expect_id()
         expect_sym1(',')
