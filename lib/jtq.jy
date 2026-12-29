@@ -18,6 +18,17 @@ f32 jtq_quality[8]
 f32 jtq_mv_x[28672]
 f32 jtq_mv_out[32768]
 f32 jtq_row_out[28672]
+# One-element scratch used by the direct row dot.  Keeping the FP32 rounding
+# step here is important: it is the same rounding as jtq_rec/jtq_row_out in
+# the reference decode-then-dot path.
+f32 jtq_fast_rec[1]
+
+# FP16 decode cache for the direct row path.  The array is zero-initialized
+# by both the VM and AOT loader.  A zero entry means "not cached yet" except
+# for the two FP16 zero encodings, which are handled explicitly in the loop.
+# Values are stored through FP32 so a cache hit has exactly the same rounding
+# as the reference jtq_rec[] decode.
+f32 jtq_f16_lut[65536]
 
 fn jtq_profile_ok(p)
   if p == 2
@@ -970,9 +981,53 @@ fn jtq_decode_row_fd(fd, base_off, row, cols)
   return 0
 end
 
-# Compute a contiguous range of rows.  first_row is relative to the tensor,
-# while rows is the number of output rows (it need not equal tensor rows).
-fn jtq_matvec_range_fd(fd, base_off, first_row, rows, cols)
+# Read the offset entries needed by a range in bounded chunks.  The existing
+# row-offset array is scratch during inference; conversion code reloads it
+# before writing.  This avoids two small file reads for every row while keeping
+# the on-disk format and offset semantics unchanged.
+fn jtq_read_range_offsets(fd, base_off, first_row, rows)
+  if first_row < 0
+    return 0 - 1
+  end
+  if rows < 0
+    return 0 - 2
+  end
+  if first_row > 999999
+    return 0 - 3
+  end
+  if rows > 999999 - first_row
+    return 0 - 4
+  end
+  done = 0
+  while done <= rows
+    count = rows + 1 - done
+    if count > 8192
+      count = 8192
+    end
+    bytes = count * 8
+    got = file_read_at(jtq_buf, fd, base_off + 40 + (first_row + done) * 8, bytes)
+    if got != bytes
+      return 0 - 1
+    end
+    i = 0
+    while i < count
+      jtq_row_offsets[first_row + done + i] = jtq_r64(i * 8)
+      i = i + 1
+    end
+    done = done + count
+  end
+  return 0
+end
+
+# Compute a contiguous range directly from JTQ blocks.  A valid row at the
+# public matvec width limit occupies at most 57,568 bytes (112 FP16 blocks),
+# so the complete row can be read into the existing 65,536-byte scratch once.
+# The reference path decodes into FP32 arrays and then dots; this path keeps
+# the same FP32 value rounding and left-to-right FP64 accumulation.  FP16
+# values use a lazy direct-addressed FP32 cache, avoiding a conversion function
+# call for every weight after its first occurrence.  Larger malformed row
+# spans are rejected instead of overflowing the scratch buffer.
+fn jtq_matvec_range_fast_fd(fd, base_off, first_row, rows, cols)
   if rows < 1
     return 0 - 40
   end
@@ -1001,20 +1056,120 @@ fn jtq_matvec_range_fd(fd, base_off, first_row, rows, cols)
   if rows > jtq_meta[1] - first_row
     return 0 - 44
   end
+  rc = jtq_read_range_offsets(fd, base_off, first_row, rows)
+  if rc != 0
+    return rc
+  end
+  p = jtq_meta[0]
+  payload_end = jtq_meta[4] + jtq_meta[5]
   r = 0
   while r < rows
-    rc = jtq_decode_row_fd(fd, base_off, first_row + r, cols)
-    if rc != 0
-      return rc
+    row = first_row + r
+    start = jtq_row_offsets[row]
+    finish = jtq_row_offsets[row + 1]
+    if start < 0
+      return start
     end
+    if finish < 0
+      return finish
+    end
+    if start < jtq_meta[4]
+      return 0 - 33
+    end
+    if finish <= start
+      return 0 - 34
+    end
+    if finish > payload_end
+      return 0 - 34
+    end
+    row_bytes = finish - start
+    if row_bytes > 65536
+      return 0 - 45
+    end
+    got = file_read_at(jtq_buf, fd, base_off + start, row_bytes)
+    if got != row_bytes
+      return 0 - 2
+    end
+    off = 0
+    done = 0
     acc = 0.0
-    i = 0
-    while i < cols
-      acc = acc + jtq_row_out[i] * jtq_mv_x[i]
-      i = i + 1
+    while off < row_bytes
+      if off + 2 > row_bytes
+        return 0 - 1
+      end
+      mode = jtq_r16(off)
+      if mode == 1
+        n = 514
+      else
+        if mode != 0
+          return 0 - 36
+        end
+        n = jtq_block_bytes(p, mode)
+        if n < 0
+          return n
+        end
+      end
+      if off + n > row_bytes
+        return 0 - 35
+      end
+      if done + 256 > cols
+        return 0 - 37
+      end
+      if mode == 1
+        i = 0
+        while i < 256
+          # Inline the half-word read: a function call here dominated the
+          # original interpreter loop.  FP16 nonzero values are never FP32
+          # zero, so zero is a safe lazy-cache sentinel.
+          h = u8_read(jtq_buf, off + 2 + i * 2) | (u8_read(jtq_buf, off + 3 + i * 2) << 8)
+          v = jtq_f16_lut[h]
+          if v == 0.0
+            if h == 32768
+              # Preserve negative zero; positive zero is already the array's
+              # zero-initialized value.
+              v = bits_f64(0x8000000000000000)
+            elif h != 0
+              # Store and reload through FP32, exactly like jtq_rec[] in the
+              # reference decoder, before doing the FP64 multiply.
+              jtq_f16_lut[h] = jtq_f16_to_f64(h)
+              v = jtq_f16_lut[h]
+            end
+          end
+          acc = acc + v * jtq_mv_x[done + i]
+          i = i + 1
+        end
+      else
+        mn = jtq_f16_to_f64(jtq_r16(off + 2))
+        scale = jtq_f16_to_f64(jtq_r16(off + 4))
+        i = 0
+        while i < 256
+          q = 0
+          if p == 2
+            q = (u8_read(jtq_buf, off + 6 + i / 4) >> ((i & 3) * 2)) & 3
+          elif p == 4
+            q = (u8_read(jtq_buf, off + 6 + i / 2) >> ((i & 1) * 4)) & 15
+          elif p == 8
+            q = u8_read(jtq_buf, off + 6 + i)
+          else
+            return 0 - 36
+          end
+          jtq_fast_rec[0] = mn + float(q) * scale
+          acc = acc + jtq_fast_rec[0] * jtq_mv_x[done + i]
+          i = i + 1
+        end
+      end
+      off = off + n
+      done = done + 256
+    end
+    if done != cols
+      return 0 - 38
     end
     jtq_mv_out[r] = acc
     r = r + 1
   end
   return rows
+end
+# Compute a contiguous range of rows through the optimized direct path.
+fn jtq_matvec_range_fd(fd, base_off, first_row, rows, cols)
+  return jtq_matvec_range_fast_fd(fd, base_off, first_row, rows, cols)
 end
