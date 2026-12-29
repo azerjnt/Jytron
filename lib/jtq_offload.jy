@@ -1,0 +1,1288 @@
+# lib/jtq.jy — Jytron-native JTQ block codec (format JTQ1)
+# Pure Jytron; no C, Python, libc or external quantizer is used.
+#
+# A tensor contains a 40-byte header, (rows+1) u64 row offsets and a payload
+# of independent 256-value blocks.  Quantized blocks use an asymmetric
+# min/scale representation.  A block whose relative error exceeds its profile
+# threshold is stored as FP16 instead of silently losing outlier information.
+# JTQ16 always uses the FP16 block representation.
+
+include "jtq_policy.jy"
+
+pack8 jtq_buf[65536]
+f32 jtq_vals[256]
+f32 jtq_rec[256]
+array jtq_meta[16]
+array jtq_row_offsets[1000000]
+f32 jtq_quality[8]
+f32 jtq_mv_x[28672]
+f32 jtq_mv_out[32768]
+f32 jtq_row_out[28672]
+# One-element scratch used by the direct row dot.  Keeping the FP32 rounding
+# step here is important: it is the same rounding as jtq_rec/jtq_row_out in
+# the reference decode-then-dot path.
+f32 jtq_fast_rec[1]
+
+# FP16 decode cache for the direct row path.  The array is zero-initialized
+# by both the VM and AOT loader.  A zero entry means "not cached yet" except
+# for the two FP16 zero encodings, which are handled explicitly in the loop.
+# Values are stored through FP32 so a cache hit has exactly the same rounding
+# as the reference jtq_rec[] decode.
+f32 jtq_f16_lut[65536]
+
+fn jtq_profile_ok(p)
+  if p == 2
+    return 1
+  end
+  if p == 4
+    return 1
+  end
+  if p == 8
+    return 1
+  end
+  if p == 16
+    return 1
+  end
+  return 0
+end
+
+# New, non-legacy GGML type assignments.  They deliberately do not reuse the
+# old type-100 VQ2D/tANS representation.
+fn jtq_ggml_type(p)
+  if p == 2
+    return 101
+  end
+  if p == 4
+    return 102
+  end
+  if p == 8
+    return 103
+  end
+  if p == 16
+    return 104
+  end
+  return 0 - 1
+end
+
+fn jtq_profile_from_type(t)
+  if t == 101
+    return 2
+  end
+  if t == 102
+    return 4
+  end
+  if t == 103
+    return 8
+  end
+  if t == 104
+    return 16
+  end
+  return 0 - 1
+end
+
+fn jtq_quant_bytes(p)
+  if p == 2
+    return 64
+  end
+  if p == 4
+    return 128
+  end
+  if p == 8
+    return 256
+  end
+  return 0
+end
+
+# mode 0 = quantized min/scale payload; mode 1 = 256 FP16 values.
+fn jtq_block_bytes(p, mode)
+  if mode == 1
+    return 514
+  end
+  if mode != 0
+    return 0 - 1
+  end
+  if p == 16
+    return 0 - 1
+  end
+  if jtq_profile_ok(p) == 0
+    return 0 - 1
+  end
+  return 6 + jtq_quant_bytes(p)
+end
+
+fn jtq_tensor_header_bytes(rows)
+  if rows < 1
+    return 0 - 1
+  end
+  return 40 + (rows + 1) * 8
+end
+
+fn jtq_r16(off)
+  return u8_read(jtq_buf, off) | (u8_read(jtq_buf, off + 1) << 8)
+end
+
+fn jtq_r32(off)
+  return u8_read(jtq_buf, off) | (u8_read(jtq_buf, off + 1) << 8) | (u8_read(jtq_buf, off + 2) << 16) | (u8_read(jtq_buf, off + 3) << 24)
+end
+
+fn jtq_r64(off)
+  return jtq_r32(off) | (jtq_r32(off + 4) << 32)
+end
+
+fn jtq_w16(off, v)
+  u8_write(jtq_buf, off, v & 255)
+  u8_write(jtq_buf, off + 1, (v >> 8) & 255)
+  return 0
+end
+
+fn jtq_w32(off, v)
+  u8_write(jtq_buf, off, v & 255)
+  u8_write(jtq_buf, off + 1, (v >> 8) & 255)
+  u8_write(jtq_buf, off + 2, (v >> 16) & 255)
+  u8_write(jtq_buf, off + 3, (v >> 24) & 255)
+  return 0
+end
+
+fn jtq_w64(off, v)
+  jtq_w32(off, v & 0xFFFFFFFF)
+  jtq_w32(off + 4, v >> 32)
+  return 0
+end
+
+fn jtq_pow2(exp)
+  if exp >= 0
+    v = 1.0
+    i = 0
+    while i < exp
+      v = v * 2.0
+      i = i + 1
+    end
+    return v
+  end
+  v = 1.0
+  i = 0
+  n = 0 - exp
+  while i < n
+    v = v * 0.5
+    i = i + 1
+  end
+  return v
+end
+
+fn jtq_f16_to_f64(h)
+  u = h & 0xFFFF
+  sign = (u >> 15) & 1
+  exp = (u >> 10) & 31
+  frac = u & 1023
+  if exp == 0
+    if frac == 0
+      if sign == 1
+        return bits_f64(0x8000000000000000)
+      end
+      return 0.0
+    end
+    v = float(frac) * jtq_pow2(0 - 24)
+    if sign == 1
+      return 0.0 - v
+    end
+    return v
+  end
+  if exp == 31
+    if frac != 0
+      return bits_f64(0x7FF8000000000000)
+    end
+    if sign == 1
+      return bits_f64(0xFFF0000000000000)
+    end
+    return bits_f64(0x7FF0000000000000)
+  end
+  e64 = (exp - 15) + 1023
+  bits = (sign << 63) | (e64 << 52) | (frac << 42)
+  return bits_f64(bits)
+end
+
+fn jtq_f32_bits_to_f64(u_in)
+  u = u_in & 0xFFFFFFFF
+  sign = (u >> 31) & 1
+  exp = (u >> 23) & 255
+  frac = u & 0x7FFFFF
+  if exp == 0
+    if frac == 0
+      if sign == 1
+        return bits_f64(0x8000000000000000)
+      end
+      return 0.0
+    end
+    v = float(frac) * jtq_pow2(0 - 149)
+    if sign == 1
+      return 0.0 - v
+    end
+    return v
+  end
+  if exp == 255
+    if frac != 0
+      return bits_f64(0x7FF8000000000000)
+    end
+    if sign == 1
+      return bits_f64(0xFFF0000000000000)
+    end
+    return bits_f64(0x7FF0000000000000)
+  end
+  e64 = (exp - 127) + 1023
+  bits = (sign << 63) | (e64 << 52) | (frac << 29)
+  return bits_f64(bits)
+end
+
+# Exact f64 -> f32 bit conversion, used before the f32 -> f16 rounding step.
+fn jtq_f64_to_f32_bits(val)
+  b = f64_bits(val)
+  sign = (b >> 63) & 1
+  exp = ((b >> 52) & 0x7FF) - 1023 + 127
+  mant = b & 0x000FFFFFFFFFFFFF
+  if ((b >> 52) & 0x7FF) == 0
+    return sign << 31
+  end
+  if ((b >> 52) & 0x7FF) == 0x7FF
+    if mant != 0
+      return (sign << 31) | 0x7FC00000
+    end
+    return (sign << 31) | 0x7F800000
+  end
+  if exp <= 0
+    if exp < -24
+      return sign << 31
+    end
+    sh = 30 - exp
+    m = mant | 0x0010000000000000
+    q = m >> sh
+    rem = m & ((1 << sh) - 1)
+    hlf = 1 << (sh - 1)
+    if rem > hlf
+      q = q + 1
+    elif rem == hlf
+      if (q & 1) == 1
+        q = q + 1
+      end
+    end
+    return (sign << 31) | q
+  end
+  if exp >= 255
+    return (sign << 31) | 0x7F800000
+  end
+  q = mant >> 29
+  rem = mant & 0x1FFFFFFF
+  if rem > 0x10000000
+    q = q + 1
+  elif rem == 0x10000000
+    if (q & 1) == 1
+      q = q + 1
+    end
+  end
+  if q >= 0x800000
+    q = 0
+    exp = exp + 1
+    if exp >= 255
+      return (sign << 31) | 0x7F800000
+    end
+  end
+  return (sign << 31) | (exp << 23) | q
+end
+
+fn jtq_f64_to_f16(val)
+  x = jtq_f64_to_f32_bits(val) & 0xFFFFFFFF
+  sign = (x >> 16) & 0x8000
+  exp = ((x >> 23) & 0xFF) - 127 + 15
+  mant = x & 0x7FFFFF
+  if exp <= 0
+    if exp < -10
+      return sign
+    end
+    mant = (mant | 0x800000) >> (1 - exp)
+    return (sign | ((mant + 0x1000) >> 13)) & 0xFFFF
+  end
+  if exp >= 31
+    return (sign | 0x7BFF) & 0xFFFF
+  end
+  em = (exp << 10) + ((mant + 0x1000) >> 13)
+  if em >= 0x7C00
+    return (sign | 0x7BFF) & 0xFFFF
+  end
+  return (sign | em) & 0xFFFF
+end
+
+# Encode the current jtq_vals[0..255] as an FP16 block in jtq_buf.
+fn jtq_encode_fp16_block()
+  jtq_w16(0, 1)
+  i = 0
+  while i < 256
+    jtq_w16(2 + i * 2, jtq_f64_to_f16(jtq_vals[i]))
+    i = i + 1
+  end
+  return 514
+end
+
+# Encode one 256-value block.  threshold is relative RMSE (0..1); a negative
+# value selects the profile default.  The error is measured with the exact
+# FP16 min/scale values that will be written, not with unrounded intermediates.
+fn jtq_encode_block(p, threshold)
+  if jtq_profile_ok(p) == 0
+    return 0 - 1
+  end
+  if p == 16
+    return jtq_encode_fp16_block()
+  end
+  if threshold < 0.0
+    if p == 2
+      threshold = 0.40
+    elif p == 4
+      threshold = 0.08
+    else
+      threshold = 0.02
+    end
+  end
+  if threshold > 1.0
+    return 0 - 2
+  end
+  mn = jtq_vals[0]
+  mx = jtq_vals[0]
+  finite = 1
+  i = 0
+  while i < 256
+    v = jtq_vals[i]
+    if v != v
+      finite = 0
+    end
+    # FP16 has a finite maximum of 65504.  Do not turn a large finite weight
+    # into infinity; the caller must use a representation that can hold it.
+    av = v
+    if av < 0.0
+      av = 0.0 - av
+    end
+    if av > 65504.0
+      finite = 0
+    end
+    if v < mn
+      mn = v
+    end
+    if v > mx
+      mx = v
+    end
+    i = i + 1
+  end
+  if finite == 0
+    return 0 - 3
+  end
+  levels = 3
+  if p == 4
+    levels = 15
+  elif p == 8
+    levels = 255
+  end
+  min_h = jtq_f64_to_f16(mn)
+  min_q = jtq_f16_to_f64(min_h)
+  scale_h = jtq_f64_to_f16((mx - mn) / float(levels))
+  scale_q = jtq_f16_to_f64(scale_h)
+  if mn == mx
+    # A constant block needs no payload.  It is representable exactly only
+    # when its FP16 value round-trips to the original f32 value.
+    if min_q == mn
+      jtq_w16(0, 0)
+      jtq_w16(2, min_h)
+      jtq_w16(4, 0)
+      i = 0
+      while i < jtq_quant_bytes(p)
+        u8_write(jtq_buf, 6 + i, 0)
+        i = i + 1
+      end
+      return 6 + jtq_quant_bytes(p)
+    end
+    return jtq_encode_fp16_block()
+  end
+  if scale_q <= 0.0
+    return jtq_encode_fp16_block()
+  end
+  sig = 0.0
+  err = 0.0
+  i = 0
+  while i < 256
+    v = jtq_vals[i]
+    q = int((v - min_q) / scale_q + 0.5)
+    if q < 0
+      q = 0
+    end
+    if q > levels
+      q = levels
+    end
+    rec = min_q + float(q) * scale_q
+    df = v - rec
+    sig = sig + v * v
+    err = err + df * df
+    if p == 2
+      slot = i & 3
+      if slot == 0
+        packed = 0
+      end
+      packed = packed | ((q & 3) << (slot * 2))
+      if slot == 3
+        u8_write(jtq_buf, 6 + i / 4, packed)
+      end
+    elif p == 4
+      slot = i & 1
+      if slot == 0
+        packed = 0
+      end
+      packed = packed | ((q & 15) << (slot * 4))
+      if slot == 1
+        u8_write(jtq_buf, 6 + i / 2, packed)
+      end
+    else
+      u8_write(jtq_buf, 6 + i, q)
+    end
+    i = i + 1
+  end
+  # threshold is RMSE relative to the signal RMS.
+  if err > sig * threshold * threshold
+    return jtq_encode_fp16_block()
+  end
+  jtq_w16(0, 0)
+  jtq_w16(2, min_h)
+  jtq_w16(4, scale_h)
+  return 6 + jtq_quant_bytes(p)
+end
+
+# Decode a block from jtq_buf[src_off] into jtq_rec[0..255].
+fn jtq_decode_block(p, src_off)
+  if jtq_profile_ok(p) == 0
+    return 0 - 1
+  end
+  if src_off < 0
+    return 0 - 1
+  end
+  mode = jtq_r16(src_off)
+  if mode == 1
+    i = 0
+    while i < 256
+      jtq_rec[i] = jtq_f16_to_f64(jtq_r16(src_off + 2 + i * 2))
+      i = i + 1
+    end
+    return 514
+  end
+  if mode != 0
+    return 0 - 1
+  end
+  if p == 16
+    return 0 - 1
+  end
+  mn = jtq_f16_to_f64(jtq_r16(src_off + 2))
+  scale = jtq_f16_to_f64(jtq_r16(src_off + 4))
+  levels = 3
+  if p == 4
+    levels = 15
+  elif p == 8
+    levels = 255
+  end
+  i = 0
+  while i < 256
+    q = 0
+    if p == 2
+      q = (u8_read(jtq_buf, src_off + 6 + i / 4) >> ((i & 3) * 2)) & 3
+    elif p == 4
+      q = (u8_read(jtq_buf, src_off + 6 + i / 2) >> ((i & 1) * 4)) & 15
+    else
+      q = u8_read(jtq_buf, src_off + 6 + i)
+    end
+    jtq_rec[i] = mn + float(q) * scale
+    i = i + 1
+  end
+  return 6 + jtq_quant_bytes(p)
+end
+
+fn jtq_read_block(fd, off, p)
+  got = file_read_at(jtq_buf, fd, off, 2)
+  if got != 2
+    return 0 - 1
+  end
+  mode = jtq_r16(0)
+  n = jtq_block_bytes(p, mode)
+  if n < 0
+    return n
+  end
+  got = file_read_at(jtq_buf, fd, off, n)
+  if got != n
+    return 0 - 2
+  end
+  return n
+end
+
+fn jtq_write_block(fd, off, p, mode)
+  n = jtq_block_bytes(p, mode)
+  if n < 0
+    return n
+  end
+  got = file_write_at(jtq_buf, fd, off, n)
+  if got != n
+    return 0 - 1
+  end
+  return n
+end
+
+
+# ---------- Tensor container and validation ----------
+# Header (40 bytes, little endian):
+#   0..3   magic "JTQ1"
+#   4..5   version (1)
+#   6..7   profile (2, 4, 8 or 16)
+#   8..11  rows
+#   12..15 columns (a multiple of 256)
+#   16..19 flags (bit 0: per-block quality fallback enabled)
+#   20..23 data_start (40 + (rows+1)*8)
+#   24..31 payload bytes
+#   32..35 offset-table bytes ((rows+1)*8)
+#   36..39 reserved (zero)
+# Row offsets are absolute byte offsets from the beginning of this tensor.
+# The first offset is data_start and the last is data_start+payload_bytes.
+
+fn jtq_layout(rows, cols, p)
+  if rows < 1
+    return 0 - 1
+  end
+  if rows > 999999
+    return 0 - 2
+  end
+  if cols < 256
+    return 0 - 3
+  end
+  if cols > 1048576
+    return 0 - 4
+  end
+  if (cols % 256) != 0
+    return 0 - 5
+  end
+  if jtq_profile_ok(p) == 0
+    return 0 - 6
+  end
+  return 40 + (rows + 1) * 8
+end
+
+fn jtq_write_header_at(fd, base_off, rows, cols, p, payload_bytes, flags)
+  ds = jtq_layout(rows, cols, p)
+  if ds < 0
+    return ds
+  end
+  if payload_bytes < 0
+    return 0 - 7
+  end
+  u8_write(jtq_buf, 0, 74)
+  u8_write(jtq_buf, 1, 84)
+  u8_write(jtq_buf, 2, 81)
+  u8_write(jtq_buf, 3, 49)
+  jtq_w16(4, 1)
+  jtq_w16(6, p)
+  jtq_w32(8, rows)
+  jtq_w32(12, cols)
+  jtq_w32(16, flags)
+  jtq_w32(20, ds)
+  jtq_w64(24, payload_bytes)
+  jtq_w32(32, (rows + 1) * 8)
+  jtq_w32(36, 0)
+  got = file_write_at(jtq_buf, fd, base_off, 40)
+  if got != 40
+    return 0 - 8
+  end
+  return ds
+end
+
+fn jtq_write_header(fd, rows, cols, p, payload_bytes, flags)
+  return jtq_write_header_at(fd, 0, rows, cols, p, payload_bytes, flags)
+end
+
+fn jtq_write_blank_offsets_at(fd, base_off, rows)
+  if rows < 1
+    return 0 - 1
+  end
+  if rows > 999999
+    return 0 - 2
+  end
+  total = (rows + 1) * 8
+  off = base_off + 40
+  while off < base_off + 40 + total
+    n = base_off + 40 + total - off
+    if n > 65536
+      n = 65536
+    end
+    i = 0
+    while i < n
+      u8_write(jtq_buf, i, 0)
+      i = i + 1
+    end
+    got = file_write_at(jtq_buf, fd, off, n)
+    if got != n
+      return 0 - 3
+    end
+    off = off + n
+  end
+  return 0
+end
+
+fn jtq_write_blank_offsets(fd, rows)
+  return jtq_write_blank_offsets_at(fd, 0, rows)
+end
+
+fn jtq_set_row_offset(row, value)
+  if row < 0
+    return 0 - 1
+  end
+  if row > 999999
+    return 0 - 2
+  end
+  if value < 0
+    return 0 - 3
+  end
+  jtq_row_offsets[row] = value
+  return 0
+end
+
+fn jtq_write_row_offsets_at(fd, base_off, rows)
+  if rows < 1
+    return 0 - 1
+  end
+  if rows > 999999
+    return 0 - 2
+  end
+  i = 0
+  while i <= rows
+    jtq_w64(0, jtq_row_offsets[i])
+    got = file_write_at(jtq_buf, fd, base_off + 40 + i * 8, 8)
+    if got != 8
+      return 0 - 3
+    end
+    i = i + 1
+  end
+  return 0
+end
+
+fn jtq_write_row_offsets(fd, rows)
+  return jtq_write_row_offsets_at(fd, 0, rows)
+end
+
+fn jtq_read_header_at(fd, base_off)
+  if base_off < 0
+    return 0 - 1
+  end
+  got = file_read_at(jtq_buf, fd, base_off, 40)
+  if got != 40
+    return 0 - 2
+  end
+  if u8_read(jtq_buf, 0) != 74
+    return 0 - 3
+  end
+  if u8_read(jtq_buf, 1) != 84
+    return 0 - 4
+  end
+  if u8_read(jtq_buf, 2) != 81
+    return 0 - 5
+  end
+  if u8_read(jtq_buf, 3) != 49
+    return 0 - 6
+  end
+  if jtq_r16(4) != 1
+    return 0 - 7
+  end
+  p = jtq_r16(6)
+  rows = jtq_r32(8)
+  cols = jtq_r32(12)
+  ds = jtq_layout(rows, cols, p)
+  if ds < 0
+    return 0 - 8
+  end
+  if jtq_r32(20) != ds
+    return 0 - 9
+  end
+  if jtq_r32(32) != (rows + 1) * 8
+    return 0 - 10
+  end
+  if jtq_r32(36) != 0
+    return 0 - 11
+  end
+  jtq_meta[0] = p
+  jtq_meta[1] = rows
+  jtq_meta[2] = cols
+  jtq_meta[3] = jtq_r32(16)
+  jtq_meta[4] = ds
+  jtq_meta[5] = jtq_r64(24)
+  jtq_meta[6] = base_off
+  jtq_meta[7] = file_size(fd)
+  if jtq_meta[5] < 0
+    return 0 - 12
+  end
+  if jtq_meta[7] < 0
+    return 0 - 12
+  end
+  if base_off > jtq_meta[7] - ds
+    return 0 - 12
+  end
+  if jtq_meta[5] > jtq_meta[7] - base_off - ds
+    return 0 - 12
+  end
+  return 0
+end
+
+fn jtq_read_row_offset_at(fd, base_off, row)
+  if row < 0
+    return 0 - 1
+  end
+  if row > jtq_meta[1]
+    return 0 - 2
+  end
+  got = file_read_at(jtq_buf, fd, base_off + 40 + row * 8, 8)
+  if got != 8
+    return 0 - 3
+  end
+  v = jtq_r64(0)
+  if v < 0
+    return 0 - 4
+  end
+  return v
+end
+
+fn jtq_validate_tensor(fd, base_off)
+  rc = jtq_read_header_at(fd, base_off)
+  if rc != 0
+    return rc
+  end
+  rows = jtq_meta[1]
+  cols = jtq_meta[2]
+  ds = jtq_meta[4]
+  first = jtq_read_row_offset_at(fd, base_off, 0)
+  if first != ds
+    return 0 - 20
+  end
+  previous = first
+  r = 0
+  while r < rows
+    start = jtq_read_row_offset_at(fd, base_off, r)
+    finish = jtq_read_row_offset_at(fd, base_off, r + 1)
+    if start < 0
+      return start
+    end
+    if finish < 0
+      return finish
+    end
+    if start != previous
+      return 0 - 21
+    end
+    if finish <= start
+      return 0 - 22
+    end
+    if start < ds
+      return 0 - 23
+    end
+    if finish > ds + jtq_meta[5]
+      return 0 - 23
+    end
+    off = start
+    done = 0
+    p = jtq_meta[0]
+    while off < finish
+      n = jtq_read_block(fd, base_off + off, p)
+      if n < 0
+        return n
+      end
+      if off + n > finish
+        return 0 - 24
+      end
+      rc = jtq_decode_block(p, 0)
+      if rc != n
+        return 0 - 25
+      end
+      off = off + n
+      done = done + 256
+    end
+    if done != cols
+      return 0 - 26
+    end
+    previous = finish
+    r = r + 1
+  end
+  if previous != ds + jtq_meta[5]
+    return 0 - 27
+  end
+  return 0
+end
+
+# ---------- Quality telemetry (measurement, never an automatic speed claim) ----------
+fn jtq_reset_quality()
+  i = 0
+  while i < 8
+    jtq_quality[i] = 0.0
+    i = i + 1
+  end
+  return 0
+end
+
+# Compare the original block in jtq_vals with the decoded block in jtq_rec.
+fn jtq_measure_block(p)
+  if jtq_profile_ok(p) == 0
+    return 0 - 1
+  end
+  sig = 0.0
+  err = 0.0
+  mx = 0.0
+  i = 0
+  while i < 256
+    v = jtq_vals[i]
+    d = v - jtq_rec[i]
+    if d < 0.0
+      d = 0.0 - d
+    end
+    if d > mx
+      mx = d
+    end
+    sig = sig + v * v
+    err = err + d * d
+    i = i + 1
+  end
+  jtq_quality[0] = sig
+  jtq_quality[1] = err
+  jtq_quality[2] = mx
+  jtq_quality[3] = p
+  jtq_quality[4] = jtq_r16(0)
+  return 0
+end
+
+fn jtq_ln(x)
+  if x <= 0.0
+    return 0.0 - 1000000000.0
+  end
+  b = f64_bits(x)
+  e = ((b >> 52) & 0x7FF) - 1023
+  mb = (b & 0x000FFFFFFFFFFFFF) | 0x3FF0000000000000
+  m = bits_f64(mb)
+  if m > 1.4142135623730951
+    m = m * 0.5
+    e = e + 1
+  end
+  t = (m - 1.0) / (m + 1.0)
+  t2 = t * t
+  s = t
+  p = t
+  k = 3
+  while k <= 21
+    p = p * t2
+    s = s + p / float(k)
+    k = k + 2
+  end
+  return 2.0 * s + float(e) * 0.6931471805599453
+end
+
+fn jtq_sqnr_db()
+  sig = jtq_quality[0]
+  err = jtq_quality[1]
+  if sig <= 0.0
+    return 0.0
+  end
+  if err <= 0.0
+    return 999.0
+  end
+  return 10.0 * jtq_ln(sig / err) * 0.4342944819032518
+end
+
+# ---------- Pure-Jytron file-backed matrix vector ----------
+# The caller fills jtq_mv_x[0..cols-1].  The result is written to
+# jtq_mv_out[0..rows-1].  base_off points at an embedded JTQ1 tensor header.
+fn jtq_matvec_fd(fd, base_off, rows, cols)
+  # Keep the original all-rows API as a thin range-Matvec wrapper so both
+  # entry points enforce identical row and buffer bounds.
+  return jtq_matvec_range_fd(fd, base_off, 0, rows, cols)
+end
+
+# Compatibility wrapper for older callers.  New code should call
+# jtp_fit_max with the actual eligible source bytes and minimum source width.
+# This wrapper conservatively assumes a 32-bit source and two online CPUs;
+# it never converts or downloads by itself.
+fn jtq_auto_profile(avail_ram_mb, source_bytes)
+  if source_bytes <= 0
+    return 0 - 1
+  end
+  return jtp_fit_max(avail_ram_mb, source_bytes, 32, 2)
+end
+
+
+# Decode one complete row into jtq_row_out[0..cols-1].  This is the primitive
+# used by embedding lookup and by range matvec; all offsets remain relative to
+# the embedded tensor header.
+fn jtq_decode_row_fd(fd, base_off, row, cols)
+  rc = jtq_read_header_at(fd, base_off)
+  if rc != 0
+    return rc
+  end
+  if cols < 256
+    return 0 - 30
+  end
+  if cols > 28672
+    # jtq_row_out has 28672 entries; never decode a wider row into it.
+    return 0 - 30
+  end
+  if jtq_meta[2] != cols
+    return 0 - 30
+  end
+  if row < 0
+    return 0 - 31
+  end
+  if row >= jtq_meta[1]
+    return 0 - 32
+  end
+  start = jtq_read_row_offset_at(fd, base_off, row)
+  finish = jtq_read_row_offset_at(fd, base_off, row + 1)
+  if start < 0
+    return start
+  end
+  if finish < 0
+    return finish
+  end
+  if start < jtq_meta[4]
+    return 0 - 33
+  end
+  if finish <= start
+    return 0 - 34
+  end
+  if finish > jtq_meta[4] + jtq_meta[5]
+    return 0 - 34
+  end
+  p = jtq_meta[0]
+  off = start
+  done = 0
+  while off < finish
+    n = jtq_read_block(fd, base_off + off, p)
+    if n < 0
+      return n
+    end
+    if off + n > finish
+      return 0 - 35
+    end
+    rc = jtq_decode_block(p, 0)
+    if rc != n
+      return 0 - 36
+    end
+    i = 0
+    while i < 256
+      if done + i >= cols
+        return 0 - 37
+      end
+      jtq_row_out[done + i] = jtq_rec[i]
+      i = i + 1
+    end
+    off = off + n
+    done = done + 256
+  end
+  if done != cols
+    return 0 - 38
+  end
+  return 0
+end
+
+# Read the offset entries needed by a range in bounded chunks.  The existing
+# row-offset array is scratch during inference; conversion code reloads it
+# before writing.  This avoids two small file reads for every row while keeping
+# the on-disk format and offset semantics unchanged.
+fn jtq_read_range_offsets(fd, base_off, first_row, rows)
+  if first_row < 0
+    return 0 - 1
+  end
+  if rows < 0
+    return 0 - 2
+  end
+  if first_row > 999999
+    return 0 - 3
+  end
+  if rows > 999999 - first_row
+    return 0 - 4
+  end
+  done = 0
+  while done <= rows
+    count = rows + 1 - done
+    if count > 8192
+      count = 8192
+    end
+    bytes = count * 8
+    got = file_read_at(jtq_buf, fd, base_off + 40 + (first_row + done) * 8, bytes)
+    if got != bytes
+      return 0 - 1
+    end
+    i = 0
+    while i < count
+      jtq_row_offsets[first_row + done + i] = jtq_r64(i * 8)
+      i = i + 1
+    end
+    done = done + count
+  end
+  return 0
+end
+
+# Compute a contiguous range directly from JTQ blocks.  A valid row at the
+# public matvec width limit occupies at most 57,568 bytes (112 FP16 blocks),
+# so the complete row can be read into the existing 65,536-byte scratch once.
+# The reference path decodes into FP32 arrays and then dots; this path keeps
+# the same FP32 value rounding and left-to-right FP64 accumulation.  FP16
+# values use a lazy direct-addressed FP32 cache, avoiding a conversion function
+# call for every weight after its first occurrence.  Larger malformed row
+# spans are rejected instead of overflowing the scratch buffer.
+fn jtq_matvec_range_fast_fd(fd, base_off, first_row, rows, cols)
+  if rows < 1
+    return 0 - 40
+  end
+  if rows > 32768
+    return 0 - 41
+  end
+  if first_row < 0
+    return 0 - 42
+  end
+  if cols < 256
+    return 0 - 43
+  end
+  if cols > 28672
+    return 0 - 43
+  end
+  rc = jtq_read_header_at(fd, base_off)
+  if rc != 0
+    return rc
+  end
+  if jtq_meta[2] != cols
+    return 0 - 43
+  end
+  if first_row > jtq_meta[1]
+    return 0 - 44
+  end
+  if rows > jtq_meta[1] - first_row
+    return 0 - 44
+  end
+  rc = jtq_read_range_offsets(fd, base_off, first_row, rows)
+  if rc != 0
+    return rc
+  end
+  p = jtq_meta[0]
+  payload_end = jtq_meta[4] + jtq_meta[5]
+  r = 0
+  while r < rows
+    row = first_row + r
+    start = jtq_row_offsets[row]
+    finish = jtq_row_offsets[row + 1]
+    if start < 0
+      return start
+    end
+    if finish < 0
+      return finish
+    end
+    if start < jtq_meta[4]
+      return 0 - 33
+    end
+    if finish <= start
+      return 0 - 34
+    end
+    if finish > payload_end
+      return 0 - 34
+    end
+    row_bytes = finish - start
+    if row_bytes > 65536
+      return 0 - 45
+    end
+    got = file_read_at(jtq_buf, fd, base_off + start, row_bytes)
+    if got != row_bytes
+      return 0 - 2
+    end
+    off = 0
+    done = 0
+    acc = 0.0
+    while off < row_bytes
+      if off + 2 > row_bytes
+        return 0 - 1
+      end
+      mode = jtq_r16(off)
+      if mode == 1
+        n = 514
+      else
+        if mode != 0
+          return 0 - 36
+        end
+        n = jtq_block_bytes(p, mode)
+        if n < 0
+          return n
+        end
+      end
+      if off + n > row_bytes
+        return 0 - 35
+      end
+      if done + 256 > cols
+        return 0 - 37
+      end
+      if mode == 1
+        i = 0
+        while i < 256
+          # Inline the half-word read: a function call here dominated the
+          # original interpreter loop.  FP16 nonzero values are never FP32
+          # zero, so zero is a safe lazy-cache sentinel.
+          h = u8_read(jtq_buf, off + 2 + i * 2) | (u8_read(jtq_buf, off + 3 + i * 2) << 8)
+          v = jtq_f16_lut[h]
+          if v == 0.0
+            if h == 32768
+              # Preserve negative zero; positive zero is already the array's
+              # zero-initialized value.
+              v = bits_f64(0x8000000000000000)
+            elif h != 0
+              # Store and reload through FP32, exactly like jtq_rec[] in the
+              # reference decoder, before doing the FP64 multiply.
+              jtq_f16_lut[h] = jtq_f16_to_f64(h)
+              v = jtq_f16_lut[h]
+            end
+          end
+          acc = acc + v * jtq_mv_x[done + i]
+          i = i + 1
+        end
+      else
+        mn = jtq_f16_to_f64(jtq_r16(off + 2))
+        scale = jtq_f16_to_f64(jtq_r16(off + 4))
+        if p == 8
+          # JTQ8 hot path: one byte per value, no per-value p dispatch and no
+          # scratch-array round trip.  Same operation order as the generic path.
+          base = off + 6
+          xb = done
+          i = 0
+          while i < 256
+            acc = acc + (mn + float(u8_read(jtq_buf, base + i)) * scale) * jtq_mv_x[xb + i]
+            i = i + 1
+          end
+        else
+          i = 0
+          while i < 256
+            q = 0
+            if p == 2
+              q = (u8_read(jtq_buf, off + 6 + i / 4) >> ((i & 3) * 2)) & 3
+            elif p == 4
+              q = (u8_read(jtq_buf, off + 6 + i / 2) >> ((i & 1) * 4)) & 15
+            else
+              return 0 - 36
+            end
+            jtq_fast_rec[0] = mn + float(q) * scale
+            acc = acc + jtq_fast_rec[0] * jtq_mv_x[done + i]
+            i = i + 1
+          end
+        end
+      end
+      off = off + n
+      done = done + 256
+    end
+    if done != cols
+      return 0 - 38
+    end
+    jtq_mv_out[r] = acc
+    r = r + 1
+  end
+  return rows
+end
+# Compute a contiguous range of rows through the optimized direct path.
+fn jtq_matvec_range_fd(fd, base_off, first_row, rows, cols)
+  # Offload to the native jtqk worker when it is available; any failure falls
+  # back to the in-runtime fast path, so results never depend on the worker.
+  if jqk_ensure() == 1
+    rc = jqk_matvec(base_off, first_row, rows, cols)
+    if rc == rows
+      return rc
+    end
+  end
+  return jtq_matvec_range_fast_fd(fd, base_off, first_row, rows, cols)
+end
+
+# JTQ kernel client: offloads one JTQ1 matvec to the jtqk worker process.
+# The worker (generated by tools/jtqk/jtqk_gen.py) owns the native kernel; this
+# file only moves bytes with existing Jytron builtins (no language change).
+#   request file : u64 seq | u64 base | u64 first | u64 rows | u64 cols | f64 bits x[cols]
+#   response file: u64 seq | f64 bits out[rows]   (worker writes seq last)
+pack8 jqk_req[262208]
+pack8 jqk_res[262208]
+pack8 jqk_pq[512]
+pack8 jqk_pr[512]
+array jqk_seq_v[2]
+array jqk_state[1]
+array jqk_fd[2]
+
+# Paths: caller writes them into jqk_pq / jqk_pr with str_put and passes lengths.
+fn jqk_open(lq, lr)
+  jqk_fd[0] = file_open_wr(jqk_pq, lq)
+  jqk_fd[1] = file_open(jqk_pr, lr)
+  if jqk_fd[0] < 0
+    return 0 - 1
+  end
+  if jqk_fd[1] < 0
+    return 0 - 2
+  end
+  jqk_seq_v[0] = 0
+  u64_write(jqk_req, 0, 0)
+  return 0
+end
+
+# Returns rows on success.  Fills jtq_mv_out[0..rows-1] (FP32 storage, exact).
+fn jqk_matvec(base, first, rows, cols)
+  jqk_seq_v[0] = jqk_seq_v[0] + 1
+  seq = jqk_seq_v[0]
+  u64_write(jqk_req, 8, base)
+  u64_write(jqk_req, 16, first)
+  u64_write(jqk_req, 24, rows)
+  u64_write(jqk_req, 32, cols)
+  i = 0
+  while i < cols
+    u64_write(jqk_req, 40 + i * 8, f64_bits(jtq_mv_x[i]))
+    i = i + 1
+  end
+  # Bytes 0..8 still hold the old seq while the payload is written; the new seq goes last.
+  if file_write_at(jqk_req, jqk_fd[0], 0, 40 + cols * 8) != 40 + cols * 8
+    return 0 - 3
+  end
+  u64_write(jqk_req, 0, seq)
+  if file_write_at(jqk_req, jqk_fd[0], 0, 8) != 8
+    return 0 - 4
+  end
+  spins = 0
+  while spins < 5000000
+    # A short read means the worker has not written a response yet; keep waiting.
+    if file_read_at(jqk_res, jqk_fd[1], 0, 8) == 8
+      if u64_read(jqk_res, 0) == seq
+        break
+      end
+    end
+    spins = spins + 1
+  end
+  if spins >= 5000000
+    # Worker is gone or stuck: latch offload off for the rest of the run.
+    jqk_state[0] = 2
+    return 0 - 6
+  end
+  if file_read_at(jqk_res, jqk_fd[1], 8, rows * 8) != rows * 8
+    return 0 - 7
+  end
+  r = 0
+  while r < rows
+    b = u64_read(jqk_res, r * 8)
+    if b == 0 - 1
+      return 0 - 8
+    end
+    jtq_mv_out[r] = float(bits_f64(b))
+    r = r + 1
+  end
+  return rows
+end
+
+fn jqk_ensure()
+  if jqk_state[0] == 1
+    return 1
+  end
+  if jqk_state[0] == 2
+    return 0
+  end
+  lq = str_put(jqk_pq, 0, "jtqk_req.bin")
+  lr = str_put(jqk_pr, 0, "jtqk_res.bin")
+  if jqk_open(lq, lr) != 0
+    return 0
+  end
+  jqk_state[0] = 1
+  return 1
+end
