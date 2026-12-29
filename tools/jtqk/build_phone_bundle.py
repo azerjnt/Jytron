@@ -16,10 +16,11 @@ rjo = importlib.util.module_from_spec(spec); spec.loader.exec_module(rjo)
 
 
 def variants():
+    old = subprocess.check_output(["git", "show", "dfebdcd:lib/jtq.jy"], cwd=ROOT, text=True)
     kus = subprocess.check_output(["git", "show", "e082b3e:lib/jtq.jy"], cwd=ROOT, text=True)
     daha = (ROOT / "lib" / "jtq_daha_kusursuz.jy").read_text(encoding="utf-8")
     off = (ROOT / "lib" / "jtq_offload.jy").read_text(encoding="utf-8")
-    return {"kus": kus, "daha": daha, "off": off}
+    return {"old": old, "kus": kus, "daha": daha, "off": off}
 
 
 def main() -> None:
@@ -45,7 +46,7 @@ def main() -> None:
     worker = out_dir / "jtqk_worker_arm64"
     manifest["jtqk_worker_arm64"] = {"elf_bytes": worker.stat().st_size, "sha256": hashlib.sha256(worker.read_bytes()).hexdigest()}
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=1), encoding="utf-8")
-    names = [f"{s}.elf" for s in ("kus_speed", "kus_quality", "daha_speed", "daha_quality", "off_speed", "off_quality")] + ["jtqk_worker_arm64", "manifest.json"]
+    names = [f"{s}.elf" for s in ("old_speed", "old_quality", "kus_speed", "kus_quality", "daha_speed", "daha_quality", "off_speed", "off_quality")] + ["jtqk_worker_arm64", "manifest.json"]
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as t:
         for n in names:
