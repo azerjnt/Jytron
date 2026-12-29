@@ -31,3 +31,13 @@ CPU süresi bu turda ölçülmedi (yalnızca wall).
 - CPU ölçümü (jytron + worker) telefonda tekrarlanmalı.
 - 7B / 32–36B şekillerinde uçtan uca ölçüm: telefonda 7B modeli henüz yok; bellek/akış tasarımı yapılmadı.
 - p=16 için ek hızlanma (şu an 3.6x kernel).
+
+## CPU ölçümü (telefon, job a6b2d913-…2601, 2 tekrar, SmolLM2-135M, 4 token)
+| Sürüm | Wall (s) | Jytron CPU (s) | Worker CPU (s) | Toplam CPU (s) |
+|---|---|---|---|---|
+| kus (Kusursuz, offload yok) | 20.8 / 19.6 | 19.6 / 19.2 | 0 | 19.6 / 19.2 |
+| off, tam yol (JTQK_EXACT=1) | 1.20 / 1.10 | 1.18 / 1.06 | 0.62 / 0.47 | 1.80 / 1.53 |
+| off, int16 (varsayılan) | 0.77 / 0.74 | 0.74 / 0.72 | 0.19 / 0.17 | 0.93 / 0.89 |
+
+Oranlar (kus'a göre, ortalama): int16 wall ~26x, toplam CPU ~21x azalma. Tam yola göre int16: wall ~1.5x, CPU ~1.8x.
+Eski (27.4 s, job 2313) ile karşılaştırma aynı protokolde değil; ayrı bir "old" koşusu gerekir.
