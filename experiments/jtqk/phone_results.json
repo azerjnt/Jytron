@@ -1,0 +1,6 @@
+{"job": "a6b2d913-4e72-4f18-9a53-1c7e8f2b2411", "bundle_commit": "f41ac67a82abe14e6c16243ad7da19dae6ef34c5",
+ "speed_wall_s": {"old": [27.172, 27.36], "kus": [19.689, 19.671], "daha": [11.145, 11.003], "off": [1.12, 1.166]},
+ "speed_jytron_cpu_s": {"old": [26.689, 26.784], "kus": [19.213, 19.289], "daha": [10.908, 10.828], "off": [1.077, 1.104]},
+ "speed_worker_cpu_s": {"old": [2.01, 2.36], "kus": [1.61, 1.62], "daha": [0.89, 0.87], "off": [0.53, 0.53]},
+ "checksum": {"old": 1122, "kus": 1122, "daha": 1122, "off": 1122},
+ "quality_equal": {"off_vs_old": true, "kus_vs_old": true, "daha_vs_old": true}, "worker_alive_at_end": true}
