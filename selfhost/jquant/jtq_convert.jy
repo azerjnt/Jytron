@@ -1150,6 +1150,16 @@ fn jc_main()
     file_close(out_fd)
     return 1
   end
+  # JTQ16 is lossless FP16 stored in per-block framing: no compression and no
+  # reconstruction error to bound.  Pass those tensors through unchanged so
+  # they use the native FP16 kernels (identical values, no per-element decode).
+  if p == 16
+    i = 0
+    while i < nt
+      jc_t_conv[i] = 0
+      i = i + 1
+    end
+  end
   out_pos = out_data_start
   cur_off = 0
   converted = 0
