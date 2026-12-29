@@ -1180,6 +1180,278 @@ fn jtq_matvec_range_fast_fd(fd, base_off, first_row, rows, cols)
   return rows
 end
 # Compute a contiguous range of rows through the optimized direct path.
+# When the jtqk worker is available it runs the native kernel (p=2/4/8/16,
+# cols a multiple of 256). Any failure falls back to the in-runtime fast path,
+# so results never depend on the worker being present.
 fn jtq_matvec_range_fd(fd, base_off, first_row, rows, cols)
+  if cols >= 256
+    if cols <= 28672
+      if rows >= 1
+        if rows <= 32768
+          if cols % 256 == 0
+            if jqk_ensure(fd) == 1
+              rc = jqk_matvec(base_off, first_row, rows, cols)
+              if rc == rows
+                return rc
+              end
+            end
+          end
+        end
+      end
+    end
+  end
   return jtq_matvec_range_fast_fd(fd, base_off, first_row, rows, cols)
+end
+
+# ---------------------------------------------------------------------------
+# jtqk worker client (native JTQ kernel offload).
+# The worker binary ./jtqk_worker runs beside the process. It is started with
+# the existing spawn builtin (through /bin/sh, backgrounded), reads the model
+# through /proc/<pid>/fd/<fd>, and exits by itself once this process is gone.
+#   request file : u64 seq | u64 base | u64 first | u64 rows | u64 cols | f64 bits x[cols]
+#   response file: u64 seq | f64 bits out[rows]   (worker writes seq last;
+#                  seq 0 is the ready marker written at worker start)
+# File names carry this process pid, so two processes in one directory do not clash.
+pack8 jqk_req[262208]
+pack8 jqk_res[262208]
+pack8 jqk_pq[128]
+pack8 jqk_pr[128]
+pack8 jqk_pb[64]
+pack8 jqk_pw[64]
+pack8 jqk_pth[64]
+pack8 jqk_args[1024]
+array jqk_seq_v[2]
+array jqk_state[1]
+array jqk_fd[2]
+array jqk_wpid[1]
+
+# Decimal digits of v written at off in buffer sel (0=args, 1=req name, 2=res name).
+# Returns the new offset.
+fn jqk_dec_len(v)
+  n = 1
+  t = v
+  while t >= 10
+    t = t / 10
+    n = n + 1
+  end
+  return n
+end
+
+fn jqk_put_dec(sel, off, v)
+  n = jqk_dec_len(v)
+  i = n - 1
+  t = v
+  while i >= 0
+    if sel == 0
+      u8_write(jqk_args, off + i, 48 + t % 10)
+    end
+    if sel == 1
+      u8_write(jqk_pq, off + i, 48 + t % 10)
+    end
+    if sel == 2
+      u8_write(jqk_pr, off + i, 48 + t % 10)
+    end
+    if sel == 3
+      u8_write(jqk_pw, off + i, 48 + t % 10)
+    end
+    t = t / 10
+    i = i - 1
+  end
+  return off + n
+end
+
+# Reads this process pid from /proc/self/stat. Returns 0 on failure.
+fn jqk_read_pid()
+  n = str_put(jqk_pb, 0, "/proc/self/stat")
+  fd = file_open(jqk_pb, n)
+  if fd < 0
+    return 0
+  end
+  got = file_read_at(jqk_pb, fd, 0, 40)
+  file_close(fd)
+  pid = 0
+  i = 0
+  while i < got
+    b = u8_read(jqk_pb, i)
+    if b < 48
+      break
+    end
+    if b > 57
+      break
+    end
+    pid = pid * 10 + (b - 48)
+    i = i + 1
+  end
+  return pid
+end
+
+# Opens (creating) the request and response files named for this pid.
+fn jqk_open(lq, lr)
+  jqk_fd[0] = file_open_wr(jqk_pq, lq)
+  # file_open_wr is write-only; create the response file that way, then reopen it for reading.
+  t = file_open_wr(jqk_pr, lr)
+  if t < 0
+    return 0 - 2
+  end
+  file_close(t)
+  jqk_fd[1] = file_open(jqk_pr, lr)
+  if jqk_fd[0] < 0
+    return 0 - 1
+  end
+  if jqk_fd[1] < 0
+    return 0 - 2
+  end
+  jqk_seq_v[0] = 0
+  u64_write(jqk_req, 0, 0)
+  return 0
+end
+
+# Returns rows on success; fills jtq_mv_out[0..rows-1] (FP32 storage, exact).
+# The caller has already filled jtq_mv_x[0..cols-1].
+fn jqk_matvec(base, first, rows, cols)
+  jqk_seq_v[0] = jqk_seq_v[0] + 1
+  seq = jqk_seq_v[0]
+  u64_write(jqk_req, 8, base)
+  u64_write(jqk_req, 16, first)
+  u64_write(jqk_req, 24, rows)
+  u64_write(jqk_req, 32, cols)
+  i = 0
+  while i < cols
+    u64_write(jqk_req, 40 + i * 8, f64_bits(jtq_mv_x[i]))
+    i = i + 1
+  end
+  # Bytes 0..8 still hold the old seq while the payload is written; the new seq goes last.
+  if file_write_at(jqk_req, jqk_fd[0], 0, 40 + cols * 8) != 40 + cols * 8
+    return 0 - 3
+  end
+  u64_write(jqk_req, 0, seq)
+  if file_write_at(jqk_req, jqk_fd[0], 0, 8) != 8
+    return 0 - 4
+  end
+  spins = 0
+  while spins < 5000000
+    # A short read means the worker has not written a response yet; keep waiting.
+    if file_read_at(jqk_res, jqk_fd[1], 0, 8) == 8
+      if u64_read(jqk_res, 0) == seq
+        break
+      end
+    end
+    spins = spins + 1
+    # Every 20000 polls, check that the worker process still exists.
+    if spins % 20000 == 0
+      if jqk_worker_alive() == 0
+        spins = 5000000
+        break
+      end
+    end
+  end
+  if spins >= 5000000
+    # Worker is gone or stuck: latch offload off for the rest of the run.
+    jqk_state[0] = 2
+    return 0 - 6
+  end
+  if file_read_at(jqk_res, jqk_fd[1], 8, rows * 8) != rows * 8
+    return 0 - 7
+  end
+  r = 0
+  while r < rows
+    b = u64_read(jqk_res, r * 8)
+    if b == 0 - 1
+      return 0 - 8
+    end
+    jtq_mv_out[r] = float(bits_f64(b))
+    r = r + 1
+  end
+  return rows
+end
+
+# 1 while the worker process (pid from its ready marker) exists, else 0.
+fn jqk_worker_alive()
+  o = str_put(jqk_pw, 0, "/proc/")
+  o = jqk_put_dec(3, o, jqk_wpid[0])
+  o = o + str_put(jqk_pw, o, "/stat")
+  t = file_open(jqk_pw, o)
+  if t < 0
+    return 0
+  end
+  file_close(t)
+  return 1
+end
+
+# Starts the worker once per process. state: 0 untried, 1 ready, 2 off.
+fn jqk_ensure(fd)
+  if jqk_state[0] == 1
+    return 1
+  end
+  if jqk_state[0] == 2
+    return 0
+  end
+  jqk_state[0] = 2
+  pid = jqk_read_pid()
+  if pid <= 0
+    return 0
+  end
+  # Worker binary must exist in the working directory.
+  n = str_put(jqk_pb, 0, "./jtqk_worker")
+  t = file_open(jqk_pb, n)
+  if t < 0
+    return 0
+  end
+  file_close(t)
+  # Request and response file names: jtqk_<pid>_req.bin / jtqk_<pid>_res.bin.
+  o = str_put(jqk_pq, 0, "jtqk_")
+  o = jqk_put_dec(1, o, pid)
+  o = o + str_put(jqk_pq, o, "_req.bin")
+  lq = o
+  o = str_put(jqk_pr, 0, "jtqk_")
+  o = jqk_put_dec(2, o, pid)
+  o = o + str_put(jqk_pr, o, "_res.bin")
+  lr = o
+  if jqk_open(lq, lr) != 0
+    return 0
+  end
+  # Command for sh -c, backgrounded and detached from stdio so pipes close at once:
+  #   ./jtqk_worker /proc/<pid>/fd/<fd> jtqk_<pid>_req.bin jtqk_<pid>_res.bin <pid> </dev/null >/dev/null 2>&1 &
+  a = str_put(jqk_args, 0, "sh")
+  u8_write(jqk_args, a, 0)
+  a = a + 1
+  a = a + str_put(jqk_args, a, "-c")
+  u8_write(jqk_args, a, 0)
+  a = a + 1
+  a = a + str_put(jqk_args, a, "./jtqk_worker /proc/")
+  a = jqk_put_dec(0, a, pid)
+  a = a + str_put(jqk_args, a, "/fd/")
+  a = jqk_put_dec(0, a, fd)
+  a = a + str_put(jqk_args, a, " jtqk_")
+  a = jqk_put_dec(0, a, pid)
+  a = a + str_put(jqk_args, a, "_req.bin jtqk_")
+  a = jqk_put_dec(0, a, pid)
+  a = a + str_put(jqk_args, a, "_res.bin ")
+  a = jqk_put_dec(0, a, pid)
+  a = a + str_put(jqk_args, a, " </dev/null >/dev/null 2>&1 &")
+  u8_write(jqk_args, a, 0)
+  alen = a + 1
+  # /bin/sh first; Android system shell as the fallback.
+  pl = str_put(jqk_pth, 0, "/bin/sh")
+  rc = spawn(jqk_pth, jqk_args, pl, alen)
+  if rc != 0
+    pl = str_put(jqk_pth, 0, "/system/bin/sh")
+    rc = spawn(jqk_pth, jqk_args, pl, alen)
+    if rc != 0
+      return 0
+    end
+  end
+  # Wait for the ready marker (response seq 0 | worker pid). Bounded: a worker that never starts leaves offload off.
+  spins = 0
+  while spins < 2000000
+    if file_read_at(jqk_res, jqk_fd[1], 0, 16) == 16
+      if u64_read(jqk_res, 0) == 0
+        jqk_wpid[0] = u64_read(jqk_res, 8)
+        jqk_state[0] = 1
+        return 1
+      end
+    end
+    spins = spins + 1
+  end
+  return 0
 end

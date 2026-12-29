@@ -18,8 +18,10 @@ rjo = importlib.util.module_from_spec(spec); spec.loader.exec_module(rjo)
 def variants():
     old = subprocess.check_output(["git", "show", "dfebdcd:lib/jtq.jy"], cwd=ROOT, text=True)
     kus = subprocess.check_output(["git", "show", "e082b3e:lib/jtq.jy"], cwd=ROOT, text=True)
-    daha = (ROOT / "lib" / "jtq_daha_kusursuz.jy").read_text(encoding="utf-8")
-    off = (ROOT / "lib" / "jtq_offload.jy").read_text(encoding="utf-8")
+    # Daha da Kusursuz (champion, e082b3e) and the current runtime lib/jtq.jy,
+    # which includes the jtqk worker offload (auto-started by the runtime).
+    daha = subprocess.check_output(["git", "show", "e082b3e:lib/jtq_daha_kusursuz.jy"], cwd=ROOT, text=True)
+    off = (ROOT / "lib" / "jtq.jy").read_text(encoding="utf-8")
     return {"old": old, "kus": kus, "daha": daha, "off": off}
 
 
@@ -43,14 +45,15 @@ def main() -> None:
                 raise SystemExit(f"build failed {stem}: {r.stdout}\n{r.stderr}")
             manifest[stem] = {"elf_bytes": elf.stat().st_size, "sha256": hashlib.sha256(elf.read_bytes()).hexdigest()}
             print(stem, manifest[stem], flush=True)
+    # The runtime starts ./jtqk_worker from its working directory, so the bundle ships it under that name.
     worker = out_dir / "jtqk_worker_arm64"
-    manifest["jtqk_worker_arm64"] = {"elf_bytes": worker.stat().st_size, "sha256": hashlib.sha256(worker.read_bytes()).hexdigest()}
+    manifest["jtqk_worker"] = {"elf_bytes": worker.stat().st_size, "sha256": hashlib.sha256(worker.read_bytes()).hexdigest()}
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=1), encoding="utf-8")
     names = [f"{s}.elf" for s in ("old_speed", "old_quality", "kus_speed", "kus_quality", "daha_speed", "daha_quality", "off_speed", "off_quality")] + ["jtqk_worker_arm64", "manifest.json"]
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as t:
         for n in names:
-            t.add(out_dir / n, arcname=n)
+            t.add(out_dir / n, arcname=("jtqk_worker" if n == "jtqk_worker_arm64" else n))
     data = lzma.compress(buf.getvalue(), preset=9 | lzma.PRESET_EXTREME)
     (out_dir / "offload_bundle.tar.xz").write_bytes(data)
     print("bundle", len(data), hashlib.sha256(data).hexdigest())
