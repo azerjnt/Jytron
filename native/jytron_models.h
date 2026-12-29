@@ -353,11 +353,31 @@ static int jm_online_cpus(void) {
     return (int)n;
 }
 
+/* A cache entry is only reused when it is a complete GGUF. A zero-byte or
+ * truncated file (e.g. an interrupted conversion) is removed from the cache
+ * root so the pipeline re-creates it instead of silently returning it. */
+static bool jm_validate_gguf(const char *path, char *err, size_t errcap);
+static bool jm_cache_entry_ok(const char *path, const char *cache_dir, uint64_t *out_sz) {
+    uint64_t sz = 0;
+    if (!jm_file_exists_sz(path, &sz)) return false;
+    char err[160];
+    if (sz > 0 && jm_validate_gguf(path, err, sizeof(err))) {
+        if (out_sz) *out_sz = sz;
+        return true;
+    }
+    if (strncmp(path, cache_dir, strlen(cache_dir)) == 0 && path[strlen(cache_dir)] == '/') {
+        fprintf(stderr, "[jytron] removing invalid cache entry %s (%llu bytes): %s\n",
+                path, (unsigned long long)sz, sz == 0 ? "empty file" : err);
+        (void)unlink(path);
+    }
+    return false;
+}
+
 static bool jm_find_cached_file(const char *cache_dir, const char *filename, char *out, size_t cap, uint64_t *out_sz) {
     if (!jm_safe_filename(filename)) return false;
     char cand[1280];
     if ((size_t)snprintf(cand, sizeof(cand), "%s/%s", cache_dir, filename) < sizeof(cand)) {
-        if (jm_file_exists_sz(cand, out_sz)) {
+        if (jm_cache_entry_ok(cand, cache_dir, out_sz)) {
             snprintf(out, cap, "%s", cand);
             return true;
         }
@@ -1255,6 +1275,8 @@ static bool jm_resolve_jtq_model(const char *argv0, const char *spec, const char
     char jtq_name[640];
     snprintf(jtq_name, sizeof(jtq_name), "%s.%s.jtq.gguf", stem, JY_JTQ_TIERS[tier].name);
     if (jm_find_cached_file(cache_dir, jtq_name, out_path, pcap, &fsz)) {
+        fprintf(stderr, "[jytron] using cached %s model: %s (%.1f MiB)\n",
+                JY_JTQ_TIERS[tier].name, out_path, (double)fsz / (1024.0 * 1024.0));
         if (out_sz) *out_sz = fsz;
         return true;
     }
