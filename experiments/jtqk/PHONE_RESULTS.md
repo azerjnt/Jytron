@@ -16,8 +16,8 @@ commit `f41ac67a82abe14e6c16243ad7da19dae6ef34c5`, bundle SHA-256 `f135c3a0...b7
 Ratios (wall = old/new, CPU = old/new with Jytron + worker):
 
 - Offload vs old: **~23.9× faster**, **~16.5× less CPU** (26.7 s vs 1.6 s).
-- Offload vs Kusursuz: ~17.3× faster, ~12.8× less CPU.
-- Offload vs Daha da Kusursuz: ~9.7× faster, ~6.8× less CPU.
+- Offload vs Kusursuz: ~17.2× faster, ~11.9× less CPU.
+- Offload vs Daha da Kusursuz: ~9.7× faster, ~6.7× less CPU.
 
 Quality: all four variants produce identical quality output (full logits, `quality_equal`
 old/kus/daha/off all true) and identical token checksum (1122) in every speed run.
