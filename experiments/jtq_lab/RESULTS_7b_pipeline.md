@@ -4,7 +4,7 @@ Durum: devam ediyor. Bu dosya yalnızca ölçülmüş/gözlenmiş değerleri iç
 
 ## Ölçümler
 - RAM: toplam 5.89 GB, kullanılabilir ~1.3 GB (boşta, ölçüm anında). Swap 3.65 GB. CPU 8 çekirdek.
-- Boş disk: ~56.8 GB (başlangıç), ~44.5 GB (kısmi dosyalar silindikten sonra değil, ölçüm anında).
+- Boş disk: 56.8 GB (ilk ölçüm), 44.5 GB (kısmi dosya silindikten sonra, F16 indirmesi öncesi).
 - Depolama: sıralı okuma 444 MB/s (2 GB dosya, tamponlu); mmap rastgele 3 MB parça 903 MB/s.
   Not: dosya yeni yazıldığı için sayfa önbelleği etkisi olabilir; tekrar ölçülecek.
 - HF indirme (telefondan): Q8_0 8,098,525,184 B, SHA256 b36a4e1c…f685f (boyut eşleşti), ~6–8 MB/s, 1355 s.
