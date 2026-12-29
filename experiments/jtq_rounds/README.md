@@ -14,3 +14,6 @@ Notes:
   invalid and is not reported. Those runs were discarded and re-run with mmap on.
 - Harness: tools/jtq_round_bench.py (wraps tools/jtq_kusursuz_bench.py, speed driver without ts_st[25]=0).
 - The synthetic model's JTQ inner-loop share is not established; decisions need the real-model device runs.
+
+## Cleanup note
+The round candidate sources and the champion copy were removed from the tree after integration. Their history is kept in git (ecfeea4, e082b3e). The round JSON results are kept here as evidence.

@@ -1141,21 +1141,31 @@ fn jtq_matvec_range_fast_fd(fd, base_off, first_row, rows, cols)
       else
         mn = jtq_f16_to_f64(jtq_r16(off + 2))
         scale = jtq_f16_to_f64(jtq_r16(off + 4))
-        i = 0
-        while i < 256
-          q = 0
-          if p == 2
-            q = (u8_read(jtq_buf, off + 6 + i / 4) >> ((i & 3) * 2)) & 3
-          elif p == 4
-            q = (u8_read(jtq_buf, off + 6 + i / 2) >> ((i & 1) * 4)) & 15
-          elif p == 8
-            q = u8_read(jtq_buf, off + 6 + i)
-          else
-            return 0 - 36
+        if p == 8
+          # JTQ8 hot path: one byte per value, no per-value p dispatch and no
+          # scratch-array round trip.  Same operation order as the generic path.
+          base = off + 6
+          xb = done
+          i = 0
+          while i < 256
+            acc = acc + (mn + float(u8_read(jtq_buf, base + i)) * scale) * jtq_mv_x[xb + i]
+            i = i + 1
           end
-          jtq_fast_rec[0] = mn + float(q) * scale
-          acc = acc + jtq_fast_rec[0] * jtq_mv_x[done + i]
-          i = i + 1
+        else
+          i = 0
+          while i < 256
+            q = 0
+            if p == 2
+              q = (u8_read(jtq_buf, off + 6 + i / 4) >> ((i & 3) * 2)) & 3
+            elif p == 4
+              q = (u8_read(jtq_buf, off + 6 + i / 2) >> ((i & 1) * 4)) & 15
+            else
+              return 0 - 36
+            end
+            jtq_fast_rec[0] = mn + float(q) * scale
+            acc = acc + jtq_fast_rec[0] * jtq_mv_x[done + i]
+            i = i + 1
+          end
         end
       end
       off = off + n
