@@ -122,15 +122,15 @@ int jtqk_matvec_range_exact(const uint8_t *file, uint64_t file_size, uint64_t ba
     return (int)rows;
 }
 
-/* ---- int8 fast path (V2) --------------------------------------------------
+/* ---- int16 fast path (V2) --------------------------------------------------
  * sum((mn + qi*s) * x) = mn*sum(x) + s*sum(qi*x).  x is quantized per 256-block
- * to int8 (scale xs), qi*xq accumulates in int32.  Not bit-exact with the exact
+ * to int16 (scale xs); qi*xq accumulates in int32 (255*32767*256 < 2^31).  Not bit-exact with the exact
  * path; measured error ~0.3% per matvec.  Set JTQK_EXACT=1 to use the exact path.
  */
-static void jtqk_quant_x(const double *x, uint32_t cols, int8_t *xq, float *xs, double *sx, uint32_t ppb) {
+static void jtqk_quant_x(const double *x, uint32_t cols, int16_t *xq, float *xs, double *sx, uint32_t ppb) {
     uint32_t nb = cols >> 8;
     uint32_t L = 256 / ppb;
-    int8_t tmp[256];
+    int16_t tmp[256];
     for (uint32_t b = 0; b < nb; b++) {
         double amax = 0.0, s = 0.0;
         for (uint32_t i = 0; i < 256; i++) {
@@ -140,14 +140,14 @@ static void jtqk_quant_x(const double *x, uint32_t cols, int8_t *xq, float *xs, 
             s += v;
         }
         sx[b] = s;
-        float sc = amax > 0 ? (float)(amax / 127.0) : 1.0f;
+        float sc = amax > 0 ? (float)(amax / 32767.0) : 1.0f;
         xs[b] = sc;
         for (uint32_t i = 0; i < 256; i++) {
             double v = x[(b << 8) + i] / (double)sc;
             long k = (long)(v >= 0 ? v + 0.5 : v - 0.5);
-            if (k > 127) k = 127;
-            if (k < -127) k = -127;
-            tmp[i] = (int8_t)k;
+            if (k > 32767) k = 32767;
+            if (k < -32767) k = -32767;
+            tmp[i] = (int16_t)k;
         }
         /* plane order: index = k*L + j for value i = ppb*j + k */
         for (uint32_t i = 0; i < 256; i++) {
@@ -181,7 +181,7 @@ int jtqk_matvec_range(const uint8_t *file, uint64_t file_size, uint64_t base,
                       ((uint32_t)file[base + 14] << 16) | ((uint32_t)file[base + 15] << 24);
     if (cols != n_cols || first_row > n_rows || rows > n_rows - first_row) return -6;
     if (cols < 256 || (cols & 255) != 0) return -7;
-    int8_t *xq = malloc(cols);
+    int16_t *xq = malloc(sizeof(int16_t) * cols);
     float *xs = malloc(sizeof(float) * (cols >> 8));
     double *sx = malloc(sizeof(double) * (cols >> 8));
     if (!xq || !xs || !sx) { free(xq); free(xs); free(sx); return -15; }
@@ -213,7 +213,7 @@ int jtqk_matvec_range(const uint8_t *file, uint64_t file_size, uint64_t base,
             if (off + n > row_bytes) { rc = -12; break; }
             if (done + 256 > cols) { rc = -13; break; }
             uint32_t bi = (uint32_t)(done >> 8);
-            const int8_t *xb = xq + done;
+            const int16_t *xb = xq + done;
             if (mode == 1) {
                 uint16_t hb[256];
                 memcpy(hb, row_p + off + 2, 512);
@@ -235,7 +235,7 @@ int jtqk_matvec_range(const uint8_t *file, uint64_t file_size, uint64_t base,
                     uint32_t L = 256 / ppb;
                     for (uint32_t k = 0; k < ppb; k++) {
                         int32_t pd = 0;
-                        const int8_t *xp = xb + k * L;
+                        const int16_t *xp = xb + k * L;
                         uint32_t sh = k * bits;
                         for (uint32_t j = 0; j < L; j++) pd += (int32_t)((q[j] >> sh) & mask) * (int32_t)xp[j];
                         dot += pd;
