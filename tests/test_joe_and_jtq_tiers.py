@@ -310,7 +310,7 @@ class TestJoEAndJtqTiers(unittest.TestCase):
             self.assertEqual(types["blk.0.ffn_gate_inp.weight"], GGML_TYPE_F16)
 
     def test_vq4_iq8_vm_and_arm64_aot_parity_odd_rows(self) -> None:
-        """Verify JTQ4 (VQ4) & JTQ8 (IQ8) emit fast flags (64/128) and match exactly between VM & ARM64 AOT."""
+        """Verify v6 and fast JTQ tiers emit their flags and match between VM & ARM64 AOT."""
         with tempfile.TemporaryDirectory() as td:
             in_gguf = Path(td) / "odd_rows.gguf"
             rows, cols = 13, 256  # non-multiple-of-4 rows!
@@ -318,7 +318,7 @@ class TestJoEAndJtqTiers(unittest.TestCase):
                 in_gguf,
                 [("w.weight", (cols, rows), GGML_TYPE_F32, _make_f32_bytes(rows * cols))],
             )
-            for tier, expect_flag in (("JTQ4", 1024), ("JTQ8", 2048), ("vq4", 64), ("iq8", 128)):
+            for tier, expect_flag in (("JTQ2K", 256), ("JTQ4", 1024), ("JTQ8", 2048), ("vq4", 64), ("iq8", 128)):
                 out_gguf = Path(td) / f"odd_{tier}.gguf"
                 res = subprocess.run(
                     [GGUF2JTQ2_BIN, str(in_gguf), str(out_gguf), "--preset", tier, "--threads", "1"],

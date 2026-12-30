@@ -1,0 +1,5 @@
+# selfhost/jquant/jtq_v6_common.jy — shared v6 codec integration state
+# The converter sets this before including codec implementations.  Direct
+# codec execution keeps the historical self-tests; including a codec as a
+# library must not execute those self-tests.
+array j6_library_mode[1]

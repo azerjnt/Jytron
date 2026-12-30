@@ -52,6 +52,16 @@ fn ji_verify_manifest()
   ji_hash_file(23)
   str_put(ji_path, 0, "selfhost/jquant/gguf2jtq2.jy")
   ji_hash_file(28)
+  str_put(ji_path, 0, "selfhost/jquant/gguf2jtq2_report.jy")
+  ji_hash_file(35)
+  str_put(ji_path, 0, "selfhost/jquant/jtq_v6_common.jy")
+  ji_hash_file(32)
+  str_put(ji_path, 0, "selfhost/jquant/jtq2k.jy")
+  ji_hash_file(24)
+  str_put(ji_path, 0, "selfhost/jquant/jtq4k.jy")
+  ji_hash_file(24)
+  str_put(ji_path, 0, "selfhost/jquant/jtq8k.jy")
+  ji_hash_file(24)
   return ji_meta[1]
 end
 

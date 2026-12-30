@@ -12945,6 +12945,16 @@ fn parse_stmt()
       st[66] = 1
     end
     emit_pop_as_i64(2)
+    # Keep the self-hosted emitter in parity with the native AOT emitter:
+    # n is an element count, so validate it against both array lengths.
+    emit(ja_cmp_i(2, 0))
+    emit_bcond(11, st[28])
+    emit_load_i64(10, arr_elem[ia])
+    emit(ja_cmp_r(2, 10))
+    emit_bcond(8, st[28])
+    emit_load_i64(10, arr_elem[ib])
+    emit(ja_cmp_r(2, 10))
+    emit_bcond(8, st[28])
     emit_arr_base(0, arr_aoff[ia])
     emit_arr_base(1, arr_aoff[ib])
     if tri_op == 1

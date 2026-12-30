@@ -90,9 +90,13 @@ static int cmd_init(void) {
     return 0;
 }
 
+static int pkg_path_safe(const char *path) {
+    return path && path[0] != '\0' && path[0] != '/' && !strstr(path, "..");
+}
+
 static int cmd_add(const char *path) {
-    if (strstr(path, "..")) {
-        fprintf(stderr, "jytron-pkg: refusing path traversal '%s'\n", path);
+    if (!pkg_path_safe(path)) {
+        fprintf(stderr, "jytron-pkg: refusing path traversal or absolute path '%s'\n", path);
         return 3;
     }
     size_t len = 0;
@@ -122,6 +126,11 @@ static int cmd_verify(void) {
         if (line[0] == '#' || line[0] == '\n' || line[0] == '\r') continue;
         char path[512], exp_hex[128], caps[256];
         if (sscanf(line, "%511s %127s %255s", path, exp_hex, caps) < 2) continue;
+        if (!pkg_path_safe(path)) {
+            fprintf(stderr, "FAIL unsafe path: %s\n", path);
+            failed++;
+            continue;
+        }
         size_t len = 0;
         uint8_t *data = read_file_bytes(path, &len);
         if (!data) {

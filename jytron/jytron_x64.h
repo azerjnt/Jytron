@@ -47,7 +47,7 @@ typedef struct {
     int need_div0, need_file_err, need_s4_err, need_sha_err, need_range_err, need_stdin_err, need_net_err, need_oob_err;
     int need_sha_fn, need_png_fn, need_print_i64, need_print_f64, need_read_i64;
     int need_trig_fn, need_clock_fn, need_nproc_fn, need_dot_fn, need_pool_fn, need_line_fn, need_text_fn;
-    int need_find_byte_fn, need_json_int_fn;
+    int need_find_byte_fn, need_json_int_fn, need_sdot_i8_fn;
     int use_pool;
     int pool_min;
     uint64_t max_arena;
@@ -516,6 +516,51 @@ static inline void xcg_emit_png_fn(X64CG *cg) {
     xa_emit_png_fast_fn(&cg->a);
 }
 
+/* Signed division overflow has a defined result in the VM and ARM64 backend:
+ * INT64_MIN / -1 wraps to INT64_MIN and INT64_MIN % -1 is zero.  Avoid the
+ * x86 IDIV exception for that one operand pair while retaining normal IDIV
+ * semantics for every other input.  RAX=dividend, RCX=nonzero divisor. */
+static inline void xcg_emit_int_div(X64CG *cg, int remainder) {
+    int id = cg->lbl_seq++;
+    char normal[48], done[48];
+    snprintf(normal, sizeof(normal), ".x_idiv_normal_%d", id);
+    snprintf(done, sizeof(done), ".x_idiv_done_%d", id);
+    xa_mov_r64_imm(&cg->a, X_R8, 0x8000000000000000ULL);
+    xa_cmp_r64_r64(&cg->a, X_RAX, X_R8);
+    xa_jcc(&cg->a, XC_NE, normal);
+    xa_mov_r64_imm(&cg->a, X_R8, (uint64_t)-1);
+    xa_cmp_r64_r64(&cg->a, X_RCX, X_R8);
+    xa_jcc(&cg->a, XC_NE, normal);
+    xa_mov_r64_imm(&cg->a, X_RAX, remainder ? 0 : 0x8000000000000000ULL);
+    xa_jmp(&cg->a, done);
+    xa_label(&cg->a, normal);
+    xa_cqo(&cg->a);
+    xa_idiv_r64(&cg->a, X_RCX);
+    if (remainder) xa_mov_r64_r64(&cg->a, X_RAX, X_RDX);
+    xa_label(&cg->a, done);
+}
+
+/* .x_sdot_i8(a=RDI, b=RSI, n=RDX) -> RAX signed int64 dot product. */
+static inline void xcg_emit_sdot_i8_fn(X64CG *cg) {
+    xa_label(&cg->a, ".x_sdot_i8");
+    xa_xor_r64_r64(&cg->a, X_RAX, X_RAX);
+    xa_xor_r64_r64(&cg->a, X_RCX, X_RCX);
+    xa_label(&cg->a, ".x_sdot_i8_loop");
+    xa_cmp_r64_r64(&cg->a, X_RCX, X_RDX);
+    xa_jcc(&cg->a, XC_GE, ".x_sdot_i8_done");
+    xa_load8s(&cg->a, X_R8, X_RDI, 0);
+    xa_load8s(&cg->a, X_R9, X_RSI, 0);
+    xa_mov_r64_r64(&cg->a, X_R10, X_R8);
+    xa_imul_r64_r64(&cg->a, X_R10, X_R9);
+    xa_add_r64_r64(&cg->a, X_RAX, X_R10);
+    xa_add_r64_imm(&cg->a, X_RDI, 1);
+    xa_add_r64_imm(&cg->a, X_RSI, 1);
+    xa_add_r64_imm(&cg->a, X_RCX, 1);
+    xa_jmp(&cg->a, ".x_sdot_i8_loop");
+    xa_label(&cg->a, ".x_sdot_i8_done");
+    xa_ret(&cg->a);
+}
+
 /* Emit expression into RAX (int) or XMM0 (float) */
 static inline void xcg_emit_expr(X64CG *cg, const Expr *e, int want_float) {
     if (!e) { if (want_float) { xa_mov_r64_imm(&cg->a, X_RAX, 0); xa_movq_xmm_r64(&cg->a, 0, X_RAX); } else xa_mov_r64_imm(&cg->a, X_RAX, 0); return; }
@@ -690,13 +735,12 @@ static inline void xcg_emit_expr(X64CG *cg, const Expr *e, int want_float) {
                 else if (e->op == '/') {
                     cg->need_div0 = 1;
                     xa_test_r64(&cg->a, X_RCX); xa_jcc(&cg->a, XC_E, ".err_div0");
-                    xa_cqo(&cg->a); xa_idiv_r64(&cg->a, X_RCX);
+                    xcg_emit_int_div(cg, 0);
                 }
                 else if (e->op == '%') {
                     cg->need_div0 = 1;
                     xa_test_r64(&cg->a, X_RCX); xa_jcc(&cg->a, XC_E, ".err_div0");
-                    xa_cqo(&cg->a); xa_idiv_r64(&cg->a, X_RCX);
-                    xa_mov_r64_r64(&cg->a, X_RAX, X_RDX);
+                    xcg_emit_int_div(cg, 1);
                 }
                 if (want_float) xa_cvtsi2sd(&cg->a, 0, X_RAX);
             }
@@ -868,6 +912,34 @@ static inline void xcg_emit_expr(X64CG *cg, const Expr *e, int want_float) {
                         }
                     }
                     xa_call(&cg->a, ".x_json_int");
+                    if (want_float) xa_cvtsi2sd(&cg->a, 0, X_RAX);
+                    return;
+                }
+                case KBI_SDOT_I8: {
+                    int ia = xcg_find_var(cg, e->args[0]->name);
+                    int ib = xcg_find_var(cg, e->args[1]->name);
+                    if (ia < 0 || ib < 0) {
+                        xa_mov_r64_imm(&cg->a, X_RAX, 0);
+                        return;
+                    }
+                    cg->need_sdot_i8_fn = 1;
+                    cg->need_oob_err = 1;
+                    /* Unlike the ARM64 prescan path, the x86-64 backend does
+                     * not populate Expr.cval.  Evaluate the length expression
+                     * and validate it before any buffer access. */
+                    xcg_emit_expr(cg, e->args[2], 0);
+                    xa_mov_r64_r64(&cg->a, X_RDX, X_RAX);
+                    xa_test_r64(&cg->a, X_RDX); xa_jcc(&cg->a, XC_LE, ".err_oob");
+                    xa_cmp_r64_imm(&cg->a, X_RDX, cg->vars[ia].bytes_len);
+                    xa_jcc(&cg->a, XC_G, ".err_oob");
+                    xa_cmp_r64_imm(&cg->a, X_RDX, cg->vars[ib].bytes_len);
+                    xa_jcc(&cg->a, XC_G, ".err_oob");
+                    xa_mov_r64_r64(&cg->a, X_R8, X_RDX);
+                    xa_and_r64_imm(&cg->a, X_R8, 15);
+                    xa_jcc(&cg->a, XC_NE, ".err_oob");
+                    xa_lea(&cg->a, X_RDI, X_R15, (int32_t)cg->vars[ia].slot_off);
+                    xa_lea(&cg->a, X_RSI, X_R15, (int32_t)cg->vars[ib].slot_off);
+                    xa_call(&cg->a, ".x_sdot_i8");
                     if (want_float) xa_cvtsi2sd(&cg->a, 0, X_RAX);
                     return;
                 }
@@ -2280,6 +2352,7 @@ static inline int kx64_compile(const Program *prog, const char *out_path, int no
     if (cg.need_text_fn)   xa_emit_text_fn(&cg.a);
     if (cg.need_find_byte_fn) xa_emit_find_byte_fn(&cg.a);
     if (cg.need_json_int_fn)  xa_emit_json_int_fn(&cg.a);
+    if (cg.need_sdot_i8_fn)   xcg_emit_sdot_i8_fn(&cg);
     if (prog->has_serve_net) cg.need_file_err = 1;
 
     if (cg.need_oob_err)   { xa_label(&cg.a, ".err_oob");   xa_mov_r64_imm(&cg.a, X_RDI, 2); xa_mov_r64_imm(&cg.a, X_RAX, 231); xa_syscall(&cg.a); }

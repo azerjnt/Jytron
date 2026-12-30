@@ -18,6 +18,17 @@ f32 jtq_quality[8]
 f32 jtq_mv_x[28672]
 f32 jtq_mv_out[32768]
 f32 jtq_row_out[28672]
+# One-element scratch used by the direct row dot.  Keeping the FP32 rounding
+# step here is important: it is the same rounding as jtq_rec/jtq_row_out in
+# the reference decode-then-dot path.
+f32 jtq_fast_rec[1]
+
+# FP16 decode cache for the direct row path.  The array is zero-initialized
+# by both the VM and AOT loader.  A zero entry means "not cached yet" except
+# for the two FP16 zero encodings, which are handled explicitly in the loop.
+# Values are stored through FP32 so a cache hit has exactly the same rounding
+# as the reference jtq_rec[] decode.
+f32 jtq_f16_lut[65536]
 
 fn jtq_profile_ok(p)
   if p == 2
@@ -313,6 +324,37 @@ end
 # Encode one 256-value block.  threshold is relative RMSE (0..1); a negative
 # value selects the profile default.  The error is measured with the exact
 # FP16 min/scale values that will be written, not with unrounded intermediates.
+# Squared error of quantizing jtq_vals with range [lo,hi] (FP16 min/scale).
+fn jtq_clip_sse(p, lo, hi)
+  levels = 3
+  if p == 4
+    levels = 15
+  elif p == 8
+    levels = 255
+  end
+  min_q = jtq_f16_to_f64(jtq_f64_to_f16(lo))
+  scale_q = jtq_f16_to_f64(jtq_f64_to_f16((hi - lo) / float(levels)))
+  if scale_q <= 0.0
+    return 1000000000.0
+  end
+  s = 0.0
+  i = 0
+  while i < 256
+    v = jtq_vals[i]
+    q = int((v - min_q) / scale_q + 0.5)
+    if q < 0
+      q = 0
+    end
+    if q > levels
+      q = levels
+    end
+    df = v - (min_q + float(q) * scale_q)
+    s = s + df * df
+    i = i + 1
+  end
+  return s
+end
+
 fn jtq_encode_block(p, threshold)
   if jtq_profile_ok(p) == 0
     return 0 - 1
@@ -321,10 +363,14 @@ fn jtq_encode_block(p, threshold)
     return jtq_encode_fp16_block()
   end
   if threshold < 0.0
+    # Defaults re-derived from real Qwen2.5-7B weights with clip search
+    # (experiments/jtq_lab/RESULTS_7b_pipeline.md): the p=4 gate of 0.08 is
+    # below the 4-bit format's own error (0.10-0.16), so it rejected almost
+    # every block.  Provisional until end-to-end quality is measured.
     if p == 2
-      threshold = 0.40
+      threshold = 0.45
     elif p == 4
-      threshold = 0.08
+      threshold = 0.20
     else
       threshold = 0.02
     end
@@ -366,6 +412,37 @@ fn jtq_encode_block(p, threshold)
     levels = 15
   elif p == 8
     levels = 255
+  end
+  # Clip search: shrink the [mn,mx] range symmetrically and keep the range
+  # with the least squared error after FP16 rounding of min and scale.
+  # Outliers saturate; the per-block threshold check below still guards the
+  # result, so the decoder format is unchanged.
+  if mn < mx
+    best_err = -1.0
+    best_lo = mn
+    best_hi = mx
+    ci = 0
+    while ci < 13
+      cf = 1.0 - 0.05 * float(ci)
+      hh = (1.0 - cf) / 2.0 * (mx - mn)
+      lo_c = mn + hh
+      hi_c = mx - hh
+      e_c = jtq_clip_sse(p, lo_c, hi_c)
+      if best_err < 0.0
+        best_err = e_c
+        best_lo = lo_c
+        best_hi = hi_c
+      else
+        if e_c < best_err
+          best_err = e_c
+          best_lo = lo_c
+          best_hi = hi_c
+        end
+      end
+      ci = ci + 1
+    end
+    mn = best_lo
+    mx = best_hi
   end
   min_h = jtq_f64_to_f16(mn)
   min_q = jtq_f16_to_f64(min_h)
@@ -970,9 +1047,53 @@ fn jtq_decode_row_fd(fd, base_off, row, cols)
   return 0
 end
 
-# Compute a contiguous range of rows.  first_row is relative to the tensor,
-# while rows is the number of output rows (it need not equal tensor rows).
-fn jtq_matvec_range_fd(fd, base_off, first_row, rows, cols)
+# Read the offset entries needed by a range in bounded chunks.  The existing
+# row-offset array is scratch during inference; conversion code reloads it
+# before writing.  This avoids two small file reads for every row while keeping
+# the on-disk format and offset semantics unchanged.
+fn jtq_read_range_offsets(fd, base_off, first_row, rows)
+  if first_row < 0
+    return 0 - 1
+  end
+  if rows < 0
+    return 0 - 2
+  end
+  if first_row > 999999
+    return 0 - 3
+  end
+  if rows > 999999 - first_row
+    return 0 - 4
+  end
+  done = 0
+  while done <= rows
+    count = rows + 1 - done
+    if count > 8192
+      count = 8192
+    end
+    bytes = count * 8
+    got = file_read_at(jtq_buf, fd, base_off + 40 + (first_row + done) * 8, bytes)
+    if got != bytes
+      return 0 - 1
+    end
+    i = 0
+    while i < count
+      jtq_row_offsets[first_row + done + i] = jtq_r64(i * 8)
+      i = i + 1
+    end
+    done = done + count
+  end
+  return 0
+end
+
+# Compute a contiguous range directly from JTQ blocks.  A valid row at the
+# public matvec width limit occupies at most 57,568 bytes (112 FP16 blocks),
+# so the complete row can be read into the existing 65,536-byte scratch once.
+# The reference path decodes into FP32 arrays and then dots; this path keeps
+# the same FP32 value rounding and left-to-right FP64 accumulation.  FP16
+# values use a lazy direct-addressed FP32 cache, avoiding a conversion function
+# call for every weight after its first occurrence.  Larger malformed row
+# spans are rejected instead of overflowing the scratch buffer.
+fn jtq_matvec_range_fast_fd(fd, base_off, first_row, rows, cols)
   if rows < 1
     return 0 - 40
   end
@@ -1001,20 +1122,402 @@ fn jtq_matvec_range_fd(fd, base_off, first_row, rows, cols)
   if rows > jtq_meta[1] - first_row
     return 0 - 44
   end
+  rc = jtq_read_range_offsets(fd, base_off, first_row, rows)
+  if rc != 0
+    return rc
+  end
+  p = jtq_meta[0]
+  payload_end = jtq_meta[4] + jtq_meta[5]
   r = 0
   while r < rows
-    rc = jtq_decode_row_fd(fd, base_off, first_row + r, cols)
-    if rc != 0
-      return rc
+    row = first_row + r
+    start = jtq_row_offsets[row]
+    finish = jtq_row_offsets[row + 1]
+    if start < 0
+      return start
     end
+    if finish < 0
+      return finish
+    end
+    if start < jtq_meta[4]
+      return 0 - 33
+    end
+    if finish <= start
+      return 0 - 34
+    end
+    if finish > payload_end
+      return 0 - 34
+    end
+    row_bytes = finish - start
+    if row_bytes > 65536
+      return 0 - 45
+    end
+    got = file_read_at(jtq_buf, fd, base_off + start, row_bytes)
+    if got != row_bytes
+      return 0 - 2
+    end
+    off = 0
+    done = 0
     acc = 0.0
-    i = 0
-    while i < cols
-      acc = acc + jtq_row_out[i] * jtq_mv_x[i]
-      i = i + 1
+    while off < row_bytes
+      if off + 2 > row_bytes
+        return 0 - 1
+      end
+      mode = jtq_r16(off)
+      if mode == 1
+        n = 514
+      else
+        if mode != 0
+          return 0 - 36
+        end
+        n = jtq_block_bytes(p, mode)
+        if n < 0
+          return n
+        end
+      end
+      if off + n > row_bytes
+        return 0 - 35
+      end
+      if done + 256 > cols
+        return 0 - 37
+      end
+      if mode == 1
+        i = 0
+        while i < 256
+          # Inline the half-word read: a function call here dominated the
+          # original interpreter loop.  FP16 nonzero values are never FP32
+          # zero, so zero is a safe lazy-cache sentinel.
+          h = u8_read(jtq_buf, off + 2 + i * 2) | (u8_read(jtq_buf, off + 3 + i * 2) << 8)
+          v = jtq_f16_lut[h]
+          if v == 0.0
+            if h == 32768
+              # Preserve negative zero; positive zero is already the array's
+              # zero-initialized value.
+              v = bits_f64(0x8000000000000000)
+            elif h != 0
+              # Store and reload through FP32, exactly like jtq_rec[] in the
+              # reference decoder, before doing the FP64 multiply.
+              jtq_f16_lut[h] = jtq_f16_to_f64(h)
+              v = jtq_f16_lut[h]
+            end
+          end
+          acc = acc + v * jtq_mv_x[done + i]
+          i = i + 1
+        end
+      else
+        mn = jtq_f16_to_f64(jtq_r16(off + 2))
+        scale = jtq_f16_to_f64(jtq_r16(off + 4))
+        if p == 8
+          # JTQ8 hot path: one byte per value, no per-value p dispatch and no
+          # scratch-array round trip.  Same operation order as the generic path.
+          base = off + 6
+          xb = done
+          i = 0
+          while i < 256
+            acc = acc + (mn + float(u8_read(jtq_buf, base + i)) * scale) * jtq_mv_x[xb + i]
+            i = i + 1
+          end
+        else
+          i = 0
+          while i < 256
+            q = 0
+            if p == 2
+              q = (u8_read(jtq_buf, off + 6 + i / 4) >> ((i & 3) * 2)) & 3
+            elif p == 4
+              q = (u8_read(jtq_buf, off + 6 + i / 2) >> ((i & 1) * 4)) & 15
+            else
+              return 0 - 36
+            end
+            jtq_fast_rec[0] = mn + float(q) * scale
+            acc = acc + jtq_fast_rec[0] * jtq_mv_x[done + i]
+            i = i + 1
+          end
+        end
+      end
+      off = off + n
+      done = done + 256
+    end
+    if done != cols
+      return 0 - 38
     end
     jtq_mv_out[r] = acc
     r = r + 1
   end
   return rows
+end
+# Compute a contiguous range of rows through the optimized direct path.
+# When the jtqk worker is available it runs the native kernel (p=2/4/8/16,
+# cols a multiple of 256). Any failure falls back to the in-runtime fast path,
+# so results never depend on the worker being present.
+fn jtq_matvec_range_fd(fd, base_off, first_row, rows, cols)
+  if cols >= 256
+    if cols <= 28672
+      if rows >= 1
+        if rows <= 32768
+          if cols % 256 == 0
+            if jqk_ensure(fd) == 1
+              rc = jqk_matvec(base_off, first_row, rows, cols)
+              if rc == rows
+                return rc
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+  return jtq_matvec_range_fast_fd(fd, base_off, first_row, rows, cols)
+end
+
+# ---------------------------------------------------------------------------
+# jtqk worker client (native JTQ kernel offload).
+# The worker binary ./jtqk_worker runs beside the process. It is started with
+# the existing spawn builtin (through /bin/sh, backgrounded), reads the model
+# through /proc/<pid>/fd/<fd>, and exits by itself once this process is gone.
+#   request file : u64 seq | u64 base | u64 first | u64 rows | u64 cols | f64 bits x[cols]
+#   response file: u64 seq | f64 bits out[rows]   (worker writes seq last;
+#                  seq 0 is the ready marker written at worker start)
+# File names carry this process pid, so two processes in one directory do not clash.
+pack8 jqk_req[262208]
+pack8 jqk_res[262208]
+pack8 jqk_pq[128]
+pack8 jqk_pr[128]
+pack8 jqk_pb[64]
+pack8 jqk_pw[64]
+pack8 jqk_pth[64]
+pack8 jqk_args[1024]
+array jqk_seq_v[2]
+array jqk_state[1]
+array jqk_fd[2]
+array jqk_wpid[1]
+
+# Decimal digits of v written at off in buffer sel (0=args, 1=req name, 2=res name).
+# Returns the new offset.
+fn jqk_dec_len(v)
+  n = 1
+  t = v
+  while t >= 10
+    t = t / 10
+    n = n + 1
+  end
+  return n
+end
+
+fn jqk_put_dec(sel, off, v)
+  n = jqk_dec_len(v)
+  i = n - 1
+  t = v
+  while i >= 0
+    if sel == 0
+      u8_write(jqk_args, off + i, 48 + t % 10)
+    end
+    if sel == 1
+      u8_write(jqk_pq, off + i, 48 + t % 10)
+    end
+    if sel == 2
+      u8_write(jqk_pr, off + i, 48 + t % 10)
+    end
+    if sel == 3
+      u8_write(jqk_pw, off + i, 48 + t % 10)
+    end
+    t = t / 10
+    i = i - 1
+  end
+  return off + n
+end
+
+# Reads this process pid from /proc/self/stat. Returns 0 on failure.
+fn jqk_read_pid()
+  n = str_put(jqk_pb, 0, "/proc/self/stat")
+  fd = file_open(jqk_pb, n)
+  if fd < 0
+    return 0
+  end
+  got = file_read_at(jqk_pb, fd, 0, 40)
+  file_close(fd)
+  pid = 0
+  i = 0
+  while i < got
+    b = u8_read(jqk_pb, i)
+    if b < 48
+      break
+    end
+    if b > 57
+      break
+    end
+    pid = pid * 10 + (b - 48)
+    i = i + 1
+  end
+  return pid
+end
+
+# Opens (creating) the request and response files named for this pid.
+fn jqk_open(lq, lr)
+  jqk_fd[0] = file_open_wr(jqk_pq, lq)
+  # file_open_wr is write-only; create the response file that way, then reopen it for reading.
+  t = file_open_wr(jqk_pr, lr)
+  if t < 0
+    return 0 - 2
+  end
+  file_close(t)
+  jqk_fd[1] = file_open(jqk_pr, lr)
+  if jqk_fd[0] < 0
+    return 0 - 1
+  end
+  if jqk_fd[1] < 0
+    return 0 - 2
+  end
+  jqk_seq_v[0] = 0
+  u64_write(jqk_req, 0, 0)
+  return 0
+end
+
+# Returns rows on success; fills jtq_mv_out[0..rows-1] (FP32 storage, exact).
+# The caller has already filled jtq_mv_x[0..cols-1].
+fn jqk_matvec(base, first, rows, cols)
+  jqk_seq_v[0] = jqk_seq_v[0] + 1
+  seq = jqk_seq_v[0]
+  u64_write(jqk_req, 8, base)
+  u64_write(jqk_req, 16, first)
+  u64_write(jqk_req, 24, rows)
+  u64_write(jqk_req, 32, cols)
+  i = 0
+  while i < cols
+    u64_write(jqk_req, 40 + i * 8, f64_bits(jtq_mv_x[i]))
+    i = i + 1
+  end
+  # Bytes 0..8 still hold the old seq while the payload is written; the new seq goes last.
+  if file_write_at(jqk_req, jqk_fd[0], 0, 40 + cols * 8) != 40 + cols * 8
+    return 0 - 3
+  end
+  u64_write(jqk_req, 0, seq)
+  if file_write_at(jqk_req, jqk_fd[0], 0, 8) != 8
+    return 0 - 4
+  end
+  spins = 0
+  while spins < 5000000
+    # A short read means the worker has not written a response yet; keep waiting.
+    if file_read_at(jqk_res, jqk_fd[1], 0, 8) == 8
+      if u64_read(jqk_res, 0) == seq
+        break
+      end
+    end
+    spins = spins + 1
+    # Every 20000 polls, check that the worker process still exists.
+    if spins % 20000 == 0
+      if jqk_worker_alive() == 0
+        spins = 5000000
+        break
+      end
+    end
+  end
+  if spins >= 5000000
+    # Worker is gone or stuck: latch offload off for the rest of the run.
+    jqk_state[0] = 2
+    return 0 - 6
+  end
+  if file_read_at(jqk_res, jqk_fd[1], 8, rows * 8) != rows * 8
+    return 0 - 7
+  end
+  r = 0
+  while r < rows
+    b = u64_read(jqk_res, r * 8)
+    if b == 0 - 1
+      return 0 - 8
+    end
+    jtq_mv_out[r] = float(bits_f64(b))
+    r = r + 1
+  end
+  return rows
+end
+
+# 1 while the worker process (pid from its ready marker) exists, else 0.
+fn jqk_worker_alive()
+  o = str_put(jqk_pw, 0, "/proc/")
+  o = jqk_put_dec(3, o, jqk_wpid[0])
+  o = o + str_put(jqk_pw, o, "/stat")
+  t = file_open(jqk_pw, o)
+  if t < 0
+    return 0
+  end
+  file_close(t)
+  return 1
+end
+
+# Starts the worker once per process. state: 0 untried, 1 ready, 2 off.
+fn jqk_ensure(fd)
+  if jqk_state[0] == 1
+    return 1
+  end
+  if jqk_state[0] == 2
+    return 0
+  end
+  jqk_state[0] = 2
+  pid = jqk_read_pid()
+  if pid <= 0
+    return 0
+  end
+  # Worker binary must exist in the working directory.
+  n = str_put(jqk_pb, 0, "./jtqk_worker")
+  t = file_open(jqk_pb, n)
+  if t < 0
+    return 0
+  end
+  file_close(t)
+  # Request and response file names: jtqk_<pid>_req.bin / jtqk_<pid>_res.bin.
+  o = str_put(jqk_pq, 0, "jtqk_")
+  o = jqk_put_dec(1, o, pid)
+  o = o + str_put(jqk_pq, o, "_req.bin")
+  lq = o
+  o = str_put(jqk_pr, 0, "jtqk_")
+  o = jqk_put_dec(2, o, pid)
+  o = o + str_put(jqk_pr, o, "_res.bin")
+  lr = o
+  if jqk_open(lq, lr) != 0
+    return 0
+  end
+  # Command for sh -c, backgrounded and detached from stdio so pipes close at once:
+  #   ./jtqk_worker /proc/<pid>/fd/<fd> jtqk_<pid>_req.bin jtqk_<pid>_res.bin <pid> </dev/null >/dev/null 2>&1 &
+  a = str_put(jqk_args, 0, "sh")
+  u8_write(jqk_args, a, 0)
+  a = a + 1
+  a = a + str_put(jqk_args, a, "-c")
+  u8_write(jqk_args, a, 0)
+  a = a + 1
+  a = a + str_put(jqk_args, a, "./jtqk_worker /proc/")
+  a = jqk_put_dec(0, a, pid)
+  a = a + str_put(jqk_args, a, "/fd/")
+  a = jqk_put_dec(0, a, fd)
+  a = a + str_put(jqk_args, a, " jtqk_")
+  a = jqk_put_dec(0, a, pid)
+  a = a + str_put(jqk_args, a, "_req.bin jtqk_")
+  a = jqk_put_dec(0, a, pid)
+  a = a + str_put(jqk_args, a, "_res.bin ")
+  a = jqk_put_dec(0, a, pid)
+  a = a + str_put(jqk_args, a, " </dev/null >/dev/null 2>&1 &")
+  u8_write(jqk_args, a, 0)
+  alen = a + 1
+  # /bin/sh first; Android system shell as the fallback.
+  pl = str_put(jqk_pth, 0, "/bin/sh")
+  rc = spawn(jqk_pth, jqk_args, pl, alen)
+  if rc != 0
+    pl = str_put(jqk_pth, 0, "/system/bin/sh")
+    rc = spawn(jqk_pth, jqk_args, pl, alen)
+    if rc != 0
+      return 0
+    end
+  end
+  # Wait for the ready marker (response seq 0 | worker pid). Bounded: a worker that never starts leaves offload off.
+  spins = 0
+  while spins < 2000000
+    if file_read_at(jqk_res, jqk_fd[1], 0, 16) == 16
+      if u64_read(jqk_res, 0) == 0
+        jqk_wpid[0] = u64_read(jqk_res, 8)
+        jqk_state[0] = 1
+        return 1
+      end
+    end
+    spins = spins + 1
+  end
+  return 0
 end

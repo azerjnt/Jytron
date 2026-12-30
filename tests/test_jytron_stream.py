@@ -618,7 +618,10 @@ class TestJytronV2(unittest.TestCase):
             pkg_dir = os.path.join(td, "pkg")
             os.makedirs(pkg_dir)
             self.assertEqual(subprocess.run([pkg_bin, "init"], cwd=pkg_dir, capture_output=True).returncode, 0)
-            self.assertEqual(subprocess.run([pkg_bin, "add", str(ex / "v21_shape_match.ktp")], cwd=pkg_dir, capture_output=True).returncode, 0)
+            # jytron-pkg refuses absolute paths on purpose; add the example by a relative name.
+            import shutil
+            shutil.copy(str(ex / "v21_shape_match.ktp"), os.path.join(pkg_dir, "v21_shape_match.ktp"))
+            self.assertEqual(subprocess.run([pkg_bin, "add", "v21_shape_match.ktp"], cwd=pkg_dir, capture_output=True).returncode, 0)
             pv = subprocess.run([pkg_bin, "verify"], cwd=pkg_dir, capture_output=True, text=True)
             self.assertEqual(pv.returncode, 0)
             self.assertIn("verify ok", pv.stdout)

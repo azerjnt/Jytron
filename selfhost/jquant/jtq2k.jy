@@ -17,11 +17,13 @@
 #   - Adds zero-bit per-tensor auto-WHT32 (32-pt sign-flipped FWHT).
 
 include "vq2d.jy"
+include "jtq_v6_common.jy"
 
-# Pure-Jytron float buffers (IEEE-754 f64_bits stored in int64 arrays)
-array j2k_w[1024]
-array j2k_x[1024]
-array j2k_dq[1024]
+# Pure-Jytron float buffers (IEEE-754 f64_bits stored in int64 arrays).
+# Converter rows may contain up to 28672 logical columns.
+array j2k_w[28672]
+array j2k_x[28672]
+array j2k_dq[28672]
 array j2k_tmp[256]
 array j2k_scales[16]
 array j2k_mins[16]
@@ -30,11 +32,11 @@ array j2k_Lall[256]
 array j2k_Lsub[16]
 array j2k_Laux[16]
 array j2k_mk[2]
-array j2k_qx[1024]
+array j2k_qx[28672]
 array j2k_bsum[64]
 array j2k_xd[32]
-# Up to 16 rows x 1024 cols = 64 blocks * 84 B = 5376 B
-array j2k_blob[5376]
+# One maximum-width converter row: 28672 / 256 blocks * 84 B.
+array j2k_blob[9408]
 
 fn j2k_wht_sign(idx)
   h = ((idx & 255) * 2654435761) & 0xFFFFFFFF
@@ -55,18 +57,18 @@ fn j2k_fwht32_tmp(base)
       while j < ln
         a = bits_f64(j2k_tmp[base + i + j])
         b = bits_f64(j2k_tmp[base + i + j + ln])
-        j2k_tmp[base + i + j] = f64_bits(a + b)
-        j2k_tmp[base + i + j + ln] = f64_bits(a - b)
+        j2k_tmp[base + i + j] = f64_bits(jq_f32_bits_to_f64(jq_f64_to_f32_bits(a + b)))
+        j2k_tmp[base + i + j + ln] = f64_bits(jq_f32_bits_to_f64(jq_f64_to_f32_bits(a - b)))
         j = j + 1
       end
       i = i + step
     end
     ln = step
   end
-  inv = 0.1767766952966369
+  inv = jq_f32_bits_to_f64(1043662067)
   i = 0
   while i < 32
-    j2k_tmp[base + i] = f64_bits(bits_f64(j2k_tmp[base + i]) * inv)
+    j2k_tmp[base + i] = f64_bits(jq_f32_bits_to_f64(jq_f64_to_f32_bits(bits_f64(j2k_tmp[base + i]) * inv)))
     i = i + 1
   end
   return 0
@@ -75,7 +77,7 @@ end
 fn j2k_wht32_fwd_from_w(woff)
   i = 0
   while i < 256
-    j2k_tmp[i] = f64_bits(bits_f64(j2k_w[woff + i]) * j2k_wht_sign(i))
+    j2k_tmp[i] = f64_bits(j2k_f32_rt(bits_f64(j2k_w[woff + i]) * j2k_wht_sign(i)))
     i = i + 1
   end
   i = 0
@@ -94,7 +96,7 @@ fn j2k_wht32_inv_to_dq(doff)
   end
   i = 0
   while i < 256
-    j2k_dq[doff + i] = f64_bits(bits_f64(j2k_tmp[i]) * j2k_wht_sign(i))
+    j2k_dq[doff + i] = f64_bits(j2k_f32_rt(bits_f64(j2k_tmp[i]) * j2k_wht_sign(i)))
     i = i + 1
   end
   return 0
@@ -102,6 +104,14 @@ end
 
 fn j2k_f32_rt(v)
   return jq_f32_bits_to_f64(jq_f64_to_f32_bits(v))
+end
+
+fn j2k_rint_even(v)
+  return jq_rint_even(j2k_f32_rt(v))
+end
+
+fn j2k_f32_to_f16(v)
+  return jq_f64_to_f16(j2k_f32_rt(v))
 end
 
 fn j2k_f16_rt(v)
@@ -187,8 +197,9 @@ fn j2k_make_qkx2_l2(src_is_tmp, base)
     j2k_mk[1] = f64_bits(0.0 - mn)
     return 0
   end
-  iscale = 3.0 / (mx - mn)
-  scale = 1.0 / iscale
+  den = j2k_f32_rt(mx - mn)
+  iscale = j2k_f32_rt(3.0 / den)
+  scale = j2k_f32_rt(1.0 / iscale)
   best_err = 0.0
   i = 0
   while i < 16
@@ -198,7 +209,8 @@ fn j2k_make_qkx2_l2(src_is_tmp, base)
     else
       xv = bits_f64(j2k_w[base + i])
     end
-    l = jq_rint_even(iscale * (xv - mn))
+    delta = j2k_f32_rt(xv - mn)
+    l = jq_rint_even(j2k_f32_rt(iscale * delta))
     if l < 0
       l = 0
     end
@@ -212,7 +224,10 @@ fn j2k_make_qkx2_l2(src_is_tmp, base)
   end
   ist = 0
   while ist <= 5
-    sc_try = (-0.4 + 0.25 * float(ist) + 3.0) / (mx - mn)
+    den = j2k_f32_rt(mx - mn)
+    num = j2k_f32_rt(j2k_f32_rt(0.0 - 0.4) + j2k_f32_rt(0.25 * float(ist)))
+    num = j2k_f32_rt(num + 3.0)
+    sc_try = j2k_f32_rt(num / den)
     sum_l = 0.0
     sum_l2 = 0.0
     sum_xl = 0.0
@@ -224,7 +239,8 @@ fn j2k_make_qkx2_l2(src_is_tmp, base)
       else
         xv = bits_f64(j2k_w[base + i])
       end
-      l = jq_rint_even(sc_try * (xv - mn))
+      delta = j2k_f32_rt(xv - mn)
+      l = jq_rint_even(j2k_f32_rt(sc_try * delta))
       if l < 0
         l = 0
       end
@@ -270,14 +286,14 @@ fn j2k_make_qkx2_l2(src_is_tmp, base)
           i = i + 1
         end
         best_err = err
-        scale = tsc
-        mn = tmn
+        scale = j2k_f32_rt(tsc)
+        mn = j2k_f32_rt(tmn)
       end
     end
     ist = ist + 1
   end
   j2k_mk[0] = f64_bits(scale)
-  j2k_mk[1] = f64_bits(0.0 - mn)
+  j2k_mk[1] = f64_bits(j2k_f32_rt(0.0 - mn))
   return 0
 end
 
@@ -314,11 +330,11 @@ fn j2k_encode_blk(woff, boff, use_wht)
   end
   best_d = 0.0
   if max_scale > 0.0
-    best_d = max_scale / 15.0
+    best_d = j2k_f32_rt(max_scale / 15.0)
   end
   best_dm = 0.0
   if max_min > 0.0
-    best_dm = max_min / 15.0
+    best_dm = j2k_f32_rt(max_min / 15.0)
   end
   if best_d > 0.0
     d0 = best_d
@@ -326,13 +342,13 @@ fn j2k_encode_blk(woff, boff, use_wht)
     best_err = 1000000000000000000000000000000.0
     cs = 0
     while cs < 5
-      fac = 0.76 + 0.06 * float(cs)
-      cd = d0 * fac
-      cdm = dm0 * fac
+      fac = j2k_f32_rt(0.76 + j2k_f32_rt(0.06 * float(cs)))
+      cd = j2k_f32_rt(d0 * fac)
+      cdm = j2k_f32_rt(dm0 * fac)
       err = 0.0
       j = 0
       while j < 16
-        sq = jq_rint_even(bits_f64(j2k_scales[j]) / cd)
+        sq = j2k_rint_even(bits_f64(j2k_scales[j]) / cd)
         if sq > 15
           sq = 15
         end
@@ -341,7 +357,7 @@ fn j2k_encode_blk(woff, boff, use_wht)
         end
         mq = 0
         if cdm > 0.0
-          mq = jq_rint_even(bits_f64(j2k_mins[j]) / cdm)
+          mq = j2k_rint_even(bits_f64(j2k_mins[j]) / cdm)
           if mq > 15
             mq = 15
           end
@@ -349,14 +365,14 @@ fn j2k_encode_blk(woff, boff, use_wht)
             mq = 0
           end
         end
-        dl = cd * float(sq)
-        ml = cdm * float(mq)
+        dl = j2k_f32_rt(cd * float(sq))
+        ml = j2k_f32_rt(cdm * float(mq))
         l = 0
         while l < 16
           xv = j2k_xb(src_tmp, woff, j * 16 + l)
           lq = 0
           if dl > 0.0
-            lq = jq_rint_even((xv + ml) / dl)
+            lq = j2k_rint_even(j2k_f32_rt(xv + ml) / dl)
             if lq < 0
               lq = 0
             end
@@ -380,10 +396,10 @@ fn j2k_encode_blk(woff, boff, use_wht)
   end
   d16 = 0
   if best_d > 0.0
-    isc = 1.0 / best_d
+    isc = j2k_f32_rt(1.0 / best_d)
     j = 0
     while j < 16
-      lq = jq_rint_even(isc * bits_f64(j2k_scales[j]))
+      lq = j2k_rint_even(j2k_f32_rt(isc * bits_f64(j2k_scales[j])))
       if lq > 15
         lq = 15
       end
@@ -393,7 +409,7 @@ fn j2k_encode_blk(woff, boff, use_wht)
       j2k_qsc[j] = lq
       j = j + 1
     end
-    d16 = jq_f64_to_f16(best_d)
+    d16 = j2k_f32_to_f16(best_d)
   else
     j = 0
     while j < 16
@@ -403,10 +419,10 @@ fn j2k_encode_blk(woff, boff, use_wht)
   end
   dm16 = 0
   if best_dm > 0.0
-    isc = 1.0 / best_dm
+    isc = j2k_f32_rt(1.0 / best_dm)
     j = 0
     while j < 16
-      lq = jq_rint_even(isc * bits_f64(j2k_mins[j]))
+      lq = j2k_rint_even(j2k_f32_rt(isc * bits_f64(j2k_mins[j])))
       if lq > 15
         lq = 15
       end
@@ -416,7 +432,7 @@ fn j2k_encode_blk(woff, boff, use_wht)
       j2k_qsc[j] = j2k_qsc[j] | (lq << 4)
       j = j + 1
     end
-    dm16 = jq_f64_to_f16(best_dm)
+    dm16 = j2k_f32_to_f16(best_dm)
   end
   # 3-pass alternating coordinate descent on (L, sc/m, d/dm)
   ps = 0
@@ -425,7 +441,7 @@ fn j2k_encode_blk(woff, boff, use_wht)
     dm = jq_f16_to_f64(dm16)
     j = 0
     while j < 16
-      dl = d * float(j2k_qsc[j] & 15)
+      dl = j2k_f32_rt(d * float(j2k_qsc[j] & 15))
       if dl <= 0.0
         ii = 0
         while ii < 16
@@ -433,11 +449,11 @@ fn j2k_encode_blk(woff, boff, use_wht)
           ii = ii + 1
         end
       else
-        ml = dm * float((j2k_qsc[j] >> 4) & 15)
+        ml = j2k_f32_rt(dm * float((j2k_qsc[j] >> 4) & 15))
         ii = 0
         while ii < 16
           xv = j2k_xb(src_tmp, woff, j * 16 + ii)
-          lq = jq_rint_even((xv + ml) / dl)
+          lq = j2k_rint_even(j2k_f32_rt(xv + ml) / dl)
           if lq < 0
             lq = 0
           end
@@ -475,8 +491,8 @@ fn j2k_encode_blk(woff, boff, use_wht)
               ml = (q1 * b0 - q2 * b1) / det
               if dl > 0.0
                 if ml >= 0.0
-                  nsc = jq_rint_even(dl / d)
-                  nm = jq_rint_even(ml / dm)
+                  nsc = j2k_rint_even(j2k_f32_rt(dl / d))
+                  nm = j2k_rint_even(j2k_f32_rt(ml / dm))
                   if nsc > 15
                     nsc = 15
                   end
@@ -527,14 +543,14 @@ fn j2k_encode_blk(woff, boff, use_wht)
       nd = (a11 * b0 - a01 * b1) / det
       ndm = (a00 * b1 - a01 * b0) / det
       if nd > 0.0
-        d16 = jq_f64_to_f16(nd)
+        d16 = j2k_f32_to_f16(nd)
       end
       if ndm >= 0.0
-        dm16 = jq_f64_to_f16(ndm)
+        dm16 = j2k_f32_to_f16(ndm)
       end
     elif a00 > eps
       if b0 > 0.0
-        d16 = jq_f64_to_f16(b0 / a00)
+        d16 = j2k_f32_to_f16(b0 / a00)
       end
     end
     ps = ps + 1
@@ -567,17 +583,17 @@ fn j2k_dequant_blk(boff, doff, use_wht)
   j = 0
   while j < 16
     scb = j2k_blob[boff + j]
-    dl = d * float(scb & 15)
-    ml = dm * float((scb >> 4) & 15)
+    dl = j2k_f32_rt(d * float(scb & 15))
+    ml = j2k_f32_rt(dm * float((scb >> 4) & 15))
     l = 0
     while l < 16
       idx = j * 16 + l
       q = (j2k_blob[boff + 16 + (idx >> 2)] >> ((idx & 3) * 2)) & 3
-      val = dl * float(q) - ml
+      val = j2k_f32_rt(j2k_f32_rt(dl * float(q)) - ml)
       if use_wht == 1
-        j2k_tmp[idx] = f64_bits(val)
+        j2k_tmp[idx] = f64_bits(j2k_f32_rt(val))
       else
-        j2k_dq[doff + idx] = f64_bits(val)
+        j2k_dq[doff + idx] = f64_bits(j2k_f32_rt(val))
       end
       l = l + 1
     end
@@ -585,6 +601,28 @@ fn j2k_dequant_blk(boff, doff, use_wht)
   end
   if use_wht == 1
     j2k_wht32_inv_to_dq(doff)
+  end
+  return 0
+end
+
+# Encode/dequantize one complete row into the codec's row buffers.  The
+# converter supplies zero-padded columns and copies j2k_blob to its output.
+fn j2k_encode_row(cols, rboff, use_wht)
+  nb = cols >> 8
+  b = 0
+  while b < nb
+    j2k_encode_blk(b * 256, rboff + b * 84, use_wht)
+    b = b + 1
+  end
+  return 0
+end
+
+fn j2k_dequant_row(rboff, cols, use_wht)
+  nb = cols >> 8
+  b = 0
+  while b < nb
+    j2k_dequant_blk(rboff + b * 84, b * 256, use_wht)
+    b = b + 1
   end
   return 0
 end
@@ -597,7 +635,7 @@ fn j2k_quant_x_q8g32(cols, use_wht)
     if use_wht == 1
       i = 0
       while i < 32
-        j2k_tmp[i] = f64_bits(bits_f64(j2k_x[goff + i]) * j2k_wht_sign(goff + i))
+        j2k_tmp[i] = f64_bits(j2k_f32_rt(bits_f64(j2k_x[goff + i]) * j2k_wht_sign(goff + i)))
         i = i + 1
       end
       j2k_fwht32_tmp(0)
@@ -620,8 +658,8 @@ fn j2k_quant_x_q8g32(cols, use_wht)
     sc = 0.0
     inv = 0.0
     if amax > 0.0
-      sc = amax / 127.0
-      inv = 1.0 / sc
+      sc = j2k_f32_rt(amax / 127.0)
+      inv = j2k_f32_rt(1.0 / sc)
     end
     j2k_xd[g] = f64_bits(sc)
     s0 = 0
@@ -634,7 +672,7 @@ fn j2k_quant_x_q8g32(cols, use_wht)
       else
         xv = bits_f64(j2k_x[goff + i])
       end
-      v = jq_rint_even(xv * inv)
+      v = j2k_rint_even(xv * inv)
       if v > 127
         v = 127
       end
@@ -693,11 +731,11 @@ fn j2k_dot_row_q8g32(rboff, cols)
         hf = hf + 1
       end
       xd = bits_f64(j2k_xd[g])
-      sd = sd + xd * float(hsum)
-      sm = sm + xd * float(hmin)
+      sd = j2k_f32_rt(sd + j2k_f32_rt(xd * float(hsum)))
+      sm = j2k_f32_rt(sm + j2k_f32_rt(xd * float(hmin)))
       h = h + 1
     end
-    sumf = sumf + d * sd - dm * sm
+    sumf = j2k_f32_rt(sumf + j2k_f32_rt(j2k_f32_rt(d * sd) - j2k_f32_rt(dm * sm)))
     b = b + 1
   end
   return sumf
@@ -793,4 +831,6 @@ fn j2k_selftest()
   return 0
 end
 
-j2k_selftest()
+if j6_library_mode[0] == 0
+  j2k_selftest()
+end
