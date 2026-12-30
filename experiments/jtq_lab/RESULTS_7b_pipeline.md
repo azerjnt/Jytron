@@ -23,3 +23,22 @@ Durum: devam ediyor. Bu dosya yalnızca ölçülmüş/gözlenmiş değerleri iç
 ## Açık sorular
 - Q8_0 girdisinin dönüşümde neden sıkışmadığı (jc_should_convert / kodlama yolu) bilinmiyor; kaynak kodu okunup doğrulanmadı.
 - F16 kaynağıyla (SmolLM2-f16 ile daha önce çalıştı) aynı akış denenecek.
+
+## KÖK NEDEN: blok-bazlı kalite kapısı FP16 yedeğine düşürüyor (gerçek Qwen2.5-7B F16 ağırlıkları, telefonda ölçüldü)
+Kaynak: lib/jtq.jy jtq_encode_block — bağıl RMSE > threshold ise blok FP16 (514 B / 256 değer) olarak yazılır.
+Varsayılan eşikler: p=2 → 0.40, p=4 → 0.08. Kuantize blok: 6 + quant_bytes (p=2: 70 B, p=4: 134 B).
+
+Ölçüm (her tensörde ilk 1500 blok, 256'lık):
+| Tensör | p | eşik | FP16 yedeğe düşen (min/max) | FP16 yedeğe düşen (clip araması) | ort. bağıl RMSE min/max → clip |
+|---|---|---|---|---|---|
+| blk.0.ffn_gate | 2 | 0.40 | 20989/21000 (%99.9) | 5711/21000 (%27) | 0.711 → 0.410 |
+| blk.14.attn_q | 2 | 0.40 | 21000/21000 (%100) | 8521/21000 (%41) | 0.688 → 0.414 |
+| blk.0.ffn_gate | 4 | 0.08 | 20989/21000 | 20932/21000 | 0.155 → 0.130 |
+| blk.14.attn_q | 4 | 0.08 | 21000/21000 | 20991/21000 | 0.137 → 0.126 |
+
+Sonuç: mevcut JTQ2/JTQ4 kodlayıcısı gerçek ağırlıklarda neredeyse hiç sıkıştırmıyor. 7B çıktıları bu yüzden
+kaynak boyutunu aşıyor (Q8 girdi → 8.37 GB; F16 girdi preset 2 → 6.2 GB+ ve büyüyordu, durduruldu).
+Kanıt kaynak: 514 B FP16 bloğu / 256 değer ≈ 16 bit/değer; kuantize blok 70 B (2.2 bit) ve 134 B (4.2 bit).
+
+Sonraki adım (planlanan): kodlayıcıda clip/ölçek araması + yeniden kuantalama (format değişmez; yalnızca encoder),
+ardından blok düşme oranı ve gerçek model kalitesi (logit/token) ölçümü.
