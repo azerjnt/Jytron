@@ -54,3 +54,12 @@ ardından blok düşme oranı ve gerçek model kalitesi (logit/token) ölçümü
 Yorum: p=4 eşiği (0.08) 4-bitlik formatın doğal hatasının (~0.10–0.16) altında; bu eşik ile p=4 fiilen çalışmaz.
 p=2 için 0.40 eşiği kabul edilebilir kalite sınırı değil; kalite etkisi uçtan uca (logit/token) ölçülmeden söylenemez.
 Kuantize-yalnız bit/değer (blok başlığı dahil): p=2 ≈ 70·8/256 = 2.19, p=4 ≈ 134·8/256 = 4.19.
+
+## Clip-search kodlayıcı (commit 4d694e3), telefonda tam F16 dönüşümü — çalışıyor
+- Kod: lib/jtq.jy jtq_encode_block → clip araması (13 adım, 1.0..0.4) + eşikler p=2 0.45, p=4 0.20. Format/çözücü değişmedi.
+- Host testleri: tests.test_jtq2, test_jtq1_policy, test_jtq_cli_regressions, test_joe_and_jtq_tiers, test_jytron geçti.
+- ARM64 ELF: sha 2361c547702c561e (experiments/jtq_lab/jtq_convert_clip_arm64.xz.b64), telefonda SHA doğrulandı.
+- Dönüşüm: --preset 2 --stream --yes --no-sqnr, kaynak arena_7b/f16.gguf (15,237,853,184 B).
+- Gözlem: çıktı 6 dakikada ~40 MB; kaynak okuma hızı /proc/io ile ölçüldü: 0.65 MB/s (tamamlanma tahmini ~6–7 saat).
+  Eski kodlayıcıya göre yaklaşık 2–3 kat yavaş (clip araması 13×256 değer/blok).
+- Açık: (1) tamamlanınca çıktı boyutu ve FP16 blok oranı; (2) uçtan uca logit/token kalite ölçümü; (3) hız için kaba-ince arama.
