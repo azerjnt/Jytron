@@ -37,13 +37,13 @@ def find_cc() -> str | None:
 def build_native(build_lib_pkg: Path | None = None) -> Path:
     if os.name == "nt":
         raise SystemExit(
-            "jytron 2.7.5 requires a POSIX C11 toolchain (Linux, macOS, Termux, or WSL). "
+            "jytron 2.7.6 requires a POSIX C11 toolchain (Linux, macOS, Termux, or WSL). "
             "Native Windows support is not yet implemented."
         )
     cc = find_cc()
     if not cc:
         raise SystemExit(
-            "jytron 2.7.5 requires a C11 compiler (cc/gcc/clang) to build the standalone runtime.\n"
+            "jytron 2.7.6 requires a C11 compiler (cc/gcc/clang) to build the standalone runtime.\n"
             "  Termux:        pkg install clang\n"
             "  Debian/Ubuntu: sudo apt install gcc libc6-dev\n"
             "  macOS:         xcode-select --install\n"
