@@ -324,6 +324,37 @@ end
 # Encode one 256-value block.  threshold is relative RMSE (0..1); a negative
 # value selects the profile default.  The error is measured with the exact
 # FP16 min/scale values that will be written, not with unrounded intermediates.
+# Squared error of quantizing jtq_vals with range [lo,hi] (FP16 min/scale).
+fn jtq_clip_sse(p, lo, hi)
+  levels = 3
+  if p == 4
+    levels = 15
+  elif p == 8
+    levels = 255
+  end
+  min_q = jtq_f16_to_f64(jtq_f64_to_f16(lo))
+  scale_q = jtq_f16_to_f64(jtq_f64_to_f16((hi - lo) / float(levels)))
+  if scale_q <= 0.0
+    return 1000000000.0
+  end
+  s = 0.0
+  i = 0
+  while i < 256
+    v = jtq_vals[i]
+    q = int((v - min_q) / scale_q + 0.5)
+    if q < 0
+      q = 0
+    end
+    if q > levels
+      q = levels
+    end
+    df = v - (min_q + float(q) * scale_q)
+    s = s + df * df
+    i = i + 1
+  end
+  return s
+end
+
 fn jtq_encode_block(p, threshold)
   if jtq_profile_ok(p) == 0
     return 0 - 1
@@ -332,10 +363,14 @@ fn jtq_encode_block(p, threshold)
     return jtq_encode_fp16_block()
   end
   if threshold < 0.0
+    # Defaults re-derived from real Qwen2.5-7B weights with clip search
+    # (experiments/jtq_lab/RESULTS_7b_pipeline.md): the p=4 gate of 0.08 is
+    # below the 4-bit format's own error (0.10-0.16), so it rejected almost
+    # every block.  Provisional until end-to-end quality is measured.
     if p == 2
-      threshold = 0.40
+      threshold = 0.45
     elif p == 4
-      threshold = 0.08
+      threshold = 0.20
     else
       threshold = 0.02
     end
@@ -377,6 +412,37 @@ fn jtq_encode_block(p, threshold)
     levels = 15
   elif p == 8
     levels = 255
+  end
+  # Clip search: shrink the [mn,mx] range symmetrically and keep the range
+  # with the least squared error after FP16 rounding of min and scale.
+  # Outliers saturate; the per-block threshold check below still guards the
+  # result, so the decoder format is unchanged.
+  if mn < mx
+    best_err = -1.0
+    best_lo = mn
+    best_hi = mx
+    ci = 0
+    while ci < 13
+      cf = 1.0 - 0.05 * float(ci)
+      hh = (1.0 - cf) / 2.0 * (mx - mn)
+      lo_c = mn + hh
+      hi_c = mx - hh
+      e_c = jtq_clip_sse(p, lo_c, hi_c)
+      if best_err < 0.0
+        best_err = e_c
+        best_lo = lo_c
+        best_hi = hi_c
+      else
+        if e_c < best_err
+          best_err = e_c
+          best_lo = lo_c
+          best_hi = hi_c
+        end
+      end
+      ci = ci + 1
+    end
+    mn = best_lo
+    mx = best_hi
   end
   min_h = jtq_f64_to_f16(mn)
   min_q = jtq_f16_to_f64(min_h)
