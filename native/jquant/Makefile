@@ -2,22 +2,34 @@ CC ?= gcc
 CFLAGS ?= -O3 -std=gnu99 -Wall -Wextra -Wno-unused-function -pthread
 LDFLAGS ?= -lm -pthread
 
-all: jquant gguf2jtq2 jtq2_export_bench
+all: jquant gguf2jtq2 jtq2_export_bench jtq_stream_bench
 
-jquant: jquant_cli.c jquant.h jquant_vq2d.h jquant_fast_tiers.h
+jquant: jquant_cli.c jquant.h jquant_vq2d.h jquant_fast_tiers.h jquant_jtq3_zidx.h jquant_jtq3_zidx4.h jquant_jtq2k.h jquant_jtq4k.h jquant_jtq8k.h jquant_v7_simd.h jquant_v8_simd.h
 	$(CC) $(CFLAGS) jquant_cli.c -o jquant $(LDFLAGS)
 
-gguf2jtq2: gguf2jtq2.c jquant.h jquant_vq2d.h jquant_fast_tiers.h
+gguf2jtq2: gguf2jtq2.c jquant.h jquant_vq2d.h jquant_fast_tiers.h jquant_jtq3_zidx.h jquant_jtq3_zidx4.h jquant_jtq2k.h jquant_jtq4k.h jquant_jtq8k.h jquant_v8_simd.h
 	$(CC) $(CFLAGS) gguf2jtq2.c -o gguf2jtq2 $(LDFLAGS)
 
-jtq2_export_bench: jtq2_export_bench.c jquant.h jquant_vq2d.h jquant_fast_tiers.h
+jtq2_export_bench: jtq2_export_bench.c jquant.h jquant_vq2d.h jquant_fast_tiers.h jquant_jtq3_zidx.h
 	$(CC) $(CFLAGS) jtq2_export_bench.c -o jtq2_export_bench $(LDFLAGS)
+
+jtq_stream_bench: jtq_stream_bench.c jquant.h jquant_vq2d.h jquant_fast_tiers.h jquant_jtq3_zidx.h jquant_jtq3_zidx4.h jquant_jtq2k.h jquant_jtq4k.h jquant_jtq8k.h jquant_v7_simd.h jquant_v8_simd.h
+	$(CC) $(CFLAGS) jtq_stream_bench.c -o jtq_stream_bench $(LDFLAGS)
 
 test: jquant
 	./jquant selftest
 
+streamtest: gguf2jtq2 jtq_stream_bench
+	./jtq_stream_bench --selftest
+
 bench: jquant
 	./jquant bench
 
+v7bench: jquant
+	./jquant v7bench
+
+v8bench: jquant
+	./jquant v8bench
+
 clean:
-	rm -f jquant gguf2jtq2 jtq2_export_bench
+	rm -f jquant gguf2jtq2 jtq2_export_bench jtq_stream_bench

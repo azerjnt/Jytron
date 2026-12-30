@@ -453,6 +453,156 @@ static int jy_jtq48k_gemm_range(const uint8_t *base, int64_t avail, int64_t firs
     return 1;
 }
 
+/* JTQ3-ZIdx v3 (JTQ2_FLAG_ZIDX = 4096u): row-tail branchless split-list + dual-u64 bitmask sparse */
+static int jy_jtq3_zidx_gemm_range(const uint8_t *base, int64_t avail, int64_t first_row, int64_t rows,
+                                   int64_t cols, int64_t m_tok, const float *xp, float *outp) {
+    if (!base || avail < 0x28 || first_row < 0 || rows < 0 || cols <= 0 || m_tok <= 0) return -1;
+    uint32_t j_rows, j_cols, j_cpad, j_flags;
+    uint64_t j_bbytes;
+    memcpy(&j_rows, base + 0x00, 4);
+    memcpy(&j_cols, base + 0x04, 4);
+    memcpy(&j_cpad, base + 0x0C, 4);
+    memcpy(&j_flags, base + 0x10, 4);
+    memcpy(&j_bbytes, base + 0x20, 8);
+    if (!(j_flags & 4096u) || j_rows == 0u || j_cols == 0u || j_cols > 65535u) return -1;
+    if (first_row > (int64_t)j_rows || rows > (int64_t)j_rows - first_row || (int64_t)j_cols != cols) return -1;
+    if (j_cpad < j_cols || (j_cpad & 63u) != 0u || j_bbytes > (uint64_t)(avail - 0x28)) return -1;
+
+    size_t cur = 0x28u, end = 0x28u + (size_t)j_bbytes;
+    const uint16_t *dimp = NULL;
+    if (j_flags & 1u) {
+        size_t al = ((size_t)j_cpad * 2u + 7u) & ~(size_t)7u;
+        if (cur + al > end) return -1;
+        dimp = (const uint16_t *)(base + cur);
+        cur += al;
+    }
+    size_t rs_al = ((size_t)j_rows * 2u + 7u) & ~(size_t)7u;
+    if (cur + rs_al > end) return -1;
+    const uint16_t *rscale = (const uint16_t *)(base + cur);
+    cur += rs_al;
+    size_t ro_al = (((size_t)j_rows + 1u) * 4u + 7u) & ~(size_t)7u;
+    if (cur + ro_al > end) return -1;
+    const uint32_t *roff = (const uint32_t *)(base + cur);
+    cur += ro_al;
+    if (end - cur < 16u) return -1;
+    const uint8_t *blob = base + cur;
+    size_t blob_avail = end - cur;
+
+    float *x_sc = (float *)malloc((size_t)j_cpad * sizeof(float));
+    int8_t *x_i8 = (int8_t *)malloc((size_t)j_cpad);
+    if (!x_sc || !x_i8) { free(x_sc); free(x_i8); return -1; }
+
+    uint32_t nblk = j_cpad / 64u;
+    int rc = 1;
+    for (int64_t m = 0; m < m_tok && rc == 1; m++) {
+        const float *xm = xp + (size_t)m * (size_t)cols;
+        float *om = outp + (size_t)m * (size_t)rows;
+        float mx = 0.0f;
+        if (dimp) {
+            for (int64_t c = 0; c < cols; c++) {
+                uint16_t du; memcpy(&du, dimp + c, 2);
+                float v = xm[c] / jy_f16_to_f32(du);
+                x_sc[c] = v;
+                float a = fabsf(v);
+                if (a > mx) mx = a;
+            }
+        } else {
+            for (int64_t c = 0; c < cols; c++) {
+                float v = xm[c];
+                x_sc[c] = v;
+                float a = fabsf(v);
+                if (a > mx) mx = a;
+            }
+        }
+        for (uint32_t c = (uint32_t)cols; c < j_cpad; c++) x_sc[c] = 0.0f;
+        float xs = (mx > 0.0f) ? (mx / 127.0f) : 1.0f;
+        float inv = 1.0f / xs;
+        for (int64_t c = 0; c < cols; c++) {
+            int q = (int)llroundf(x_sc[c] * inv);
+            if (q > 127) q = 127; else if (q < -127) q = -127;
+            x_i8[c] = (int8_t)q;
+        }
+        for (uint32_t c = (uint32_t)cols; c < j_cpad; c++) x_i8[c] = 0;
+
+        for (int64_t ri = 0; ri < rows; ri++) {
+            uint32_t r = (uint32_t)(first_row + ri);
+            uint16_t rsu; memcpy(&rsu, rscale + r, 2);
+            if (rsu == 0u) { om[ri] = 0.0f; continue; }
+            uint32_t off0, off1;
+            memcpy(&off0, roff + r, 4);
+            memcpy(&off1, roff + r + 1u, 4);
+            if (off0 > off1 || (size_t)off1 > blob_avail || (size_t)(off1 - off0) < 8u) { rc = -1; break; }
+            const uint8_t *rp = blob + off0;
+            uint16_t n_ext, n_f16; uint32_t stream_bytes;
+            memcpy(&n_ext, rp + 0, 2);
+            memcpy(&n_f16, rp + 2, 2);
+            memcpy(&stream_bytes, rp + 4, 4);
+            if (8u + (size_t)stream_bytes + (size_t)n_ext * 3u + (size_t)n_f16 * 4u > (size_t)(off1 - off0)) {
+                rc = -1; break;
+            }
+            const uint8_t *sp = rp + 8u;
+            uint32_t si = 0;
+            int32_t acc = 0;
+            for (uint32_t b = 0; b < nblk; ) {
+                if (si >= stream_bytes) { rc = -1; break; }
+                uint8_t op = sp[si++];
+                if (op == 0u) { b++; continue; }
+                const int8_t *xb = x_i8 + b * 64u;
+                if (op <= 240u) {
+                    uint32_t np = op >> 4, nm = op & 15u;
+                    if (si + np + nm > stream_bytes) { rc = -1; break; }
+                    for (uint32_t k = 0; k < np; k++) {
+                        uint8_t idx = sp[si++];
+                        if (idx >= 64u) { rc = -1; break; }
+                        acc += (int32_t)xb[idx];
+                    }
+                    for (uint32_t k = 0; k < nm && rc == 1; k++) {
+                        uint8_t idx = sp[si++];
+                        if (idx >= 64u) { rc = -1; break; }
+                        acc -= (int32_t)xb[idx];
+                    }
+                    if (rc != 1) break;
+                } else if (op < 255u) {
+                    b += (uint32_t)(op - 239u);
+                    continue;
+                } else {
+                    if (si + 16u > stream_bytes) { rc = -1; break; }
+                    uint64_t pm, nm;
+                    memcpy(&pm, sp + si, 8u); si += 8u;
+                    memcpy(&nm, sp + si, 8u); si += 8u;
+                    while (pm) { acc += (int32_t)xb[__builtin_ctzll(pm)]; pm &= pm - 1ULL; }
+                    while (nm) { acc -= (int32_t)xb[__builtin_ctzll(nm)]; nm &= nm - 1ULL; }
+                }
+                b++;
+            }
+            if (rc != 1) break;
+            float eacc = 0.0f;
+            if (n_ext | n_f16) {
+                const uint8_t *ext_col_p = sp + stream_bytes;
+                const uint8_t *fesc_col_p = ext_col_p + (size_t)n_ext * 2u;
+                const uint8_t *fesc_val_p = fesc_col_p + (size_t)n_f16 * 2u;
+                const int8_t *ext_q_p = (const int8_t *)(fesc_val_p + (size_t)n_f16 * 2u);
+                for (uint32_t k = 0; k < n_ext; k++) {
+                    uint16_t c; memcpy(&c, ext_col_p + (size_t)k * 2u, 2u);
+                    if (c >= j_cols) { rc = -1; break; }
+                    acc += (int32_t)ext_q_p[k] * (int32_t)x_i8[c];
+                }
+                for (uint32_t k = 0; k < n_f16 && rc == 1; k++) {
+                    uint16_t c, fv;
+                    memcpy(&c, fesc_col_p + (size_t)k * 2u, 2u);
+                    memcpy(&fv, fesc_val_p + (size_t)k * 2u, 2u);
+                    if (c >= j_cols) { rc = -1; break; }
+                    eacc += jy_f16_to_f32(fv) * x_sc[c];
+                }
+                if (rc != 1) break;
+            }
+            om[ri] = (float)acc * (jy_f16_to_f32(rsu) * xs) + eacc;
+        }
+    }
+    free(x_sc); free(x_i8);
+    return rc;
+}
+
 static int jy_jtq2_vq2d_gemm_range(const uint8_t *base, int64_t avail, int64_t first_row, int64_t rows,
                                    int64_t cols, int64_t m_tok, const float *xp, float *outp,
                                    int allow_legacy_skip) {
@@ -464,6 +614,9 @@ static int jy_jtq2_vq2d_gemm_range(const uint8_t *base, int64_t avail, int64_t f
         }
         if (fl_chk & (1024u | 2048u)) {
             return jy_jtq48k_gemm_range(base, avail, first_row, rows, cols, m_tok, xp, outp);
+        }
+        if (fl_chk & 4096u) {
+            return jy_jtq3_zidx_gemm_range(base, avail, first_row, rows, cols, m_tok, xp, outp);
         }
     }
     if (avail < 0x48) return -1;
@@ -5217,10 +5370,11 @@ static void vm_run_from(VM *vm, size_t start_pc) {
                     if (first_row > (int64_t)j_rows || rows > (int64_t)j_rows - first_row || (int64_t)j_cols != cols) {
                         die(2, "jtq2_matvec_mmap: shape mismatch");
                     }
-                    if (j_flags & (8u | 256u | 1024u | 2048u)) {
+                    if (j_flags & (8u | 256u | 1024u | 2048u | 4096u)) {
                         if (jy_jtq2_vq2d_gemm_range(base, sz - aoff, first_row, rows, cols, 1,
                                                     (const float *)xa->data, (float *)outa->data, 0) != 1) {
-                            die(2, (j_flags & 2048u) ? "jtq2_matvec_mmap: bad jtq8k tensor" :
+                            die(2, (j_flags & 4096u) ? "jtq2_matvec_mmap: bad jtq3 zidx tensor" :
+                                   (j_flags & 2048u) ? "jtq2_matvec_mmap: bad jtq8k tensor" :
                                    (j_flags & 1024u) ? "jtq2_matvec_mmap: bad jtq4k tensor" :
                                    (j_flags & 256u)  ? "jtq2_matvec_mmap: bad jtq2k tensor" :
                                                        "jtq2_matvec_mmap: bad vq2d tensor");

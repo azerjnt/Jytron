@@ -19,7 +19,7 @@ jytronc: jytronc_dispatch.c
 jytron-jyt: ../jytron/jytron_jyt.c ../jytron/jytron_types.h ../jytron/jytron_seccomp.h ../jytron/jytron_x64_asm.h ../jytron/jytron_x64.h ../jytron/jytron_assets.h ../jytron/jytron_wasm.h ../jytron/jytron_wgsl.h ../jytron/jytron_arm64_ext.h ../jytron/jytron_targets_extra.h jyasm.h sha256.h
 	$(CC) -O2 -std=c11 -Wall -Wextra -Wshadow -Werror -Wno-unused-function -I. -o $@ ../jytron/jytron_jyt.c
 
-gguf2jtq2: jquant/gguf2jtq2.c jquant/jquant.h jquant/jquant_fast_tiers.h jquant/jquant_vq2d.h
+gguf2jtq2: jquant/gguf2jtq2.c jquant/jquant.h jquant/jquant_fast_tiers.h jquant/jquant_vq2d.h jquant/jquant_jtq3_zidx.h
 	$(CC) -O3 -std=gnu99 -Wall -Wextra -Werror -Wno-unused-function -pthread -o $@ jquant/gguf2jtq2.c -lm -pthread
 
 install: all

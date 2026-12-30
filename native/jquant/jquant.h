@@ -180,10 +180,15 @@ typedef struct {
 } JTQ2Preset;
 
 static inline JTQ2Preset jtq_get_preset(const char *name) {
+    if (strcmp(name, "j0.7") == 0) return (JTQ2Preset){ "j0.7", 3.20f, 0.85f, 15, 192 };
+    if (strcmp(name, "j0.9") == 0) return (JTQ2Preset){ "j0.9", 2.50f, 0.78f, 15, 192 };
+    if (strcmp(name, "j1.0") == 0) return (JTQ2Preset){ "j1.0", 2.20f, 0.74f, 15, 192 };
+    if (strcmp(name, "j1.2") == 0) return (JTQ2Preset){ "j1.2", 1.80f, 0.70f, 15, 192 };
     if (strcmp(name, "j1.5") == 0) return (JTQ2Preset){ "j1.5", 1.20f, 0.68f, 15, 192 };
     if (strcmp(name, "j1.7") == 0) return (JTQ2Preset){ "j1.7", 1.08f, 0.65f, 15, 192 };
     if (strcmp(name, "j2")   == 0) return (JTQ2Preset){ "j2",   0.90f, 0.62f, 15, 192 };
     if (strcmp(name, "j2.5") == 0) return (JTQ2Preset){ "j2.5", 0.72f, 0.57f, 23, 224 };
+    if (strcmp(name, "j2.7") == 0) return (JTQ2Preset){ "j2.7", 0.55f, 0.50f, 31, 240 };
     if (strcmp(name, "j3")   == 0) return (JTQ2Preset){ "j3",   0.55f, 0.53f, 31, 240 };
     if (strcmp(name, "j3.5") == 0) return (JTQ2Preset){ "j3.5", 0.40f, 0.50f, 31, 240 };
     if (strcmp(name, "j4")   == 0) return (JTQ2Preset){ "j4",   0.25f, 0.50f, 47, 255 };
@@ -1040,6 +1045,7 @@ static inline int jtq_write_mmap_tensor(FILE *f, const JTQ2Tensor *t) {
 
 #include "jquant_vq2d.h"
 #include "jquant_fast_tiers.h"
+#include "jquant_jtq3_zidx.h"
 
 #ifdef __cplusplus
 }

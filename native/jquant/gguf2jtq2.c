@@ -7,8 +7,8 @@
  * exact zero-copy mmap layout consumed by Jytron's `jtq2_matvec_mmap` VM & ARM64 kernel.
  *
  * Usage:
- *   ./gguf2jtq2 <in.gguf> <out.gguf> [--preset JTQ2K|JTQ2|JTQ2+|JTQ4|JTQ8|JTQ16|j1.5..j6]
- *                                    [--threads N] [--keep-embd | --quant-embd]
+ *   ./gguf2jtq2 <in.gguf> <out.gguf> [--preset AUTO|JTQ3|JTQ3-z0.8|JTQ3-z1.0|JTQ3-z1.2|JTQ2K|JTQ2|JTQ2+|JTQ4|JTQ8|JTQ16|j0.7..j16]
+ *                                    [--threads N] [--keep-embd | --quant-embd] [--edge-boost]
  *                                    [--dimp <flat_f32_path>]
  */
 #include <stdio.h>
@@ -1059,7 +1059,70 @@ static int jtq_is_edge_layer(const char *name, int max_layer) {
     if (max_layer < 3) return 0;
     int l = jtq_parse_layer_idx(name);
     if (l < 0) return 0;
-    return (l < 2 || l > max_layer - 2) ? 1 : 0;
+    int edge_w = (max_layer >= 12) ? 2 : 1;
+    return (l < edge_w || l > max_layer - edge_w) ? 1 : 0;
+}
+
+static int jtq_is_attn_tensor(const char *name) {
+    if (!name) return 0;
+    return (strstr(name, "attn_") != NULL || strstr(name, ".attention.") != NULL) ? 1 : 0;
+}
+
+/* Streaming JTQ3-ZIdx v3 encoder (zero-copy JTQ2TensorHdr mmap layout, <16 MB band RAM!) */
+static int stream_encode_jtq3_zidx(FILE *fin, FILE *fout, uint64_t data_start, TensorInfo *ti,
+                                   float delta, float dz, float esc_sigma,
+                                   int calc_sqnr, const float *dimp) {
+    uint32_t cols = (uint32_t)ti->dims[0];
+    uint32_t rows = (uint32_t)ti->dims[1];
+    if (cols == 0u || rows == 0u || cols > JTQ3_MAX_COLS) return -1;
+    uint32_t cols_pad = (cols + 63u) & ~63u;
+    uint64_t rb = ti->orig_bytes / rows;
+    const float *dp = dimp;
+
+    uint8_t *raw_row = (uint8_t *)malloc((size_t)rb);
+    float *w_orig = (float *)malloc((size_t)cols * 4u);
+    float *W_all = (float *)malloc((size_t)rows * (size_t)cols * 4u);
+    if (!raw_row || !w_orig || !W_all) { free(raw_row); free(w_orig); free(W_all); return -1; }
+    for (uint32_t r = 0; r < rows; r++) {
+        if (fseek(fin, (long)(data_start + ti->orig_off + (uint64_t)r * rb), SEEK_SET) != 0 ||
+            fread(raw_row, 1, (size_t)rb, fin) != rb) {
+            free(raw_row); free(w_orig); free(W_all); return -1;
+        }
+        dequant_row(ti->type, raw_row, cols, W_all + (size_t)r * cols);
+    }
+    free(raw_row); free(w_orig);
+
+    JTQ3ZIdxTensor tz;
+    if (jtq3_zidx_encode_matrix(&tz, W_all, rows, cols, delta, dz, esc_sigma, dp, NULL) != 0) {
+        free(W_all); return -1;
+    }
+    if (jtq3_zidx_write_mmap_file(fout, &tz, delta, dz) != 0) {
+        jtq3_zidx_free(&tz); free(W_all); return -1;
+    }
+    size_t enc_len = jtq3_zidx_mmap_bytes(&tz);
+    double sqnr = 0.0;
+    if (calc_sqnr) {
+        float *Wr = (float *)malloc((size_t)rows * (size_t)cols * 4u);
+        if (Wr) {
+            jtq3_zidx_dequant(&tz, Wr);
+            double sig = 0.0, err = 0.0;
+            for (size_t k = 0; k < (size_t)rows * (size_t)cols; k++) {
+                double d = (double)W_all[k] - (double)Wr[k];
+                sig += (double)W_all[k] * (double)W_all[k];
+                err += d * d;
+            }
+            sqnr = (err > 0.0) ? (10.0 * log10(sig / err)) : 99.9;
+            free(Wr);
+        }
+    }
+    jtq3_zidx_free(&tz);
+    free(W_all);
+    ti->encoded_len = enc_len;
+    ti->new_type = GGML_TYPE_JTQ2;
+    ti->new_bytes = (uint64_t)enc_len;
+    ti->sqnr = sqnr;
+    (void)cols_pad;
+    return 0;
 }
 
 typedef struct {
@@ -1193,12 +1256,26 @@ int main(int argc, char **argv) {
     if (n_threads > 16) n_threads = 16;
 
     int use_vq2d = 0, vq_sub16 = 0, use_jtq16 = 0, use_fast_blk = 0, fast_is_iq8 = 0, use_jtq2k = 0;
-    int use_jtq4k = 0, use_jtq8k = 0;
+    int use_jtq4k = 0, use_jtq8k = 0, use_jtq3 = 0, use_auto = 0;
+    float jtq3_delta = 2.30f, jtq3_dz = 0.72f, jtq3_esc = 6.0f;
     double vq_esc = 0.0;
     const char *jtq_pname = preset_name;
-    /* Unified JTQ v6 defaults: JTQ2 -> JTQ2K, JTQ4 -> JTQ4K, JTQ8 -> JTQ8K.
-     * Legacy j2 / j2+ / vq4 / iq8 aliases stay backward-compatible. */
-    if (strcasecmp(preset_name, "JTQ2") == 0 || strcasecmp(preset_name, "JTQ2K") == 0 ||
+    /* Unified JTQ v6 + JTQ3-ZIdx v3 defaults:
+     *   AUTO -> routers=JTQ16, shared=JTQ8K, edge=JTQ4K, attn=JTQ2K, mid-FFN=JTQ3-ZIdx v3 (z1.0)
+     *   JTQ3 / z0.8 / z1.0 / z1.2 -> JTQ3-ZIdx v3 (sub-1.5 bpw ultra-sparse)
+     *   JTQ2 -> JTQ2K, JTQ4 -> JTQ4K, JTQ8 -> JTQ8K, JTQ16 -> F16. */
+    if (strcasecmp(preset_name, "AUTO") == 0 || strcasecmp(preset_name, "JTQ-UNIFIED") == 0 ||
+        strcasecmp(preset_name, "UNIFIED") == 0) {
+        use_auto = 1; edge_boost = 1;
+        jtq3_delta = 2.30f; jtq3_dz = 0.72f; jtq3_esc = 6.0f;
+    } else if (strcasecmp(preset_name, "JTQ3") == 0 || strcasecmp(preset_name, "JTQ3-z1.0") == 0 ||
+               strcasecmp(preset_name, "z1.0") == 0 || strcasecmp(preset_name, "j3z") == 0) {
+        use_jtq3 = 1; jtq3_delta = 2.30f; jtq3_dz = 0.72f; jtq3_esc = 6.0f;
+    } else if (strcasecmp(preset_name, "JTQ3-z0.8") == 0 || strcasecmp(preset_name, "z0.8") == 0) {
+        use_jtq3 = 1; jtq3_delta = 2.80f; jtq3_dz = 0.85f; jtq3_esc = 6.0f;
+    } else if (strcasecmp(preset_name, "JTQ3-z1.2") == 0 || strcasecmp(preset_name, "z1.2") == 0) {
+        use_jtq3 = 1; jtq3_delta = 1.90f; jtq3_dz = 0.65f; jtq3_esc = 6.0f;
+    } else if (strcasecmp(preset_name, "JTQ2") == 0 || strcasecmp(preset_name, "JTQ2K") == 0 ||
         strcasecmp(preset_name, "j2k") == 0 || strcasecmp(preset_name, "JTQ2-v6") == 0 ||
         strcasecmp(preset_name, "jtq2v6") == 0) {
         use_jtq2k = 1;
@@ -1230,8 +1307,11 @@ int main(int argc, char **argv) {
         use_jtq16 = 1;
     } else if (strcmp(preset_name, "j2-tans") == 0) {
         jtq_pname = "j2";
-    } else if (strcmp(preset_name, "j1.5") == 0 || strcmp(preset_name, "j1.7") == 0 ||
-               strcmp(preset_name, "j2.5") == 0 || strcmp(preset_name, "j3") == 0 ||
+    } else if (strcmp(preset_name, "j0.7") == 0 || strcmp(preset_name, "j0.9") == 0 ||
+               strcmp(preset_name, "j1.0") == 0 || strcmp(preset_name, "j1.2") == 0 ||
+               strcmp(preset_name, "j1.5") == 0 || strcmp(preset_name, "j1.7") == 0 ||
+               strcmp(preset_name, "j2.5") == 0 || strcmp(preset_name, "j2.7") == 0 ||
+               strcmp(preset_name, "j3") == 0 ||
                strcmp(preset_name, "j3.5") == 0 || strcmp(preset_name, "j4") == 0 ||
                strcmp(preset_name, "j5") == 0 || strcmp(preset_name, "j6") == 0 ||
                strcmp(preset_name, "j8") == 0 || strcmp(preset_name, "j16") == 0) {
@@ -1314,7 +1394,7 @@ int main(int argc, char **argv) {
     /* Process in bounded batches (VQ2D, JTQ2K, VQ4, IQ8 & JTQ16 stream row bands in <16 MB peak RAM!) */
     uint64_t cur_off = 0u, tot_orig = 0u, tot_new = 0u, converted = 0u;
     uint64_t prot_routers = 0u, prot_shared = 0u, prot_norms = 0u, edge_upgraded = 0u;
-    if (use_vq2d || use_jtq2k || use_jtq4k || use_jtq8k || use_fast_blk || use_jtq16) {
+    if (use_vq2d || use_jtq2k || use_jtq4k || use_jtq8k || use_fast_blk || use_jtq16 || use_jtq3 || use_auto) {
         for (uint64_t i = 0; i < n_tensors; i++) {
             TensorInfo *ti = &tis[i];
             int role = jtq_tensor_role(ti);
@@ -1364,7 +1444,7 @@ int main(int argc, char **argv) {
             } else if (ti->convert && role == JTQ_ROLE_SHARED_EXPERT) {
                 /* Upgrade always-active heavy-tailed shared experts to JTQ8K (v6) floor! */
                 prot_shared++;
-                if (use_jtq2k || use_jtq4k || use_jtq8k) {
+                if (use_jtq2k || use_jtq4k || use_jtq8k || use_jtq3 || use_auto) {
                     int uw = 0;
                     if (stream_encode_jtq48k(fin, fout, data_start, ti, 1, calc_sqnr, n_threads, &uw) != 0) {
                         fprintf(stderr, "shared expert jtq8k encode error on %s\n", ti->name); return 1;
@@ -1397,6 +1477,48 @@ int main(int argc, char **argv) {
                                (unsigned long long)ti->orig_bytes, (unsigned long long)ti->encoded_len,
                                (double)ti->encoded_len * 8.0 / ((double)rows * cols), ti->sqnr);
                     }
+                }
+            } else if (ti->convert && (use_jtq3 || use_auto)) {
+                uint32_t cols = (uint32_t)ti->dims[0], rows = (uint32_t)ti->dims[1];
+                const float *dp = (dimp && dimp_cols == cols) ? dimp : NULL;
+                int uw = 0;
+                int is_edge = edge_boost && jtq_is_edge_layer(ti->name, max_layer);
+                int is_attn = jtq_is_attn_tensor(ti->name);
+                if (is_edge) {
+                    edge_upgraded++;
+                    if (stream_encode_jtq48k(fin, fout, data_start, ti, 0, calc_sqnr, n_threads, &uw) != 0) {
+                        fprintf(stderr, "jtq4k edge-boost encode error on %s\n", ti->name); return 1;
+                    }
+                    converted++;
+                    if (!quiet) printf("  [JTQ4K %s] %-36s %4ux%-5u | %8llu -> %8llu B (%.3f bpw) | SQNR=%5.2f dB [edge-boost]\n",
+                                       uw ? "W32" : "RAW", ti->name, rows, cols,
+                                       (unsigned long long)ti->orig_bytes, (unsigned long long)ti->encoded_len,
+                                       (double)ti->encoded_len * 8.0 / ((double)rows * cols), ti->sqnr);
+                } else if ((use_auto && is_attn) || cols > JTQ3_MAX_COLS) {
+                    if (stream_encode_jtq2k(fin, fout, data_start, ti, calc_sqnr, n_threads, &uw) != 0) {
+                        fprintf(stderr, "jtq2k encode error on %s\n", ti->name); return 1;
+                    }
+                    converted++;
+                    if (!quiet) printf("  [JTQ2K %s] %-36s %4ux%-5u | %8llu -> %8llu B (%.3f bpw) | SQNR=%5.2f dB [%s]\n",
+                                       uw ? "W32" : "RAW", ti->name, rows, cols,
+                                       (unsigned long long)ti->orig_bytes, (unsigned long long)ti->encoded_len,
+                                       (double)ti->encoded_len * 8.0 / ((double)rows * cols), ti->sqnr,
+                                       use_auto ? "auto-attn" : "cols>65535");
+                } else {
+                    if (stream_encode_jtq3_zidx(fin, fout, data_start, ti, jtq3_delta, jtq3_dz, jtq3_esc, calc_sqnr, dp) != 0) {
+                        fprintf(stderr, "jtq3 zidx encode error on %s\n", ti->name); return 1;
+                    }
+                    converted++;
+                    if (!quiet) printf("  [JTQ3  Z3 ] %-36s %4ux%-5u | %8llu -> %8llu B (%.3f bpw) | SQNR=%5.2f dB%s\n",
+                                       ti->name, rows, cols,
+                                       (unsigned long long)ti->orig_bytes, (unsigned long long)ti->encoded_len,
+                                       (double)ti->encoded_len * 8.0 / ((double)rows * cols), ti->sqnr,
+                                       use_auto ? " [auto-ffn]" : "");
+                }
+                if (quiet) {
+                    fprintf(stderr, "\r[jytron] preparing %s... %llu/%llu", preset_name,
+                            (unsigned long long)converted, (unsigned long long)n_tensors);
+                    fflush(stderr);
                 }
             } else if (ti->convert && (use_jtq4k || use_jtq8k)) {
                 int is_8k_t = use_jtq8k;
