@@ -42,3 +42,15 @@ Kanıt kaynak: 514 B FP16 bloğu / 256 değer ≈ 16 bit/değer; kuantize blok 7
 
 Sonraki adım (planlanan): kodlayıcıda clip/ölçek araması + yeniden kuantalama (format değişmez; yalnızca encoder),
 ardından blok düşme oranı ve gerçek model kalitesi (logit/token) ölçümü.
+
+## Clip araması ile kuantize-yalnız hata (telefon, Qwen2.5-7B F16, tensör başına 40 satır örneği)
+| Tensör | blok | p=2 ort.rel.RMSE | p=2 eşik(0.40) aşan | p=4 ort.rel.RMSE | p=4 eşik(0.08) aşan |
+|---|---|---|---|---|---|
+| blk.0.ffn_gate | 560 | 0.289 | %23.7 | 0.156 | %99.5 |
+| blk.14.attn_q | 560 | 0.409 | %26.6 | 0.134 | %100 |
+| blk.27.ffn_down | 2960 | 0.353 | %5.1 | 0.101 | %94.5 |
+| blk.14.ffn_up | 560 | 0.363 | %9.3 | 0.104 | %99.3 |
+
+Yorum: p=4 eşiği (0.08) 4-bitlik formatın doğal hatasının (~0.10–0.16) altında; bu eşik ile p=4 fiilen çalışmaz.
+p=2 için 0.40 eşiği kabul edilebilir kalite sınırı değil; kalite etkisi uçtan uca (logit/token) ölçülmeden söylenemez.
+Kuantize-yalnız bit/değer (blok başlığı dahil): p=2 ≈ 70·8/256 = 2.19, p=4 ≈ 134·8/256 = 4.19.
