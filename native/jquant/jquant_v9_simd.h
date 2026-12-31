@@ -9,7 +9,7 @@
 #include "jquant_v9.h"
 
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
-#include <cpuid.h>
+#include "../jy_cpuid.h"
 #include <immintrin.h>
 #define JTQ_V9_HAS_X86_SIMD 1
 #else
@@ -29,13 +29,13 @@ static inline int jtq_v9_x86_tier(void) {
 #if JTQ_V9_HAS_X86_SIMD
     unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
     const unsigned int need_l1 = (1u << 12) | (1u << 27) | (1u << 28) | (1u << 29); /* FMA, OSXSAVE, AVX, F16C */
-    if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx) || (ecx & need_l1) != need_l1) {
+    if (!jy_get_cpuid(1, &eax, &ebx, &ecx, &edx) || (ecx & need_l1) != need_l1) {
         cached = 0;
         return 0;
     }
     unsigned int xlo = 0, xhi = 0;
     __asm__ volatile("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0));
-    if ((xlo & 0x6u) != 0x6u || !__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx) ||
+    if ((xlo & 0x6u) != 0x6u || !jy_get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx) ||
         (ebx & (1u << 5)) == 0u) { /* XMM+YMM state, AVX2 */
         cached = 0;
         return 0;

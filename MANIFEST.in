@@ -12,6 +12,7 @@ include native/jy_progress.h
 include native/jyasm.h
 include native/sha256.h
 include native/sha256_x86.h
+include native/jy_cpuid.h
 include native/jquant/Makefile
 include native/jquant/README.md
 include native/jquant/jquant.h
