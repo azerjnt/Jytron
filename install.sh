@@ -36,18 +36,30 @@ draw_bar() {
   done_n="$2"
   total_n="$3"
   pct=$(( done_n * 100 / total_n ))
-  filled=$(( pct * 20 / 100 ))
+  cols=72
+  if [ -t 2 ]; then
+    if [ -n "${COLUMNS:-}" ] && [ "$COLUMNS" -gt 0 ] 2>/dev/null; then
+      cols="$COLUMNS"
+    elif command -v tput >/dev/null 2>&1; then
+      tc="$(tput cols 2>/dev/null || echo 72)"
+      if [ "$tc" -gt 0 ] 2>/dev/null; then cols="$tc"; fi
+    fi
+  fi
+  bar_w=20
+  lbl_w=22
+  if [ "$cols" -lt 60 ]; then bar_w=10; lbl_w=18; fi
+  filled=$(( pct * bar_w / 100 ))
   bar=""
   i=0
-  while [ "$i" -lt 20 ]; do
+  while [ "$i" -lt "$bar_w" ]; do
     if [ "$i" -lt "$filled" ]; then bar="${bar}█"; else bar="${bar}░"; fi
     i=$(( i + 1 ))
   done
   if [ -t 2 ]; then
-    printf "\r[jytron] %-22s |%s| %3d%%" "$label" "$bar" "$pct" >&2
+    printf "\r\033[2K[jytron] %-${lbl_w}s |%s| %3d%%" "$label" "$bar" "$pct" >&2
     if [ "$done_n" -ge "$total_n" ]; then printf "\n" >&2; fi
   else
-    printf "[jytron] %-22s |%s| %3d%%\n" "$label" "$bar" "$pct" >&2
+    printf "[jytron] %-${lbl_w}s |%s| %3d%%\n" "$label" "$bar" "$pct" >&2
   fi
 }
 

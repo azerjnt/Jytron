@@ -36,12 +36,17 @@ def find_cc() -> str | None:
 
 def _draw_box_bar(label: str, done: int, total: int, width: int = 20) -> None:
     pct = int(done * 100 / total) if total > 0 else 100
-    filled = int(pct * width / 100)
-    bar = ("█" * filled) + ("░" * (width - filled))
-    line = f"[jytron] {label:<22s} |{bar}| {pct:3d}%"
-    if sys.stderr.isatty():
+    is_tty = sys.stderr.isatty()
+    cols = shutil.get_terminal_size((72, 24)).columns if is_tty else 80
+    bar_w = width if cols >= 60 else 10
+    lbl_w = 22 if cols >= 60 else 18
+    lbl = label[:lbl_w]
+    filled = int(pct * bar_w / 100)
+    bar = ("█" * filled) + ("░" * (bar_w - filled))
+    line = f"[jytron] {lbl:<{lbl_w}s} |{bar}| {pct:3d}%"
+    if is_tty:
         end = "\n" if done >= total else ""
-        sys.stderr.write(f"\r{line}{end}")
+        sys.stderr.write(f"\r\x1b[2K{line}{end}")
     else:
         sys.stderr.write(f"{line}\n")
     sys.stderr.flush()

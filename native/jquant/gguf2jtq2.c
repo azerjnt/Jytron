@@ -1588,7 +1588,7 @@ int main(int argc, char **argv) {
     }
     if (total_conv == 0u) total_conv = n_tensors ? n_tensors : 1u;
     char prog_label[48];
-    snprintf(prog_label, sizeof(prog_label), "converting %s", preset_name);
+    snprintf(prog_label, sizeof(prog_label), "build %s", preset_name);
     double prog_ts = 0.0;
 
     uint64_t cur_off = 0u, tot_orig = 0u, tot_new = 0u, converted = 0u;
