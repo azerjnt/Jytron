@@ -46,14 +46,31 @@
 #endif
 
 #if defined(__x86_64__) && defined(__GNUC__) && !defined(__clang__)
+#include <cpuid.h>
 #include <immintrin.h>
 #define JTQ3_HAS_X86_MV 1
 static inline int jtq3_has_avx512_vnni(void) {
     static int c = -1;
     if (c >= 0) return c;
-    __builtin_cpu_init();
-    c = (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
-         __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx512vnni")) ? 1 : 0;
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    /* Read CPUID + XCR0 directly because GCC 10 (manylinux2014) rejects
+     * __builtin_cpu_supports("avx512vnni"). */
+    if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx) ||
+        (ecx & (1u << 27)) == 0u) { /* OSXSAVE */
+        c = 0;
+        return 0;
+    }
+    unsigned int xlo = 0, xhi = 0;
+    __asm__ volatile("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0));
+    if ((((uint64_t)xhi << 32) | (uint64_t)xlo) != 0u &&
+        (xlo & 0xE6u) == 0xE6u && /* XMM + YMM + opmask + ZMM state */
+        __get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx) &&
+        (ebx & ((1u << 16) | (1u << 30) | (1u << 31))) == ((1u << 16) | (1u << 30) | (1u << 31)) &&
+        (ecx & (1u << 11)) != 0u) { /* AVX512F + BW + VL + VNNI */
+        c = 1;
+    } else {
+        c = 0;
+    }
     return c;
 }
 __attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni")))

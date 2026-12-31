@@ -28,6 +28,7 @@
 #include "jquant_jtq8k.h"
 
 #if defined(__x86_64__) && defined(__GNUC__) && !defined(__clang__)
+#include <cpuid.h>
 #include <immintrin.h>
 #define JTQ_V7_X86_MV 1
 #else
@@ -39,20 +40,26 @@ static inline int jtq_v7_cpu_tier(void) {
     static int cached = -1;
     if (cached >= 0) return cached;
 #if JTQ_V7_X86_MV
-    __builtin_cpu_init();
-    if (__builtin_cpu_supports("avx512f") &&
-        __builtin_cpu_supports("avx512bw") &&
-        __builtin_cpu_supports("avx512vl") &&
-        __builtin_cpu_supports("avx512vnni") &&
-        __builtin_cpu_supports("f16c") &&
-        __builtin_cpu_supports("fma")) {
-        cached = 2;
-    } else if (__builtin_cpu_supports("avx2") &&
-               __builtin_cpu_supports("f16c") &&
-               __builtin_cpu_supports("fma")) {
-        cached = 1;
-    } else {
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    /* Read CPUID + XCR0 directly so GCC 10 (manylinux2014) builds cleanly
+     * without __builtin_cpu_supports("avx512vnni") / ("f16c"). */
+    const unsigned int need_l1 = (1u << 12) | (1u << 27) | (1u << 28) | (1u << 29); /* FMA, OSXSAVE, AVX, F16C */
+    if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx) || (ecx & need_l1) != need_l1) {
         cached = 0;
+        return 0;
+    }
+    unsigned int xlo = 0, xhi = 0;
+    __asm__ volatile("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0));
+    if ((xlo & 0x6u) != 0x6u || !__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx) ||
+        (ebx & (1u << 5)) == 0u) { /* XMM+YMM state, AVX2 */
+        cached = 0;
+        return 0;
+    }
+    const unsigned int need_b7 = (1u << 16) | (1u << 30) | (1u << 31); /* AVX512F + BW + VL */
+    if ((xlo & 0xE6u) == 0xE6u && (ebx & need_b7) == need_b7 && (ecx & (1u << 11)) != 0u) {
+        cached = 2; /* + AVX512VNNI + ZMM/opmask OS state */
+    } else {
+        cached = 1;
     }
 #else
     cached = 0;
