@@ -44,12 +44,15 @@ static inline int jtq4k_detect_wht32(const float *w, uint32_t rows, uint32_t col
     if (sr == 0u || nb == 0u) return 0;
     double sum_k = 0.0;
     uint32_t cnt = 0u;
+    size_t zeros = 0u, elems = 0u;
     for (uint32_t r = 0; r < sr; r++) {
         for (uint32_t b = 0; b < nb; b++) {
             const float *p = w + (size_t)r * cols + (size_t)b * 32u;
             double m2 = 0.0, m4 = 0.0;
             for (uint32_t i = 0; i < 32u; i++) {
                 double v = (double)p[i];
+                if (fabs(v) <= 1e-12) zeros++;
+                elems++;
                 double v2 = v * v;
                 m2 += v2;
                 m4 += v2 * v2;
@@ -60,6 +63,7 @@ static inline int jtq4k_detect_wht32(const float *w, uint32_t rows, uint32_t col
             }
         }
     }
+    if (elems > 0u && (double)zeros >= 0.65 * (double)elems) return 0;
     return (cnt > 0u && (sum_k / (double)cnt) >= 2.8) ? 1 : 0;
 }
 

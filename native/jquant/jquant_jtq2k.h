@@ -144,13 +144,15 @@ static inline void jtq2k_wht32_inv_256(const float *in, float *out) {
 static inline int jtq2k_detect_wht32(const float *W, uint32_t rows, uint32_t cols) {
     uint32_t rstep = (rows > 16u) ? (rows / 16u) : 1u;
     double sum_mean2 = 0.0, sum_var = 0.0;
-    size_t cnt = 0;
+    size_t cnt = 0, zeros = 0, elems = 0;
     for (uint32_t r = 0; r < rows; r += rstep) {
         const float *wr = W + (size_t)r * cols;
         for (uint32_t b = 0; b + 16u <= cols; b += 16u) {
             double m = 0.0, e = 0.0;
             for (int l = 0; l < 16; l++) {
                 double v = (double)wr[b + l];
+                if (fabs(v) <= 1e-12) zeros++;
+                elems++;
                 m += v;
                 e += v * v;
             }
@@ -161,6 +163,7 @@ static inline int jtq2k_detect_wht32(const float *W, uint32_t rows, uint32_t col
         }
     }
     if (cnt == 0 || sum_var <= 0.0) return 0;
+    if (elems > 0u && (double)zeros >= 0.65 * (double)elems) return 0;
     double mean_energy_frac = sum_mean2 / sum_var;
     return (mean_energy_frac < 0.22) ? 1 : 0;
 }

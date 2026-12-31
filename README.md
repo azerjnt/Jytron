@@ -20,12 +20,12 @@ jytron rm qwen:0.5b
 
 No per-architecture or quantization wizard is needed: one unified ARM64 engine (auto-built and cached at `~/.cache/jytron/bin/jytron_llm.elf`) handles `F32/F16/Q8_0/Q4_0/Q4_1/Q5_0/Q5_1/Q3_K/Q4_K/Q5_K/Q6_K/IQ4_XS/IQ4_NL/IQ3_XXS` plus custom `JTQ2` (`GGML_TYPE_JTQ2 = 100`), MoE (`OLMoE` Tulu template), runtime `AT_HWCAP_ASIMDDP` (`SDOT.4s` vs ARMv8.0 fallback), NEON-transposed `_4row` kernels (`q4_k`/`q5_0`/`q6_k`/`q4_0`/`q3_k`/`iq4_nl`/`q5_k`), and automatic `< 512 KiB -> 1T` dispatch.
 
-### `JTQ2` Zero-Copy Quantization Toolkit (`v2.3.0`)
+### `JTQ v9` Zero-Copy Quantization Toolkit (`v2.9.0`)
 
-`native/jquant/` ships the standalone C99 `JTQ2` encoder/CLI (`jquant`), multi-threaded GGUF v2/v3 converter (`gguf2jtq2`), and benchmark exporter (`jtq2_export_bench`):
-- Presets `j1.5..j6` (`1.38..6.21 bpw`) using 4-row dual-bitstream `tANS` (`TL=11`), FP16 LS-refit row scales, inline pair+FP16 escapes, optional diagonal importance (`--dimp`), and zero-copy mmap layout with 16 B tail guard (`GGML_TYPE_JTQ2 = 100`).
-- `gguf2jtq2 in.gguf out.gguf --preset j2 --threads 8 [--quant-embd] [--dimp imp.f32]` converts `F32/F16/Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q3_K/Q4_K/Q5_K/Q6_K/IQ4_NL/IQ4_XS` tensors while preserving metadata, tokenizer, norms, and biases.
-- Supported natively in both the C11 VM (`jtq2_matvec_mmap`) and zero-libc AArch64 ELF64 compiler (`mv_mode = 31`); see [`native/jquant/README.md`](native/jquant/README.md) for measured SQNR, parity, and pending real-device benchmarks. GGML `Q2_K` (tensor type 10) is removed and is explicitly rejected by the VM, AOT compiler, selfhost compiler, and converters; `gemm_mmap`/`qkv_mmap` return `0` for it without writing output, while converters exit nonzero. It is never aliased to another format.
+`native/jquant/` ships the standalone C99 **JTQ v9** family (now primary for `JTQ2`/`JTQ4`/`JTQ8`, with full backwards compatibility for v8 `JTQ2K`/`JTQ4K`/`JTQ8K`, v6, v3 `VQ2D`/`JTQ3`, `vq4`/`iq8`, and `tANS`):
+- **`JTQ2-MIN`** (`2D16`, `2.06 bpw`), **`JTQ2`** (`2D32`, `2.56 bpw`), **`JTQ4`** (`4B64`, `4.25 bpw`), **`JTQ5`** (`5B32`, `5.06 bpw`), and **`JTQ8`** (`6BF`, `6.06 bpw`) — all using **CrossRHT** 2-pass orthogonal rotation + runtime-dispatched AVX-512 VNNI / AVX2+FMA+F16C SIMD kernels (`jquant_v9_simd.h`) and zero-libc ARM64 ELF64 AOT (`jc_jtq9_*`).
+- `gguf2jtq2 in.gguf out.gguf --preset JTQ4 --threads 4 [--quiet]` streams row-groups in bounded RAM (<16 MB scratch) with unified box progress bars (`|██████████░░░░░░░░░░| xx%`) and fast `--quiet` conversion (no scalar SQNR decode stall).
+- Preserved legacy presets: `JTQ2K`, `JTQ4K`, `JTQ8K`, `JTQ3-*`, `JTQ16`, `vq4`, `iq8`, `j1.5..j6`. See [`native/jquant/README.md`](native/jquant/README.md) for details and benchmarks. GGML `Q2_K` (tensor type 10) remains intentionally unsupported and rejected.
 
 ### Jytron v20 Quick Start (`.jyt`)
 

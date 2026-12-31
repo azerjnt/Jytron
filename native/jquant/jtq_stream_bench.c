@@ -33,6 +33,7 @@
 #include "jquant_jtq8k.h"
 #include "jquant_v7_simd.h"
 #include "jquant_v8_simd.h"
+#include "jquant_v9_simd.h"
 #include "jquant_jtq3_zidx4.h"
 
 #ifndef M_PI
@@ -227,6 +228,14 @@ static int jtq_any_matvec_mmap(const uint8_t *base, size_t avail, uint32_t type,
     memcpy(&j_flags, base + 0x10, 4); memcpy(&j_bbytes, base + 0x20, 8);
     if (j_rows != rows || j_cols != cols) return -1;
 
+    /* 0. JTQ v9 (2D16/2D32/4B64/5B32/6BF + CrossRHT) */
+    if (j_flags & JTQ2_FLAG_V9_ANY) {
+        size_t bsz = jtq_v9_block_bytes(j_flags);
+        if (bsz == 0u || j_cpad == 0u || (j_cpad & 255u) != 0u || j_rpad < rows || (j_rpad & 15u) != 0u) return -1;
+        size_t need = (size_t)(j_rpad / 16u) * (size_t)(j_cpad / 256u) * bsz;
+        if (0x28u + need > avail) return -1;
+        return jtq_v9_matvec_range(j_flags, base + 0x28u, 0u, rows, cols, j_cpad, x, y);
+    }
     /* 1. JTQ3-ZIdx v4 (HYB-C256) & v3 (Block-64) */
     if (j_flags & JTQ2_FLAG_ZIDX4) {
         return jtq3_zidx4_matvec_mmap_range(base, avail, 0u, rows, cols, x, y);
@@ -503,6 +512,7 @@ static int run_selftest(void) {
     for (uint32_t c = 0; c < d_ffn; c++) x_ff[c] = (float)rng_normal();
 
     const char *tiers[] = {
+        "JTQ2-MIN", "JTQ2", "JTQ4", "JTQ5", "JTQ8",
         "JTQ3-z0.8", "JTQ3-z1.0", "AUTO", "JTQ2K", "JTQ2+", "j2.7", "JTQ4K", "JTQ8K", "JTQ16"
     };
     const int nt = (int)(sizeof(tiers) / sizeof(tiers[0]));

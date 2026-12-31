@@ -61,9 +61,9 @@ typedef struct {
 #define JM_TIER_KEEP_ORIG 4
 
 static const JyJtqTier JY_JTQ_TIERS[4] = {
-    {"JTQ2",  "JTQ2K", 2.63, "max compression, WHT32 + INT8-g32 (best for tight RAM)"},
-    {"JTQ4",  "JTQ4K", 4.50, "balanced 4-bit, WHT32 + L2-refit + INT8-g32"},
-    {"JTQ8",  "JTQ8K", 8.50, "high precision 8-bit, WHT32 + L2-refit + INT8-g32"},
+    {"JTQ2",  "JTQ2",  2.56, "max compression, JTQ v9 2D32 + CrossRHT (best for tight RAM)"},
+    {"JTQ4",  "JTQ4",  4.25, "balanced 4-bit, JTQ v9 4B64 + CrossRHT (recommended)"},
+    {"JTQ8",  "JTQ8",  6.06, "high precision, JTQ v9 6BF + CrossRHT (~1% loss)"},
     {"JTQ16", "JTQ16", 16.00, "FP16 full-range precision (router/head safe)"},
 };
 
@@ -72,9 +72,15 @@ static int jm_parse_jtq_tier(const char *s) {
     if (strcmp(s, "-") == 0 || strcasecmp(s, "none") == 0 ||
         strcasecmp(s, "raw") == 0 || strcasecmp(s, "orig") == 0 ||
         strcasecmp(s, "original") == 0) return JM_TIER_KEEP_ORIG;
-    if (strcasecmp(s, "JTQ2") == 0 || strcasecmp(s, "JTQ2K") == 0 || strcmp(s, "2") == 0) return 0;
-    if (strcasecmp(s, "JTQ4") == 0 || strcasecmp(s, "JTQ4K") == 0 || strcmp(s, "4") == 0) return 1;
-    if (strcasecmp(s, "JTQ8") == 0 || strcasecmp(s, "JTQ8K") == 0 || strcmp(s, "8") == 0) return 2;
+    if (strcasecmp(s, "JTQ2") == 0 || strcasecmp(s, "JTQ2K") == 0 ||
+        strcasecmp(s, "JTQ2-MIN") == 0 || strcasecmp(s, "JTQ9") == 0 ||
+        strcasecmp(s, "JTQ9-2D16") == 0 || strcasecmp(s, "JTQ9-2D32") == 0 ||
+        strcmp(s, "2") == 0) return 0;
+    if (strcasecmp(s, "JTQ4") == 0 || strcasecmp(s, "JTQ4K") == 0 ||
+        strcasecmp(s, "JTQ5") == 0 || strcasecmp(s, "JTQ9-4B64") == 0 ||
+        strcasecmp(s, "JTQ9-5B32") == 0 || strcmp(s, "4") == 0) return 1;
+    if (strcasecmp(s, "JTQ8") == 0 || strcasecmp(s, "JTQ8K") == 0 ||
+        strcasecmp(s, "JTQ9-6BF") == 0 || strcmp(s, "8") == 0) return 2;
     if (strcasecmp(s, "JTQ16") == 0 || strcmp(s, "16") == 0) return 3;
     return -1;
 }
@@ -127,6 +133,23 @@ static double jm_estimate_params_m_from_name(const char *stem, bool *out_is_spar
     }
     if (out_is_sparse && has_moe_pair) *out_is_sparse = true;
     return best_m > 0.0 ? best_m : 1500.0;
+}
+
+static double jm_estimate_bpp_from_name(const char *s) {
+    if (!s || !*s) return 4.8;
+    char low[512];
+    size_t n = strlen(s);
+    if (n >= sizeof(low)) n = sizeof(low) - 1;
+    for (size_t i = 0; i < n; i++) low[i] = (char)tolower((unsigned char)s[i]);
+    low[n] = '\0';
+    if (strstr(low, "fp16") || strstr(low, "f16") || strstr(low, "bf16")) return 16.0;
+    if (strstr(low, "q8")) return 8.5;
+    if (strstr(low, "q6")) return 6.56;
+    if (strstr(low, "q5")) return 5.5;
+    if (strstr(low, "q4") || strstr(low, "iq4")) return 4.5;
+    if (strstr(low, "q3") || strstr(low, "iq3")) return 3.44;
+    if (strstr(low, "q2") || strstr(low, "iq2")) return 2.56;
+    return 4.8;
 }
 
 static uint64_t jm_jtq_est_file_mb(double params_m, int tier_idx) {
@@ -426,18 +449,35 @@ static bool jm_validate_gguf(const char *path, char *err, size_t errcap) {
 }
 
 static bool jm_sha256_file(const char *path, char out_hex[65]) {
+    uint64_t total_sz = 0;
+    (void)jm_file_exists_sz(path, &total_sz);
+    bool show_bar = (total_sz >= (4ULL * 1024ULL * 1024ULL));
     FILE *fp = fopen(path, "rb");
     if (!fp) return false;
     JySha256 ctx;
     jy_sha256_init(&ctx);
     uint8_t buf[65536];
     size_t nr;
+    uint64_t done = 0;
+    double last_ts = 0.0;
+    char suf[64];
     while ((nr = fread(buf, 1, sizeof(buf), fp)) > 0) {
         jy_sha256_update(&ctx, buf, nr);
+        done += (uint64_t)nr;
+        if (show_bar) {
+            snprintf(suf, sizeof(suf), "%.0f/%.0f MB",
+                     (double)done / (1024.0 * 1024.0), (double)total_sz / (1024.0 * 1024.0));
+            jy_prog_draw("verifying SHA-256", done, total_sz, suf, &last_ts);
+        }
     }
     int ferr = ferror(fp);
     fclose(fp);
     if (ferr) return false;
+    if (show_bar && done < total_sz) {
+        snprintf(suf, sizeof(suf), "%.0f/%.0f MB",
+                 (double)done / (1024.0 * 1024.0), (double)total_sz / (1024.0 * 1024.0));
+        jy_prog_draw("verifying SHA-256", total_sz, total_sz, suf, &last_ts);
+    }
     uint8_t digest[32];
     jy_sha256_final(&ctx, digest);
     static const char hx[] = "0123456789abcdef";
@@ -447,6 +487,56 @@ static bool jm_sha256_file(const char *path, char out_hex[65]) {
     }
     out_hex[64] = '\0';
     return true;
+}
+
+static int jm_run_argv_dl_progress(char *const argv[], const char *part,
+                                   uint64_t total_bytes, const char *label) {
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    double last_ts = 0.0;
+    uint64_t tick = 0;
+    int st = 0;
+    char suf[64];
+    for (;;) {
+        pid_t w = waitpid(pid, &st, WNOHANG);
+        uint64_t cur = 0;
+        (void)jm_file_exists_sz(part, &cur);
+        if (w == pid) {
+            int rc = WIFEXITED(st) ? WEXITSTATUS(st) : 128;
+            if (rc == 0 && total_bytes > 0) {
+                snprintf(suf, sizeof(suf), "%.1f/%.1f MB",
+                         (double)total_bytes / (1024.0 * 1024.0),
+                         (double)total_bytes / (1024.0 * 1024.0));
+                jy_prog_draw(label, total_bytes, total_bytes, suf, &last_ts);
+            } else if (rc == 0 && cur > 0) {
+                snprintf(suf, sizeof(suf), "%.1f MB", (double)cur / (1024.0 * 1024.0));
+                jy_prog_draw(label, cur, cur, suf, &last_ts);
+            } else if (last_ts > 0.0) {
+                fputc('\n', stderr);
+            }
+            return rc;
+        }
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (total_bytes > 0) {
+            uint64_t shown_cur = cur > total_bytes ? total_bytes : cur;
+            snprintf(suf, sizeof(suf), "%.1f/%.1f MB",
+                     (double)shown_cur / (1024.0 * 1024.0),
+                     (double)total_bytes / (1024.0 * 1024.0));
+            jy_prog_draw(label, shown_cur, total_bytes, suf, &last_ts);
+        } else {
+            snprintf(suf, sizeof(suf), "%.1f MB", (double)cur / (1024.0 * 1024.0));
+            jy_prog_indeterminate(label, tick++, suf, &last_ts);
+        }
+        struct timespec ts = {0, 80000000L};
+        nanosleep(&ts, NULL);
+    }
 }
 
 static void jm_manifest_record(const char *cache_dir, const char *filename, uint64_t bytes, const char *sha64, const char *url) {
@@ -719,6 +809,8 @@ static bool jm_download_model_ex(const char *url, const char *cache_dir, const c
     int rc = -1;
     uint64_t part_sz = 0;
     bool had_part = jm_file_exists_sz(part, &part_sz) && part_sz > 0;
+    char dl_label[96];
+    snprintf(dl_label, sizeof(dl_label), "downloading");
     if (has_curl) {
         const char *tok = getenv("HF_TOKEN");
         char auth[512];
@@ -726,37 +818,37 @@ static bool jm_download_model_ex(const char *url, const char *cache_dir, const c
         if (use_auth) {
             snprintf(auth, sizeof(auth), "Authorization: Bearer %s", tok);
             if (had_part) {
-                char *av[] = {(char *)"curl", (char *)"-fSL", (char *)"--retry", (char *)"3",
+                char *av[] = {(char *)"curl", (char *)"-fsSL", (char *)"--retry", (char *)"3",
                               (char *)"--retry-delay", (char *)"2", (char *)"--continue-at", (char *)"-",
-                              (char *)"--progress-bar", (char *)"--header", auth,
+                              (char *)"--header", auth,
                               (char *)"-o", part, (char *)url, NULL};
-                rc = jm_run_argv_wait(av);
+                rc = jm_run_argv_dl_progress(av, part, remote_len, dl_label);
             }
             if (!had_part || rc == 33 || rc == 22) {
                 if (had_part) (void)unlink(part);
-                char *av2[] = {(char *)"curl", (char *)"-fSL", (char *)"--retry", (char *)"3",
-                               (char *)"--retry-delay", (char *)"2", (char *)"--progress-bar",
+                char *av2[] = {(char *)"curl", (char *)"-fsSL", (char *)"--retry", (char *)"3",
+                               (char *)"--retry-delay", (char *)"2",
                                (char *)"--header", auth, (char *)"-o", part, (char *)url, NULL};
-                rc = jm_run_argv_wait(av2);
+                rc = jm_run_argv_dl_progress(av2, part, remote_len, dl_label);
             }
         } else {
             if (had_part) {
-                char *av[] = {(char *)"curl", (char *)"-fSL", (char *)"--retry", (char *)"3",
+                char *av[] = {(char *)"curl", (char *)"-fsSL", (char *)"--retry", (char *)"3",
                               (char *)"--retry-delay", (char *)"2", (char *)"--continue-at", (char *)"-",
-                              (char *)"--progress-bar", (char *)"-o", part, (char *)url, NULL};
-                rc = jm_run_argv_wait(av);
+                              (char *)"-o", part, (char *)url, NULL};
+                rc = jm_run_argv_dl_progress(av, part, remote_len, dl_label);
             }
             if (!had_part || rc == 33 || rc == 22) {
                 if (had_part) (void)unlink(part);
-                char *av2[] = {(char *)"curl", (char *)"-fSL", (char *)"--retry", (char *)"3",
-                               (char *)"--retry-delay", (char *)"2", (char *)"--progress-bar",
+                char *av2[] = {(char *)"curl", (char *)"-fsSL", (char *)"--retry", (char *)"3",
+                               (char *)"--retry-delay", (char *)"2",
                                (char *)"-o", part, (char *)url, NULL};
-                rc = jm_run_argv_wait(av2);
+                rc = jm_run_argv_dl_progress(av2, part, remote_len, dl_label);
             }
         }
     } else {
-        char *av[] = {(char *)"wget", (char *)"-c", (char *)"-O", part, (char *)url, NULL};
-        rc = jm_run_argv_wait(av);
+        char *av[] = {(char *)"wget", (char *)"-q", (char *)"-c", (char *)"-O", part, (char *)url, NULL};
+        rc = jm_run_argv_dl_progress(av, part, remote_len, dl_label);
     }
 
     if (rc != 0) {
@@ -773,7 +865,6 @@ static bool jm_download_model_ex(const char *url, const char *cache_dir, const c
 
     uint64_t got_sz = 0;
     jm_file_exists_sz(part, &got_sz);
-    fprintf(stderr, "[jytron] verifying SHA-256 (%s)...\n", shown);
     char got_sha[65];
     if (!jm_sha256_file(part, got_sha)) {
         fprintf(stderr, "jytron: failed to hash '%s'\n", part);
@@ -970,26 +1061,32 @@ static bool jm_find_or_build_arm64_engine(const char *argv0, const char *llm_src
         snprintf(tmp_tag, sizeof(tmp_tag), "%s/jytron_llm.sha.tmp.%lu", bdir, pid);
         struct timespec t0, t1;
         clock_gettime(CLOCK_MONOTONIC, &t0);
-        fprintf(stderr, "[jytron] building optimized ARM64 engine (first run for v%s)... ", JYTRON_VERSION);
-        fflush(stderr);
+        double b_ts = 0.0;
+        char b_lbl[64];
+        snprintf(b_lbl, sizeof(b_lbl), "building ARM64 v%s", JYTRON_VERSION);
+        jy_prog_draw(b_lbl, 1, 3, "parse", &b_ts);
         Prog pr; prog_init(&pr);
         if (!parse_source_file(&pr, llm_src) || pr.block_len != 0) {
-            fprintf(stderr, "failed\n");
+            fputc('\n', stderr);
+            fprintf(stderr, "jytron: ARM64 engine parse failed\n");
             prog_free(&pr);
             return false;
         }
+        jy_prog_draw(b_lbl, 2, 3, "codegen", &b_ts);
         char err[256] = {0};
         int rc = jytronc_compile_prog(&pr, tmp_elf, err, sizeof(err));
         prog_free(&pr);
         if (rc != 0) {
+            fputc('\n', stderr);
             (void)unlink(tmp_elf);
-            fprintf(stderr, "fallback to VM (%s)\n", err);
+            fprintf(stderr, "jytron: ARM64 fallback to VM (%s)\n", err);
             return false;
         }
         (void)chmod(tmp_elf, 0755);
         if (rename(tmp_elf, elf_path) != 0) {
+            fputc('\n', stderr);
             (void)unlink(tmp_elf);
-            fprintf(stderr, "failed (%s)\n", strerror(errno));
+            fprintf(stderr, "jytron: ARM64 engine install failed (%s)\n", strerror(errno));
             return false;
         }
         FILE *wf = fopen(tmp_tag, "wb");
@@ -1000,7 +1097,9 @@ static bool jm_find_or_build_arm64_engine(const char *argv0, const char *llm_src
         }
         clock_gettime(CLOCK_MONOTONIC, &t1);
         double dt = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-9;
-        fprintf(stderr, "done (%.2fs)\n", dt);
+        char b_suf[48];
+        snprintf(b_suf, sizeof(b_suf), "%.2fs", dt);
+        jy_prog_draw(b_lbl, 3, 3, b_suf, &b_ts);
         snprintf(out_elf, cap, "%s", elf_path);
         return true;
     }
@@ -1156,7 +1255,8 @@ static bool jm_resolve_jtq_model(const char *argv0, const char *spec, const char
             return true;
         }
         uint64_t avail_mb = jm_avail_ram_mb();
-        double params_m = (double)fsz / (1048576.0 * 0.55);
+        double est_bpp = jm_estimate_bpp_from_name(spec);
+        double params_m = (double)fsz / (1000000.0 * (est_bpp / 8.0));
         int tier = jm_select_jtq_tier(avail_mb, params_m, false, jtq_opt, interactive);
         if (tier < 0) return false;
         if (tier == JM_TIER_KEEP_ORIG) {
@@ -1205,9 +1305,26 @@ static bool jm_resolve_jtq_model(const char *argv0, const char *spec, const char
 
     /* Step 1: Select JTQ tier UP FRONT (before any network transfer!) */
     bool name_sparse = false;
-    double params_m = cat ? cat->approx_params_m
-                          : (is_virtual ? jm_estimate_params_m_from_name(stem, &name_sparse)
-                                        : ((double)approx / (1048576.0 * 0.55)));
+    double params_m = 0.0;
+    if (cat) {
+        params_m = cat->approx_params_m;
+    } else if (is_virtual) {
+        params_m = jm_estimate_params_m_from_name(stem, &name_sparse);
+    } else {
+        if (approx == 0 && allow_download && jm_cmd_exists("curl")) {
+            uint64_t hdr_len = 0;
+            char hdr_sha[65] = {0};
+            if (jm_probe_url_headers(url, &hdr_len, hdr_sha) && hdr_len > 0) {
+                approx = hdr_len;
+            }
+        }
+        if (approx > 0) {
+            double est_bpp = jm_estimate_bpp_from_name(fname);
+            params_m = (double)approx / (1000000.0 * (est_bpp / 8.0));
+        } else {
+            params_m = jm_estimate_params_m_from_name(stem, &name_sparse);
+        }
+    }
     bool is_joe = (cat && strcmp(cat->family, "joe") == 0) || name_sparse;
     int tier = jm_select_jtq_tier(avail_mb, params_m, is_joe, jtq_opt, interactive);
     if (tier < 0) return false;
@@ -1508,12 +1625,24 @@ static int run_jtq_plan_cli(int argc, char **argv) {
     bool is_joe = false;
     const char *label = spec;
     char stem[512];
+    uint64_t local_sz = 0;
     if (e) {
         params_m = e->approx_params_m;
         is_joe = (strcmp(e->family, "joe") == 0);
         label = e->alias;
-    } else if (jm_is_virtual_jtq_name(spec)) {
-        if (!jm_make_jtq_stem(spec, stem, sizeof(stem))) return 1;
+    } else if (jm_file_exists_sz(spec, &local_sz) && local_sz > 0) {
+        double est_bpp = jm_estimate_bpp_from_name(spec);
+        params_m = (double)local_sz / (1000000.0 * (est_bpp / 8.0));
+        if (!jm_make_jtq_stem(spec, stem, sizeof(stem))) label = spec;
+        else { (void)jm_estimate_params_m_from_name(stem, &is_joe); label = stem; }
+    } else if (jm_is_virtual_jtq_name(spec) ||
+               strncmp(spec, "hf://", 5) == 0 ||
+               strncmp(spec, "https://", 8) == 0 ||
+               strncmp(spec, "http://", 7) == 0 ||
+               strstr(spec, ".gguf") != NULL) {
+        const char *bn = strrchr(spec, '/');
+        bn = bn ? (bn + 1) : spec;
+        if (!jm_make_jtq_stem(bn, stem, sizeof(stem))) return 1;
         params_m = jm_estimate_params_m_from_name(stem, &is_joe);
         label = stem;
     } else {

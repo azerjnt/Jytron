@@ -8,6 +8,7 @@ include native/jytronc.h
 include native/jytronc_dispatch.c
 include native/jytron_models.h
 include native/jy_iq3_tables.h
+include native/jy_progress.h
 include native/jyasm.h
 include native/sha256.h
 include native/sha256_x86.h
@@ -18,10 +19,17 @@ include native/jquant/jquant_fast_tiers.h
 include native/jquant/jquant_jtq2k.h
 include native/jquant/jquant_jtq4k.h
 include native/jquant/jquant_jtq8k.h
+include native/jquant/jquant_jtq3_zidx.h
+include native/jquant/jquant_jtq3_zidx4.h
+include native/jquant/jquant_v7_simd.h
+include native/jquant/jquant_v8_simd.h
+include native/jquant/jquant_v9.h
+include native/jquant/jquant_v9_simd.h
 include native/jquant/jquant_vq2d.h
 include native/jquant/jquant_cli.c
 include native/jquant/gguf2jtq2.c
 include native/jquant/jtq2_export_bench.c
+include native/jquant/jtq_stream_bench.c
 include tools/jtq_mirror_publish.py
 include examples/*.jy
 include lib/*.jy

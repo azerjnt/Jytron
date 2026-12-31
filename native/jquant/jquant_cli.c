@@ -9,6 +9,7 @@
 #include "jquant.h"
 #include "jquant_v7_simd.h"
 #include "jquant_v8_simd.h"
+#include "jquant_v9_simd.h"
 #include "jquant_jtq3_zidx4.h"
 #include <pthread.h>
 #include <time.h>
@@ -1031,10 +1032,92 @@ static int run_v8bench(void) {
     return fails ? 1 : 0;
 }
 
+static int run_v9bench(void) {
+    const uint32_t R = 512u, C = 1024u, nrg = (R + 15u) / 16u, nb = C / 256u;
+    float *W = (float *)v8_xa(64, (size_t)R * C * 4u);
+    float *x = (float *)v8_xa(64, (size_t)C * 4u);
+    float *dimp = (float *)v8_xa(64, (size_t)C * 4u);
+    float *xr = (float *)v8_xa(64, (size_t)C * 4u);
+    float *tmp = (float *)v8_xa(64, (size_t)C * 4u);
+    float *wrot = (float *)v8_xa(64, (size_t)16u * C * 4u);
+    float *yref = (float *)v8_xa(64, (size_t)R * 4u);
+    float *yport = (float *)v8_xa(64, (size_t)R * 4u);
+    float *ysimd = (float *)v8_xa(64, (size_t)R * 4u);
+    float *xd = (float *)v8_xa(64, (size_t)(C / 32u) * 4u);
+    int32_t *x4 = (int32_t *)v8_xa(64, (size_t)(C / 4u) * 4u);
+    int32_t *bs = (int32_t *)v8_xa(64, (size_t)(C / 32u) * 4u);
+    gen_qwen_like(W, x, dimp, (int)R, (int)C, 1, 0);
+    for (uint32_t r = 0; r < R; r++) {
+        double s = 0.0;
+        for (uint32_t c = 0; c < C; c++) s += (double)W[(size_t)r * C + c] * x[c];
+        yref[r] = (float)s;
+    }
+
+    const struct { const char *name; uint32_t flag; } fmts[5] = {
+        { "JTQ9-2D16", JTQ2_FLAG_V9_CRHT | JTQ2_FLAG_V9_2D16 },
+        { "JTQ9-2D32", JTQ2_FLAG_V9_CRHT | JTQ2_FLAG_V9_2D32 },
+        { "JTQ9-4B64", JTQ2_FLAG_V9_CRHT | JTQ2_FLAG_V9_4B64 },
+        { "JTQ9-5B32", JTQ2_FLAG_V9_CRHT | JTQ2_FLAG_V9_5B32 },
+        { "JTQ9-6BF",  JTQ2_FLAG_V9_CRHT | JTQ2_FLAG_V9_6BF  },
+    };
+    int fails = 0;
+    printf("=== JTQ v9 CROSSRHT SIMD BENCH [%s] (%ux%u) ===\n",
+           jtq_v9_cpu_tier_name(), R, C);
+    for (int fi = 0; fi < 5; fi++) {
+        uint32_t fl = fmts[fi].flag;
+        size_t bsz = jtq_v9_block_bytes(fl);
+        uint8_t *blob = (uint8_t *)v8_xa(64, (size_t)nrg * nb * bsz);
+        double te0 = now_s();
+        for (uint32_t rg = 0; rg < nrg; rg++) {
+            uint32_t r0 = rg * 16u;
+            uint32_t rl = (R - r0 < 16u) ? (R - r0) : 16u;
+            jtq_v9_encode_row_group(fl, W + (size_t)r0 * C, rl, C, C,
+                                    wrot, tmp, blob + (size_t)rg * nb * bsz);
+        }
+        double te_ms = (now_s() - te0) * 1e3;
+
+        memcpy(xr, x, (size_t)C * 4u);
+        jtq_v9_cross_rht_fwd(xr, tmp, C);
+        int is_g64 = (fl & (JTQ2_FLAG_V9_2D16 | JTQ2_FLAG_V9_2D32)) != 0;
+        V9Act act64 = { x4, bs, xd };
+        V9Act32 act32 = { x4, bs, xd };
+        if (is_g64) jtq_v9_quant_x_g64(xr, &act64, C);
+        else        jtq_v9_quant_x_g32(xr, &act32, C);
+
+        if (fl & JTQ2_FLAG_V9_2D16) jtq_v9_2d16_range_portable((const V9_2D16_V16 *)blob, &act64, 0, R, C, yport);
+        if (fl & JTQ2_FLAG_V9_2D32) jtq_v9_2d32_range_portable((const V9_2D32_V16 *)blob, &act64, 0, R, C, yport);
+        if (fl & JTQ2_FLAG_V9_4B64) jtq_v9_4b64_range_portable((const V9_4B_B64 *)blob,   &act32, 0, R, C, yport);
+        if (fl & JTQ2_FLAG_V9_5B32) jtq_v9_5b32_range_portable((const V9_5B_V16 *)blob,   &act32, 0, R, C, yport);
+        if (fl & JTQ2_FLAG_V9_6BF)  jtq_v9_6bf_range_portable ((const V9_6B_FAST *)blob,  &act32, 0, R, C, yport);
+
+        jtq_v9_matvec_range_act(fl, blob, is_g64 ? (const void *)&act64 : (const void *)&act32, 0, R, C, ysimd);
+        double par = v7_par_db(yport, ysimd, R);
+        double asnr = v7_par_db(yref, ysimd, R);
+        if (par < 110.0) fails++;
+
+        int reps = 200;
+        double t0 = now_s();
+        for (int it = 0; it < reps; it++) {
+            jtq_v9_matvec_range_act(fl, blob, is_g64 ? (const void *)&act64 : (const void *)&act32, 0, R, C, ysimd);
+        }
+        double dt = now_s() - t0;
+        double bpw = (double)bsz * 8.0 / 4096.0;
+        double mws = (double)R * C * reps / (dt * 1e6);
+        printf("  %-10s | %.3f bpw | aSQNR=%5.2f dB | Par=%5.1f dB | enc=%5.2f ms | %5.0f Mw/s\n",
+               fmts[fi].name, bpw, asnr, par, te_ms, mws);
+        free(blob);
+    }
+    free(W); free(x); free(dimp); free(xr); free(tmp); free(wrot);
+    free(yref); free(yport); free(ysimd); free(xd); free(x4); free(bs);
+    printf("JTQ v9 BENCH: %s (%d failures)\n", fails == 0 ? "ALL PASSED" : "FAILED", fails);
+    return fails ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "bench") == 0) return run_bench();
     if (argc > 1 && strcmp(argv[1], "v7bench") == 0) return run_v7bench();
     if (argc > 1 && strcmp(argv[1], "v8bench") == 0) return run_v8bench();
+    if (argc > 1 && strcmp(argv[1], "v9bench") == 0) return run_v9bench();
     if (argc > 1 && strcmp(argv[1], "plan") == 0) {
         double pb = (argc > 2) ? atof(argv[2]) : 7.6;
         double rg = (argc > 3) ? atof(argv[3]) : 6.0;

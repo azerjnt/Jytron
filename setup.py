@@ -34,16 +34,29 @@ def find_cc() -> str | None:
     return None
 
 
+def _draw_box_bar(label: str, done: int, total: int, width: int = 20) -> None:
+    pct = int(done * 100 / total) if total > 0 else 100
+    filled = int(pct * width / 100)
+    bar = ("█" * filled) + ("░" * (width - filled))
+    line = f"[jytron] {label:<22s} |{bar}| {pct:3d}%"
+    if sys.stderr.isatty():
+        end = "\n" if done >= total else ""
+        sys.stderr.write(f"\r{line}{end}")
+    else:
+        sys.stderr.write(f"{line}\n")
+    sys.stderr.flush()
+
+
 def build_native(build_lib_pkg: Path | None = None) -> Path:
     if os.name == "nt":
         raise SystemExit(
-            "jytron 2.7.6 requires a POSIX C11 toolchain (Linux, macOS, Termux, or WSL). "
+            "jytron 2.9.0 requires a POSIX C11 toolchain (Linux, macOS, Termux, or WSL). "
             "Native Windows support is not yet implemented."
         )
     cc = find_cc()
     if not cc:
         raise SystemExit(
-            "jytron 2.7.6 requires a C11 compiler (cc/gcc/clang) to build the standalone runtime.\n"
+            "jytron 2.9.0 requires a C11 compiler (cc/gcc/clang) to build the standalone runtime.\n"
             "  Termux:        pkg install clang\n"
             "  Debian/Ubuntu: sudo apt install gcc libc6-dev\n"
             "  macOS:         xcode-select --install\n"
@@ -59,36 +72,38 @@ def build_native(build_lib_pkg: Path | None = None) -> Path:
     dispatch_exe = dst_bin_dir / "jytronc"
     streaming_exe = dst_bin_dir / "jytron-jyt"
     gguf2jtq2_exe = dst_bin_dir / "gguf2jtq2"
-    commands = [
-        [
+    targets = [
+        ("build jytron", [
             cc, "-O2", "-std=c11", "-Wall", "-Wextra", "-Wshadow",
             "-Wno-unused-parameter", "-o", str(out_exe), str(native_src),
             "-lm", "-pthread",
-        ],
-        [
+        ], out_exe),
+        ("build jytronc", [
             cc, "-O2", "-std=c11", "-Wall", "-Wextra", "-Wshadow", "-Werror",
             "-o", str(dispatch_exe), str(ROOT / "native" / "jytronc_dispatch.c"),
-        ],
-        [
+        ], dispatch_exe),
+        ("build jytron-jyt", [
             cc, "-O2", "-std=c11", "-Wall", "-Wextra", "-Wshadow", "-Werror",
             "-Wno-unused-function", "-I", str(ROOT / "native"), "-o",
             str(streaming_exe), str(ROOT / "jytron" / "jytron_jyt.c"),
-        ],
-        [
+        ], streaming_exe),
+        ("build gguf2jtq2 (v9)", [
             cc, "-O3", "-std=gnu99", "-Wall", "-Wextra",
             "-Wno-unused-function", "-pthread", "-o",
             str(gguf2jtq2_exe), str(ROOT / "native" / "jquant" / "gguf2jtq2.c"),
             "-lm", "-pthread",
-        ],
+        ], gguf2jtq2_exe),
     ]
-    for cmd, exe in zip(commands, (out_exe, dispatch_exe, streaming_exe, gguf2jtq2_exe)):
-        print("jytron: building standalone native C11 binary:", " ".join(cmd), file=sys.stderr)
+    total = len(targets) + 1
+    for idx, (lbl, cmd, exe) in enumerate(targets, start=1):
+        _draw_box_bar(lbl, idx - 1, total)
         res = subprocess.run(cmd, cwd=str(ROOT))
         if res.returncode != 0:
             if exe.exists():
                 exe.unlink()
-            raise SystemExit(f"jytron: native C11 build failed (exit {res.returncode})")
+            raise SystemExit(f"\njytron: native C11 build failed on {lbl} (exit {res.returncode})")
         os.chmod(exe, 0o755)
+    _draw_box_bar("native build done", total, total)
     return out_exe
 
 

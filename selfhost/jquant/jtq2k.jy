@@ -223,9 +223,9 @@ fn j2k_make_qkx2_l2(src_is_tmp, base)
     i = i + 1
   end
   ist = 0
-  while ist <= 5
+  while ist <= 11
     den = j2k_f32_rt(mx - mn)
-    num = j2k_f32_rt(j2k_f32_rt(0.0 - 0.4) + j2k_f32_rt(0.25 * float(ist)))
+    num = j2k_f32_rt(j2k_f32_rt(0.0 - 0.8) + j2k_f32_rt(0.25 * float(ist)))
     num = j2k_f32_rt(num + 3.0)
     sc_try = j2k_f32_rt(num / den)
     sum_l = 0.0
@@ -341,8 +341,8 @@ fn j2k_encode_blk(woff, boff, use_wht)
     dm0 = best_dm
     best_err = 1000000000000000000000000000000.0
     cs = 0
-    while cs < 5
-      fac = j2k_f32_rt(0.76 + j2k_f32_rt(0.06 * float(cs)))
+    while cs < 10
+      fac = j2k_f32_rt(0.52 + j2k_f32_rt(0.06 * float(cs)))
       cd = j2k_f32_rt(d0 * fac)
       cdm = j2k_f32_rt(dm0 * fac)
       err = 0.0
@@ -434,9 +434,9 @@ fn j2k_encode_blk(woff, boff, use_wht)
     end
     dm16 = j2k_f32_to_f16(best_dm)
   end
-  # 3-pass alternating coordinate descent on (L, sc/m, d/dm)
+  # 5-pass alternating coordinate descent on (L, sc/m, d/dm) + final L refit
   ps = 0
-  while ps < 3
+  while ps < 5
     d = jq_f16_to_f64(d16)
     dm = jq_f16_to_f64(dm16)
     j = 0
@@ -466,51 +466,52 @@ fn j2k_encode_blk(woff, boff, use_wht)
       end
       j = j + 1
     end
-    if ps >= 1
-      if d > 0.0
-        if dm > 0.0
-          j = 0
-          while j < 16
-            b0 = 0.0
-            b1 = 0.0
-            q2 = 0.0
-            q1 = 0.0
-            ii = 0
-            while ii < 16
-              flq = float(j2k_Lall[j * 16 + ii])
-              xv = j2k_xb(src_tmp, woff, j * 16 + ii)
-              q2 = q2 + flq * flq
-              q1 = q1 + flq
-              b0 = b0 + flq * xv
-              b1 = b1 + xv
-              ii = ii + 1
-            end
-            det = 16.0 * q2 - q1 * q1
-            if det > 0.000000000001
-              dl = (16.0 * b0 - q1 * b1) / det
-              ml = (q1 * b0 - q2 * b1) / det
-              if dl > 0.0
-                if ml >= 0.0
-                  nsc = j2k_rint_even(j2k_f32_rt(dl / d))
-                  nm = j2k_rint_even(j2k_f32_rt(ml / dm))
-                  if nsc > 15
-                    nsc = 15
-                  end
-                  if nsc < 0
-                    nsc = 0
-                  end
-                  if nm > 15
-                    nm = 15
-                  end
-                  if nm < 0
-                    nm = 0
-                  end
-                  j2k_qsc[j] = nsc | (nm << 4)
+    if ps == 4
+      break
+    end
+    if d > 0.0
+      if dm > 0.0
+        j = 0
+        while j < 16
+          b0 = 0.0
+          b1 = 0.0
+          q2 = 0.0
+          q1 = 0.0
+          ii = 0
+          while ii < 16
+            flq = float(j2k_Lall[j * 16 + ii])
+            xv = j2k_xb(src_tmp, woff, j * 16 + ii)
+            q2 = q2 + flq * flq
+            q1 = q1 + flq
+            b0 = b0 + flq * xv
+            b1 = b1 + xv
+            ii = ii + 1
+          end
+          det = 16.0 * q2 - q1 * q1
+          if det > 0.000000000001
+            dl = (16.0 * b0 - q1 * b1) / det
+            ml = (q1 * b0 - q2 * b1) / det
+            if dl > 0.0
+              if ml >= 0.0
+                nsc = j2k_rint_even(j2k_f32_rt(dl / d))
+                nm = j2k_rint_even(j2k_f32_rt(ml / dm))
+                if nsc > 15
+                  nsc = 15
                 end
+                if nsc < 0
+                  nsc = 0
+                end
+                if nm > 15
+                  nm = 15
+                end
+                if nm < 0
+                  nm = 0
+                end
+                j2k_qsc[j] = nsc | (nm << 4)
               end
             end
-            j = j + 1
           end
+          j = j + 1
         end
       end
     end

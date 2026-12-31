@@ -143,8 +143,8 @@ fn j4k_encode_row(cols, rboff, use_wht)
     if am > 0.0
       best_err = 100000000000000000000.0
       m = 0
-      while m < 5
-        fac = j4k_f32_rt(1.0 - j4k_f32_rt(0.04 * float(m)))
+      while m < 13
+        fac = j4k_f32_rt(1.04 - j4k_f32_rt(0.04 * float(m)))
         df = jq_f64_to_f16(j4k_f32_rt(j4k_f32_rt(am * fac) / 7.0))
         d = jq_f16_to_f64(df)
         if d > 0.0
@@ -167,7 +167,7 @@ fn j4k_encode_row(cols, rboff, use_wht)
         m = m + 1
       end
       pass = 0
-      while pass < 2
+      while pass < 4
         inv = 0.0
         if dr > 0.0
           inv = j4k_f32_rt(1.0 / dr)
@@ -185,7 +185,11 @@ fn j4k_encode_row(cols, rboff, use_wht)
         end
         if qq > 0.0
           if qx > 0.0
-            best_df = jq_f64_to_f16(j4k_f32_rt(qx / qq))
+            ndf = jq_f64_to_f16(j4k_f32_rt(qx / qq))
+            if ndf == best_df
+              break
+            end
+            best_df = ndf
             dr = jq_f16_to_f64(best_df)
           end
         end

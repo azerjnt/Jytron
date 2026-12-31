@@ -25,7 +25,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONVERTER = ROOT / "native" / "gguf2jtq2"
-VALID_TIERS = ("JTQ2", "JTQ2+", "JTQ4", "JTQ8", "JTQ16")
+VALID_TIERS = (
+    "JTQ2", "JTQ2-MIN", "JTQ2+", "JTQ2K", "JTQ4", "JTQ4K",
+    "JTQ5", "JTQ8", "JTQ8K", "JTQ16",
+    "JTQ9", "JTQ9-2D16", "JTQ9-2D32", "JTQ9-4B64", "JTQ9-5B32", "JTQ9-6BF",
+)
 
 
 def _sha256(path: Path) -> str:

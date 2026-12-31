@@ -1,6 +1,16 @@
-# JTQ2 (`J-Quant v2`) — Unified Entropy-Coded Dead-Zone Quantization Engine
+# JTQ v9 & JTQ2 (`J-Quant`) — Unified Quantization Engine
 
-A single C99 codec replacing `Q2_0`, `Q3_K`, `Q4_0`, `Q4_K`, `Q6_K`, and `Q8_0` across **1.38 → 6.21 bpw** with zero WHT overhead, zero clipping on outliers, zero RAM decode buffer, and lock-free 4-row-lockstep multi-threading.
+**JTQ v9** (`jquant_v9.h`, `jquant_v9_simd.h`) is Jytron's primary quantization family as of `v2.9.0`:
+
+| Preset | Format | BPW | Rotation | Notes |
+| :--- | :--- | :---: | :---: | :--- |
+| `JTQ2-MIN` (`JTQ9-2D16`) | `V9_2D16_V16` | `2.0625` | CrossRHT | Minimum footprint |
+| `JTQ2` (`JTQ9-2D32`) | `V9_2D32_V16` | `2.5625` | CrossRHT | Default low-RAM 2-bit |
+| `JTQ4` (`JTQ9-4B64`) | `V9_4B_B64` | `4.2500` | CrossRHT | Default balanced 4-bit |
+| `JTQ5` (`JTQ9-5B32`) | `V9_5B_V16` | `5.0625` | CrossRHT | High-precision 5-bit |
+| `JTQ8` (`JTQ9-6BF`) | `V9_6B_FAST` | `6.0625` | CrossRHT | Default high-precision tier |
+
+Runtime-dispatched SIMD (AVX-512 VNNI / AVX2+FMA+F16C, zero `-march=native`, zero `avx512vbmi`) + zero-libc ARM64 ELF64 AOT (`jc_jtq9_prep_x` / `jc_jtq9_4tile`). Legacy `JTQ2K`/`JTQ4K`/`JTQ8K`, `JTQ3-*`, `VQ2D`, `vq4`/`iq8`, and `tANS` (`j1.5..j6`) remain fully supported for backwards compatibility.
 
 ## Format policy
 
@@ -10,6 +20,8 @@ GGML `Q2_K` (tensor type 10) is intentionally not supported. The native VM, nati
 
 ```bash
 make -C native/jquant test
+make -C native/jquant v9bench
+make -C native/jquant streamtest
 make -C native/jquant bench
 ```
 

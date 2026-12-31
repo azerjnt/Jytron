@@ -29,40 +29,68 @@ fi
 echo "Compiler: $CC | Target: $BINDIR"
 mkdir -p "$BINDIR"
 
+TOTAL_STEPS=10
+CUR_STEP=0
+draw_bar() {
+  label="$1"
+  done_n="$2"
+  total_n="$3"
+  pct=$(( done_n * 100 / total_n ))
+  filled=$(( pct * 20 / 100 ))
+  bar=""
+  i=0
+  while [ "$i" -lt 20 ]; do
+    if [ "$i" -lt "$filled" ]; then bar="${bar}█"; else bar="${bar}░"; fi
+    i=$(( i + 1 ))
+  done
+  if [ -t 2 ]; then
+    printf "\r[jytron] %-22s |%s| %3d%%" "$label" "$bar" "$pct" >&2
+    if [ "$done_n" -ge "$total_n" ]; then printf "\n" >&2; fi
+  else
+    printf "[jytron] %-22s |%s| %3d%%\n" "$label" "$bar" "$pct" >&2
+  fi
+}
+
 # 1. Legacy .jy runtime/compiler (preserved unchanged for backwards compatibility)
+CUR_STEP=$(( CUR_STEP + 1 )); draw_bar "build jytron" "$CUR_STEP" "$TOTAL_STEPS"
 "$CC" -O2 -std=c11 -Wall -Wextra -Wshadow -Wno-unused-parameter \
   -o "$BINDIR/jytron" "$HERE/native/jytron.c" -lm -pthread
 chmod 755 "$BINDIR/jytron"
 
 # 2. Unified v20 streaming compiler (default-OFF file/net, -> ekran, v19 SDOT)
+CUR_STEP=$(( CUR_STEP + 1 )); draw_bar "build jytron-jyt" "$CUR_STEP" "$TOTAL_STEPS"
 "$CC" -O2 -std=c11 -Wall -Wextra -Wshadow -Werror -Wno-unused-function \
   -I"$HERE/native" -o "$BINDIR/jytron-jyt" "$HERE/jytron/jytron_jyt.c"
 chmod 755 "$BINDIR/jytron-jyt"
 
 # 3. Unified jytronc dispatcher (.jyt -> jytron-jyt, .jy -> jytron)
+CUR_STEP=$(( CUR_STEP + 1 )); draw_bar "build jytronc" "$CUR_STEP" "$TOTAL_STEPS"
 "$CC" -O2 -std=c11 -Wall -Wextra -Wshadow -Werror \
   -o "$BINDIR/jytronc" "$HERE/native/jytronc_dispatch.c"
 chmod 755 "$BINDIR/jytronc"
 
 # 4. Companion zero-libc tools (fmt, lsp, pkg)
 for tool in fmt lsp pkg; do
+  CUR_STEP=$(( CUR_STEP + 1 )); draw_bar "build jytron-$tool" "$CUR_STEP" "$TOTAL_STEPS"
   "$CC" -O2 -std=c11 -Wall -Wextra -Wshadow -Werror -Wno-unused-function \
     -I"$HERE/native" -o "$BINDIR/jytron-$tool" "$HERE/jytron/jytron_${tool}.c"
   chmod 755 "$BINDIR/jytron-$tool"
 done
 
-# 4b. JTQ converter (auto-invoked by `jytron run/ask` for device-aware JTQ2/4/8/16 conversion)
+# 4b. JTQ v9 converter (auto-invoked by `jytron run/ask` for device-aware JTQ2/4/8/16 conversion)
+CUR_STEP=$(( CUR_STEP + 1 )); draw_bar "build gguf2jtq2 (v9)" "$CUR_STEP" "$TOTAL_STEPS"
 "$CC" -O3 -std=gnu99 -Wall -Wextra -Werror -Wno-unused-function -pthread \
   -o "$BINDIR/gguf2jtq2" "$HERE/native/jquant/gguf2jtq2.c" -lm -pthread
 chmod 755 "$BINDIR/gguf2jtq2"
 
 # 5. Built-in LLM engine sources (so `jytron run/ask` works from any directory)
+CUR_STEP=$(( CUR_STEP + 1 )); draw_bar "install stdlib" "$CUR_STEP" "$TOTAL_STEPS"
 SHAREDIR="${SHAREDIR:-$PREFIX/share/jytron}"
 mkdir -p "$SHAREDIR/examples" "$SHAREDIR/lib"
 cp -f "$HERE/examples/jytron_llm.jy" "$SHAREDIR/examples/"
 cp -f "$HERE/lib/"*.jy "$SHAREDIR/lib/"
 
-echo "Verifying (no Python invoked):"
+CUR_STEP=$(( CUR_STEP + 1 )); draw_bar "verify runtime" "$CUR_STEP" "$TOTAL_STEPS"
 "$BINDIR/jytron" --version
 "$BINDIR/jytronc" --version
 RES="$("$BINDIR/jytron" -c 'print(40 + 2)')"
@@ -70,8 +98,8 @@ if [ "$RES" != "42" ]; then
   echo "ERROR: legacy .jy self-test failed (expected 42, got '$RES')" >&2
   exit 1
 fi
-echo "Legacy .jy self-test: OK (40 + 2 = $RES)"
 
+CUR_STEP=$(( CUR_STEP + 1 )); draw_bar "verify arm64 elf" "$CUR_STEP" "$TOTAL_STEPS"
 TMPD="$(mktemp -d "${TMPDIR:-/tmp}/jyt_smoke.XXXXXX")"
 trap 'rm -rf "$TMPD"' EXIT HUP INT TERM
 TMPJ="$TMPD/smoke.jyt"
@@ -82,7 +110,8 @@ EOF
 TMPE="$TMPD/smoke.elf"
 "$BINDIR/jytronc" "$TMPJ" -o "$TMPE" --target arm64
 [ -s "$TMPE" ] || { echo "ERROR: .jyt arm64 compile failed" >&2; exit 1; }
-echo "Unified .jyt AArch64 compile self-test: OK ($(wc -c < "$TMPE") B ELF64)"
+draw_bar "install complete" "$TOTAL_STEPS" "$TOTAL_STEPS"
+echo "Self-tests OK: jytron(42), jytronc AArch64 ($(wc -c < "$TMPE") B ELF64)"
 
 case ":${PATH}:" in
   *":$BINDIR:"*) echo "Ready! Run 'jytronc file.jyt -o out' or 'jytronc file.jy -o out'." ;;

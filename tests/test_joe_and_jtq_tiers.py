@@ -227,7 +227,7 @@ class TestJoEAndJtqTiers(unittest.TestCase):
                 timeout=30,
             )
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-            self.assertIn("edge_boost=4", res.stdout)
+            self.assertIn("edge_boost=2", res.stdout)
             self.assertIn("[edge-boost]", res.stdout)
 
             out_gptq = Path(td) / "six_gptq.gguf"
@@ -318,7 +318,19 @@ class TestJoEAndJtqTiers(unittest.TestCase):
                 in_gguf,
                 [("w.weight", (cols, rows), GGML_TYPE_F32, _make_f32_bytes(rows * cols))],
             )
-            for tier, expect_flag in (("JTQ2K", 256), ("JTQ4", 1024), ("JTQ8", 2048), ("vq4", 64), ("iq8", 128)):
+            tiers_flags = (
+                ("JTQ2-MIN", (1 << 16) | (1 << 17)),
+                ("JTQ2", (1 << 16) | (1 << 18)),
+                ("JTQ4", (1 << 16) | (1 << 19)),
+                ("JTQ5", (1 << 16) | (1 << 20)),
+                ("JTQ8", (1 << 16) | (1 << 21)),
+                ("JTQ2K", 256),
+                ("JTQ4K", 1024),
+                ("JTQ8K", 2048),
+                ("vq4", 64),
+                ("iq8", 128),
+            )
+            for tier, expect_flag in tiers_flags:
                 out_gguf = Path(td) / f"odd_{tier}.gguf"
                 res = subprocess.run(
                     [GGUF2JTQ2_BIN, str(in_gguf), str(out_gguf), "--preset", tier, "--threads", "1"],
@@ -592,11 +604,13 @@ jrc = joe_int_main()
                     capture_output=True, text=True, timeout=30,
                 )
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-                # --quiet must suppress per-tensor spam and staging path leaks
+                # --quiet must suppress per-tensor spam and staging path leaks, and render box bar
                 self.assertNotIn("[VQ2D", r.stdout + r.stderr)
                 self.assertNotIn("[JTQ4", r.stdout + r.stderr)
                 self.assertNotIn("[JTQ8", r.stdout + r.stderr)
                 self.assertNotIn(str(src), r.stdout + r.stderr)
+                self.assertIn("|", r.stdout + r.stderr)
+                self.assertIn("100%", r.stdout + r.stderr)
                 raw = out_gguf.read_bytes()
                 pos = 24
                 kl = struct.unpack_from("<Q", raw, pos)[0]; pos += 8 + kl + 4
