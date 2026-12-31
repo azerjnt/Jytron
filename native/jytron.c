@@ -49,7 +49,7 @@
 #include "jy_progress.h"
 #include "jquant/jquant_v9_simd.h"
 
-#define JYTRON_VERSION "2.9.0"
+#define JYTRON_VERSION "2.9.1"
 
 static int g_prog_argc = 0;
 static int g_cpu_spin_budget = 64;
