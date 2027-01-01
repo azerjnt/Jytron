@@ -27,6 +27,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <poll.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -50,8 +51,9 @@
 #include "jquant/jquant_v9_simd.h"
 #include "jquant/jquant_v10_simd.h"
 #include "jquant/jquant_v12.h"
+#include "jquant/jquant_v13.h"
 
-#define JYTRON_VERSION "2.9.2"
+#define JYTRON_VERSION "2.9.3"
 
 static int g_prog_argc = 0;
 static int g_cpu_spin_budget = 64;
@@ -200,13 +202,14 @@ static float jy_f16_to_f32(uint16_t h) {
 static int jy_jtq11_gemm_range(const uint8_t *base, int64_t avail, int64_t first_row, int64_t rows,
                                int64_t cols, int64_t m_tok, const float *xp, float *outp) {
     if (avail < 0x28) return -1;
-    uint32_t j_rows, j_cols, j_rpad, j_cpad, j_flags;
+    uint32_t j_rows, j_cols, j_rpad, j_cpad, j_flags, j_pad0;
     uint64_t j_bbytes;
     memcpy(&j_rows, base + 0x00, 4);
     memcpy(&j_cols, base + 0x04, 4);
     memcpy(&j_rpad, base + 0x08, 4);
     memcpy(&j_cpad, base + 0x0C, 4);
     memcpy(&j_flags, base + 0x10, 4);
+    memcpy(&j_pad0, base + 0x1C, 4);
     memcpy(&j_bbytes, base + 0x20, 8);
     uint32_t blk_sz = (uint32_t)jtq_v11_tile_bytes(j_flags);
     if (blk_sz == 0u) return -1;
@@ -228,7 +231,7 @@ static int jy_jtq11_gemm_range(const uint8_t *base, int64_t avail, int64_t first
     uint32_t end_row = (uint32_t)(first_row + rows);
     for (int64_t m = 0; m < m_tok; m++) {
         jtq_v11_prepare_act(xp + m * cols, xr_scratch, (uint32_t)cols, j_cpad, j_flags, &act);
-        jtq_v11_matvec_range_simd(blob, &act, j_flags, (uint32_t)first_row, end_row, j_cpad, outp + m * rows);
+        jtq_v13_matvec_range_simd(blob, &act, j_flags, j_pad0, (uint32_t)first_row, end_row, j_cpad, outp + m * rows);
     }
     jtq_v11_act_free(&act);
     free(xr_scratch);
@@ -1218,7 +1221,7 @@ static int64_t jy_pin_big_cores(int64_t n_threads) {
     unsigned long mask[2] = {0, 0};
     int n_big = 0;
     for (int i = 0; i < 16; i++) {
-        if (freqs[i] > 0 && freqs[i] * 100L >= fmax * 75L) {
+        if (freqs[i] > 0 && freqs[i] * 100L >= fmax * 85L) {
             mask[0] |= (1UL << i);
             n_big++;
         }
@@ -4629,6 +4632,7 @@ static void vm_run_from(VM *vm, size_t start_pc) {
                     if (max_n < 0 || (size_t)max_n > dst->nbytes) die(2, "stdin_line: out of bounds");
                     int64_t n = 0;
                     int eof = 0;
+                    int is_tty = isatty(STDIN_FILENO);
                     while (n < max_n) {
                         unsigned char ch = 0;
                         ssize_t r = read(STDIN_FILENO, &ch, 1);
@@ -4638,7 +4642,20 @@ static void vm_run_from(VM *vm, size_t start_pc) {
                             break;
                         }
                         if (r == 0) { eof = 1; break; }
-                        if (ch == '\n') break;
+                        if (ch == '\n') {
+                            if (is_tty && n > 0 && n + 1 < max_n) {
+                                struct pollfd pfd;
+                                pfd.fd = STDIN_FILENO;
+                                pfd.events = POLLIN;
+                                pfd.revents = 0;
+                                if (poll(&pfd, 1, 15) > 0 && (pfd.revents & POLLIN)) {
+                                    while (n > 0 && ((uint8_t *)dst->data)[n - 1] == '\r') n--;
+                                    ((uint8_t *)dst->data)[n++] = ' ';
+                                    continue;
+                                }
+                            }
+                            break;
+                        }
                         ((uint8_t *)dst->data)[n++] = ch;
                     }
                     if (n == max_n) {

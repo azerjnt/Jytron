@@ -31,6 +31,7 @@ include native/jquant/jquant_v10_simd.h
 include native/jquant/jquant_v11.h
 include native/jquant/jquant_v11_simd.h
 include native/jquant/jquant_v12.h
+include native/jquant/jquant_v13.h
 include native/jquant/jquant_vq2d.h
 include native/jquant/jquant_cli.c
 include native/jquant/gguf2jtq2.c
