@@ -318,12 +318,17 @@ class TestJoEAndJtqTiers(unittest.TestCase):
                 in_gguf,
                 [("w.weight", (cols, rows), GGML_TYPE_F32, _make_f32_bytes(rows * cols))],
             )
+            v12_base = (1 << 29) | (1 << 30) | (1 << 22)
             tiers_flags = (
-                ("JTQ2-MIN", (1 << 16) | (1 << 17)),
-                ("JTQ2", (1 << 16) | (1 << 18)),
-                ("JTQ4", (1 << 16) | (1 << 19)),
-                ("JTQ5", (1 << 16) | (1 << 20)),
-                ("JTQ8", (1 << 16) | (1 << 21)),
+                ("JTQ2-MIN", v12_base | (1 << 24)),
+                ("JTQ2-FAST", v12_base | (1 << 23)),
+                ("JTQ2", v12_base | (1 << 25)),
+                ("JTQ12-3B64", v12_base | (1 << 31)),
+                ("JTQ4", v12_base | (1 << 26)),
+                ("JTQ5", v12_base | (1 << 27)),
+                ("JTQ8", v12_base | (1 << 28)),
+                ("JTQ10-2D32", (1 << 22) | (1 << 25)),
+                ("JTQ9-2D32", (1 << 16) | (1 << 18)),
                 ("JTQ2K", 256),
                 ("JTQ4K", 1024),
                 ("JTQ8K", 2048),

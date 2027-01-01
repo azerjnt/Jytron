@@ -10,6 +10,8 @@
 #include "jquant_v7_simd.h"
 #include "jquant_v8_simd.h"
 #include "jquant_v9_simd.h"
+#include "jquant_v10_simd.h"
+#include "jquant_v12.h"
 #include "jquant_jtq3_zidx4.h"
 #include <pthread.h>
 #include <time.h>
@@ -1113,11 +1115,359 @@ static int run_v9bench(void) {
     return fails ? 1 : 0;
 }
 
+static int run_v10bench(void) {
+    const uint32_t R = 512u, C = 1024u, nrg = (R + 15u) / 16u, nb = C / 256u;
+    float *W = (float *)v8_xa(64, (size_t)R * C * 4u);
+    float *x = (float *)v8_xa(64, (size_t)C * 4u);
+    float *dimp = (float *)v8_xa(64, (size_t)C * 4u);
+    float *xr = (float *)v8_xa(64, (size_t)C * 4u);
+    float *tmp = (float *)v8_xa(64, (size_t)C * 4u);
+    float *wrot = (float *)v8_xa(64, (size_t)16u * C * 4u);
+    float *yref = (float *)v8_xa(64, (size_t)R * 4u);
+    float *yport = (float *)v8_xa(64, (size_t)R * 4u);
+    float *ysimd = (float *)v8_xa(64, (size_t)R * 4u);
+
+    int8_t *x10_q = (int8_t *)v8_xa(64, C);
+    int8_t *x10_ev = (int8_t *)v8_xa(64, C / 2u);
+    int8_t *x10_od = (int8_t *)v8_xa(64, C / 2u);
+    float  *x10_d = (float *)v8_xa(64, (size_t)(C / 64u) * 4u);
+    int32_t *x10_bs = (int32_t *)v8_xa(64, (size_t)(C / 64u) * 4u);
+
+    float  *x9_d = (float *)v8_xa(64, (size_t)(C / 32u) * 4u);
+    int32_t *x9_4 = (int32_t *)v8_xa(64, (size_t)(C / 4u) * 4u);
+    int32_t *x9_bs = (int32_t *)v8_xa(64, (size_t)(C / 32u) * 4u);
+
+    gen_qwen_like(W, x, dimp, (int)R, (int)C, 1, 0);
+    for (uint32_t r = 0; r < R; r++) {
+        double s = 0.0;
+        for (uint32_t c = 0; c < C; c++) s += (double)W[(size_t)r * C + c] * x[c];
+        yref[r] = (float)s;
+    }
+
+    const struct {
+        const char *v10_name; uint32_t v10_flag;
+        const char *v9_name;  uint32_t v9_flag;
+    } pairs[6] = {
+        { "JTQ10-2D16", JTQ2_FLAG_V10_XRHT | JTQ2_FLAG_V10_2D16, "JTQ9-2D16", JTQ2_FLAG_V9_CRHT | JTQ2_FLAG_V9_2D16 },
+        { "JTQ10-2Q",   JTQ2_FLAG_V10_XRHT | JTQ2_FLAG_V10_2Q,   "JTQ9-2D16", JTQ2_FLAG_V9_CRHT | JTQ2_FLAG_V9_2D16 },
+        { "JTQ10-2D32", JTQ2_FLAG_V10_XRHT | JTQ2_FLAG_V10_2D32, "JTQ9-2D32", JTQ2_FLAG_V9_CRHT | JTQ2_FLAG_V9_2D32 },
+        { "JTQ10-4B64", JTQ2_FLAG_V10_XRHT | JTQ2_FLAG_V10_4B64, "JTQ9-4B64", JTQ2_FLAG_V9_CRHT | JTQ2_FLAG_V9_4B64 },
+        { "JTQ10-5B32", JTQ2_FLAG_V10_XRHT | JTQ2_FLAG_V10_5B32, "JTQ9-5B32", JTQ2_FLAG_V9_CRHT | JTQ2_FLAG_V9_5B32 },
+        { "JTQ10-6BF",  JTQ2_FLAG_V10_XRHT | JTQ2_FLAG_V10_6BF,  "JTQ9-6BF",  JTQ2_FLAG_V9_CRHT | JTQ2_FLAG_V9_6BF  },
+    };
+    int fails = 0;
+    printf("=== JTQ v10 vs v9 BENCH [%s] (%ux%u) ===\n",
+           jtq_v10_cpu_tier_name(), R, C);
+    for (int fi = 0; fi < 6; fi++) {
+        uint32_t f10 = pairs[fi].v10_flag;
+        size_t bsz10 = jtq_v10_block_bytes(f10);
+        uint8_t *blob10 = (uint8_t *)v8_xa(64, (size_t)nrg * nb * bsz10);
+        double te0 = now_s();
+        for (uint32_t rg = 0; rg < nrg; rg++) {
+            uint32_t r0 = rg * 16u;
+            uint32_t rl = (R - r0 < 16u) ? (R - r0) : 16u;
+            jtq_v10_encode_row_group(f10, W + (size_t)r0 * C, rl, C, C,
+                                     wrot, blob10 + (size_t)rg * nb * bsz10);
+        }
+        double te10 = (now_s() - te0) * 1e3;
+
+        memcpy(xr, x, (size_t)C * 4u);
+        jtq_v10_xorrht_fwd(xr, C);
+        V10Act a10 = { x10_q, x10_ev, x10_od, x10_d, x10_bs };
+        jtq_v10_quant_x(xr, &a10, C);
+
+        if (f10 & JTQ2_FLAG_V10_2Q)        jtq_v10_2q_range_portable  ((const V10_2Q_R *)blob10,   &a10, 0, R, C, yport);
+        else if (f10 & JTQ2_FLAG_V10_2D16) jtq_v10_2d16_range_portable((const V10_2D16_R *)blob10, &a10, 0, R, C, yport);
+        else if (f10 & JTQ2_FLAG_V10_2D32) jtq_v10_2d32_range_portable((const V10_2D32_R *)blob10, &a10, 0, R, C, yport);
+        else if (f10 & JTQ2_FLAG_V10_4B64) jtq_v10_4b64_range_portable((const V10_4B64_R *)blob10, &a10, 0, R, C, yport);
+        else if (f10 & JTQ2_FLAG_V10_5B32) jtq_v10_5b32_range_portable((const V10_5B32_R *)blob10, &a10, 0, R, C, yport);
+        else if (f10 & JTQ2_FLAG_V10_6BF)  jtq_v10_6bf_range_portable ((const V10_6BF_R *)blob10,  &a10, 0, R, C, yport);
+
+        jtq_v10_matvec_range_act(f10, blob10, &a10, 0, R, C, ysimd);
+        double par = v7_par_db(yport, ysimd, R);
+        double asnr10 = v7_par_db(yref, ysimd, R);
+        if (par < 105.0) fails++;
+
+        int reps = 200;
+        double t0 = now_s();
+        for (int it = 0; it < reps; it++) jtq_v10_matvec_range_act(f10, blob10, &a10, 0, R, C, ysimd);
+        double mws10 = (double)R * C * reps / ((now_s() - t0) * 1e6);
+
+        uint32_t f9 = pairs[fi].v9_flag;
+        size_t bsz9 = jtq_v9_block_bytes(f9);
+        uint8_t *blob9 = (uint8_t *)v8_xa(64, (size_t)nrg * nb * bsz9);
+        for (uint32_t rg = 0; rg < nrg; rg++) {
+            uint32_t r0 = rg * 16u;
+            uint32_t rl = (R - r0 < 16u) ? (R - r0) : 16u;
+            jtq_v9_encode_row_group(f9, W + (size_t)r0 * C, rl, C, C,
+                                    wrot, tmp, blob9 + (size_t)rg * nb * bsz9);
+        }
+        memcpy(xr, x, (size_t)C * 4u);
+        jtq_v9_cross_rht_fwd(xr, tmp, C);
+        int is_g64 = (f9 & (JTQ2_FLAG_V9_2D16 | JTQ2_FLAG_V9_2D32)) != 0;
+        V9Act a9_64 = { x9_4, x9_bs, x9_d };
+        V9Act32 a9_32 = { x9_4, x9_bs, x9_d };
+        if (is_g64) jtq_v9_quant_x_g64(xr, &a9_64, C);
+        else        jtq_v9_quant_x_g32(xr, &a9_32, C);
+        t0 = now_s();
+        for (int it = 0; it < reps; it++) {
+            jtq_v9_matvec_range_act(f9, blob9, is_g64 ? (const void *)&a9_64 : (const void *)&a9_32, 0, R, C, yport);
+        }
+        double mws9 = (double)R * C * reps / ((now_s() - t0) * 1e6);
+        double asnr9 = v7_par_db(yref, yport, R);
+
+        printf("  %-10s | %.3f bpw | aSQNR=%5.2f dB (v9 %5.2f) | Par=%5.1f dB | enc=%5.2f ms | v10=%5.0f Mw/s vs v9=%5.0f Mw/s\n",
+               pairs[fi].v10_name, (double)bsz10 * 8.0 / 4096.0, asnr10, asnr9, par, te10, mws10, mws9);
+        free(blob10);
+        free(blob9);
+    }
+    free(W); free(x); free(dimp); free(xr); free(tmp); free(wrot);
+    free(yref); free(yport); free(ysimd);
+    free(x10_q); free(x10_ev); free(x10_od); free(x10_d); free(x10_bs);
+    free(x9_d); free(x9_4); free(x9_bs);
+    printf("JTQ v10 BENCH: %s (%d failures)\n", fails == 0 ? "ALL PASSED" : "FAILED", fails);
+    return fails ? 1 : 0;
+}
+
+static int run_v11bench(void) {
+    const uint32_t R = 512u, C = 1024u, nrg = (R + 15u) / 16u, nb = C / 256u;
+    float *W = (float *)v8_xa(64, (size_t)R * C * 4u);
+    float *x = (float *)v8_xa(64, (size_t)C * 4u);
+    float *dimp = (float *)v8_xa(64, (size_t)C * 4u);
+    float *xr = (float *)v8_xa(64, (size_t)C * 4u);
+    float *tmp = (float *)v8_xa(64, (size_t)C * 4u);
+    float *wrot = (float *)v8_xa(64, (size_t)16u * C * 4u);
+    float *yref = (float *)v8_xa(64, (size_t)R * 4u);
+    float *yport = (float *)v8_xa(64, (size_t)R * 4u);
+    float *ysimd = (float *)v8_xa(64, (size_t)R * 4u);
+
+    V11Act a11;
+    if (jtq_v11_act_alloc(&a11, C) != 0) return 1;
+    int8_t *x10_q = (int8_t *)v8_xa(64, C);
+    int8_t *x10_ev = (int8_t *)v8_xa(64, C / 2u);
+    int8_t *x10_od = (int8_t *)v8_xa(64, C / 2u);
+    float  *x10_d = (float *)v8_xa(64, (size_t)(C / 64u) * 4u);
+    int32_t *x10_bs = (int32_t *)v8_xa(64, (size_t)(C / 64u) * 4u);
+    float  *x9_d = (float *)v8_xa(64, (size_t)(C / 32u) * 4u);
+    int32_t *x9_4 = (int32_t *)v8_xa(64, (size_t)(C / 4u) * 4u);
+    int32_t *x9_bs = (int32_t *)v8_xa(64, (size_t)(C / 32u) * 4u);
+
+    gen_qwen_like(W, x, dimp, (int)R, (int)C, 1, 0);
+    for (uint32_t r = 0; r < R; r++) {
+        double s = 0.0;
+        for (uint32_t c = 0; c < C; c++) s += (double)W[(size_t)r * C + c] * x[c];
+        yref[r] = (float)s;
+    }
+
+    const struct {
+        const char *name; uint32_t f11; uint32_t f10; uint32_t f9;
+    } fmts[6] = {
+        { "2D16", JTQ2_FLAG_V11_R16C4 | JTQ2_FLAG_V10_XRHT | JTQ2_FLAG_V10_2D16, JTQ2_FLAG_V10_XRHT | JTQ2_FLAG_V10_2D16, JTQ2_FLAG_V9_CRHT | JTQ2_FLAG_V9_2D16 },
+        { "2Q",   JTQ2_FLAG_V11_R16C4 | JTQ2_FLAG_V10_XRHT | JTQ2_FLAG_V10_2Q,   JTQ2_FLAG_V10_XRHT | JTQ2_FLAG_V10_2Q,   JTQ2_FLAG_V9_CRHT | JTQ2_FLAG_V9_2D16 },
+        { "2D32", JTQ2_FLAG_V11_R16C4 | JTQ2_FLAG_V10_XRHT | JTQ2_FLAG_V10_2D32, JTQ2_FLAG_V10_XRHT | JTQ2_FLAG_V10_2D32, JTQ2_FLAG_V9_CRHT | JTQ2_FLAG_V9_2D32 },
+        { "4B64", JTQ2_FLAG_V11_R16C4 | JTQ2_FLAG_V10_XRHT | JTQ2_FLAG_V10_4B64, JTQ2_FLAG_V10_XRHT | JTQ2_FLAG_V10_4B64, JTQ2_FLAG_V9_CRHT | JTQ2_FLAG_V9_4B64 },
+        { "5B32", JTQ2_FLAG_V11_R16C4 | JTQ2_FLAG_V10_XRHT | JTQ2_FLAG_V10_5B32, JTQ2_FLAG_V10_XRHT | JTQ2_FLAG_V10_5B32, JTQ2_FLAG_V9_CRHT | JTQ2_FLAG_V9_5B32 },
+        { "6BF",  JTQ2_FLAG_V11_R16C4 | JTQ2_FLAG_V10_XRHT | JTQ2_FLAG_V10_6BF,  JTQ2_FLAG_V10_XRHT | JTQ2_FLAG_V10_6BF,  JTQ2_FLAG_V9_CRHT | JTQ2_FLAG_V9_6BF  },
+    };
+    int fails = 0;
+    printf("=== JTQ v11 (R16C4) vs v10 vs v9 BENCH [%s] (%ux%u) ===\n",
+           jtq_v10_cpu_tier_name(), R, C);
+    for (int fi = 0; fi < 6; fi++) {
+        uint32_t f11 = fmts[fi].f11, f10 = fmts[fi].f10, f9 = fmts[fi].f9;
+        size_t tsz = jtq_v11_tile_bytes(f11);
+        uint8_t *blob11 = (uint8_t *)v8_xa(64, (size_t)nrg * nb * tsz);
+        for (uint32_t rg = 0; rg < nrg; rg++) {
+            uint32_t r0 = rg * 16u;
+            uint32_t rl = (R - r0 < 16u) ? (R - r0) : 16u;
+            const float *wr[16];
+            for (uint32_t lr = 0; lr < 16u; lr++) {
+                if (lr < rl) {
+                    float *dst = wrot + (size_t)lr * C;
+                    memcpy(dst, W + (size_t)(r0 + lr) * C, (size_t)C * 4u);
+                    jtq_v10_xorrht_fwd(dst, C);
+                    wr[lr] = dst;
+                } else {
+                    wr[lr] = NULL;
+                }
+            }
+            jtq_v11_encode_row_group(wr, C, f11, blob11 + (size_t)rg * nb * tsz);
+        }
+        jtq_v11_prepare_act(x, xr, C, C, f11, &a11);
+        if (f11 & JTQ2_FLAG_V10_2Q)        jtq_v11_2q_range_portable  ((const V11_2Q_T *)blob11,   &a11, 0, R, C, yport);
+        else if (f11 & JTQ2_FLAG_V10_2D16) jtq_v11_2d16_range_portable((const V11_2D16_T *)blob11, &a11, 0, R, C, yport);
+        else if (f11 & JTQ2_FLAG_V10_2D32) jtq_v11_2d32_range_portable((const V11_2D32_T *)blob11, &a11, 0, R, C, yport);
+        else if (f11 & JTQ2_FLAG_V10_4B64) jtq_v11_4b64_range_portable((const V11_4B64_T *)blob11, &a11, 0, R, C, yport);
+        else if (f11 & JTQ2_FLAG_V10_5B32) jtq_v11_5b32_range_portable((const V11_5B32_T *)blob11, &a11, 0, R, C, yport);
+        else if (f11 & JTQ2_FLAG_V10_6BF)  jtq_v11_6bf_range_portable ((const V11_6BF_T *)blob11,  &a11, 0, R, C, yport);
+        jtq_v11_matvec_range_simd(blob11, &a11, f11, 0, R, C, ysimd);
+        double par = v7_par_db(yport, ysimd, R);
+        double asnr11 = v7_par_db(yref, ysimd, R);
+        if (par < 105.0) fails++;
+
+        int reps = 200;
+        double t0 = now_s();
+        for (int it = 0; it < reps; it++) jtq_v11_matvec_range_simd(blob11, &a11, f11, 0, R, C, ysimd);
+        double mws11 = (double)R * C * reps / ((now_s() - t0) * 1e6);
+
+        size_t bsz10 = jtq_v10_block_bytes(f10);
+        uint8_t *blob10 = (uint8_t *)v8_xa(64, (size_t)nrg * nb * bsz10);
+        for (uint32_t rg = 0; rg < nrg; rg++) {
+            uint32_t r0 = rg * 16u, rl = (R - r0 < 16u) ? (R - r0) : 16u;
+            jtq_v10_encode_row_group(f10, W + (size_t)r0 * C, rl, C, C, wrot, blob10 + (size_t)rg * nb * bsz10);
+        }
+        memcpy(xr, x, (size_t)C * 4u); jtq_v10_xorrht_fwd(xr, C);
+        V10Act a10 = { x10_q, x10_ev, x10_od, x10_d, x10_bs };
+        jtq_v10_quant_x(xr, &a10, C);
+        t0 = now_s();
+        for (int it = 0; it < reps; it++) jtq_v10_matvec_range_act(f10, blob10, &a10, 0, R, C, yport);
+        double mws10 = (double)R * C * reps / ((now_s() - t0) * 1e6);
+
+        size_t bsz9 = jtq_v9_block_bytes(f9);
+        uint8_t *blob9 = (uint8_t *)v8_xa(64, (size_t)nrg * nb * bsz9);
+        for (uint32_t rg = 0; rg < nrg; rg++) {
+            uint32_t r0 = rg * 16u, rl = (R - r0 < 16u) ? (R - r0) : 16u;
+            jtq_v9_encode_row_group(f9, W + (size_t)r0 * C, rl, C, C, wrot, tmp, blob9 + (size_t)rg * nb * bsz9);
+        }
+        memcpy(xr, x, (size_t)C * 4u); jtq_v9_cross_rht_fwd(xr, tmp, C);
+        int is_g64 = (f9 & (JTQ2_FLAG_V9_2D16 | JTQ2_FLAG_V9_2D32)) != 0;
+        V9Act a9_64 = { x9_4, x9_bs, x9_d }; V9Act32 a9_32 = { x9_4, x9_bs, x9_d };
+        if (is_g64) jtq_v9_quant_x_g64(xr, &a9_64, C); else jtq_v9_quant_x_g32(xr, &a9_32, C);
+        t0 = now_s();
+        for (int it = 0; it < reps; it++)
+            jtq_v9_matvec_range_act(f9, blob9, is_g64 ? (const void *)&a9_64 : (const void *)&a9_32, 0, R, C, yport);
+        double mws9 = (double)R * C * reps / ((now_s() - t0) * 1e6);
+
+        printf("  %-5s | %.3f bpw | aSQNR=%5.2f dB | Par=%5.1f dB | v11=%5.0f | v10=%5.0f | v9=%5.0f Mw/s\n",
+               fmts[fi].name, (double)tsz * 8.0 / 4096.0, asnr11, par, mws11, mws10, mws9);
+        free(blob11); free(blob10); free(blob9);
+    }
+    jtq_v11_act_free(&a11);
+    free(W); free(x); free(dimp); free(xr); free(tmp); free(wrot);
+    free(yref); free(yport); free(ysimd);
+    free(x10_q); free(x10_ev); free(x10_od); free(x10_d); free(x10_bs);
+    free(x9_d); free(x9_4); free(x9_bs);
+    printf("JTQ v11 BENCH: %s (%d failures)\n", fails == 0 ? "ALL PASSED" : "FAILED", fails);
+    return fails ? 1 : 0;
+}
+
+static int run_v12bench(void) {
+    const uint32_t R = 512u, C = 1024u, nrg = (R + 15u) / 16u, nb = C / 256u;
+    float *W_nm = (float *)v8_xa(64, (size_t)R * C * 4u);
+    float *W_ht = (float *)v8_xa(64, (size_t)R * C * 4u);
+    float *x = (float *)v8_xa(64, (size_t)C * 4u);
+    float *dimp = (float *)v8_xa(64, (size_t)C * 4u);
+    float *xr = (float *)v8_xa(64, (size_t)C * 4u);
+    float *tmp = (float *)v8_xa(64, (size_t)C * 4u);
+    float *wrot = (float *)v8_xa(64, (size_t)16u * C * 4u);
+    float *yref_n = (float *)v8_xa(64, (size_t)R * 4u);
+    float *yref_h = (float *)v8_xa(64, (size_t)R * 4u);
+    float *yport = (float *)v8_xa(64, (size_t)R * 4u);
+    float *ysimd = (float *)v8_xa(64, (size_t)R * 4u);
+    V11Act a11;
+    if (jtq_v11_act_alloc(&a11, C) != 0) return 1;
+
+    gen_qwen_like(W_nm, x, dimp, (int)R, (int)C, 0, 0);
+    gen_qwen_like(W_ht, x, dimp, (int)R, (int)C, 1, 1);
+    for (uint32_t i = 0; i < R * C; i += 257u) W_ht[i] *= 8.0f;
+    for (uint32_t r = 0; r < R; r++) {
+        double sn = 0.0, sh = 0.0;
+        for (uint32_t c = 0; c < C; c++) {
+            sn += (double)W_nm[(size_t)r * C + c] * x[c];
+            sh += (double)W_ht[(size_t)r * C + c] * x[c];
+        }
+        yref_n[r] = (float)sn;
+        yref_h[r] = (float)sh;
+    }
+
+    const struct { const char *name; uint32_t f; int has_v11; } fmts[7] = {
+        { "2D16", JTQ2_FLAG_V11_R16C4 | JTQ2_FLAG_V12_CD | JTQ2_FLAG_V10_XRHT | JTQ2_FLAG_V10_2D16, 1 },
+        { "2Q",   JTQ2_FLAG_V11_R16C4 | JTQ2_FLAG_V12_CD | JTQ2_FLAG_V10_XRHT | JTQ2_FLAG_V10_2Q,   1 },
+        { "2D32", JTQ2_FLAG_V11_R16C4 | JTQ2_FLAG_V12_CD | JTQ2_FLAG_V10_XRHT | JTQ2_FLAG_V10_2D32, 1 },
+        { "3B64", JTQ2_FLAG_V11_R16C4 | JTQ2_FLAG_V12_CD | JTQ2_FLAG_V12_3B64 | JTQ2_FLAG_V10_XRHT, 0 },
+        { "4B64", JTQ2_FLAG_V11_R16C4 | JTQ2_FLAG_V12_CD | JTQ2_FLAG_V10_XRHT | JTQ2_FLAG_V10_4B64, 1 },
+        { "5B32", JTQ2_FLAG_V11_R16C4 | JTQ2_FLAG_V12_CD | JTQ2_FLAG_V10_XRHT | JTQ2_FLAG_V10_5B32, 1 },
+        { "6BF",  JTQ2_FLAG_V11_R16C4 | JTQ2_FLAG_V12_CD | JTQ2_FLAG_V10_XRHT | JTQ2_FLAG_V10_6BF,  1 },
+    };
+    int fails = 0;
+    printf("=== JTQ v12 (CD-3 + 3B64 on R16C4) vs v11 BENCH [%s] (%ux%u) ===\n",
+           jtq_v10_cpu_tier_name(), R, C);
+    for (int fi = 0; fi < 7; fi++) {
+        uint32_t f = fmts[fi].f;
+        size_t tsz = jtq_v11_tile_bytes(f);
+        uint8_t *bn12 = (uint8_t *)v8_xa(64, (size_t)nrg * nb * tsz);
+        uint8_t *bh12 = (uint8_t *)v8_xa(64, (size_t)nrg * nb * tsz);
+        uint8_t *bh11 = (uint8_t *)v8_xa(64, (size_t)nrg * nb * tsz);
+        for (uint32_t rg = 0; rg < nrg; rg++) {
+            uint32_t r0 = rg * 16u, rl = (R - r0 < 16u) ? (R - r0) : 16u;
+            const float *wr[16];
+            for (uint32_t lr = 0; lr < 16u; lr++) {
+                if (lr < rl) {
+                    float *dst = wrot + (size_t)lr * C;
+                    memcpy(dst, W_nm + (size_t)(r0 + lr) * C, (size_t)C * 4u);
+                    jtq_v10_xorrht_fwd(dst, C); wr[lr] = dst;
+                } else wr[lr] = NULL;
+            }
+            jtq_v12_encode_row_group(wr, C, f, bn12 + (size_t)rg * nb * tsz);
+            for (uint32_t lr = 0; lr < 16u; lr++) {
+                if (lr < rl) {
+                    float *dst = wrot + (size_t)lr * C;
+                    memcpy(dst, W_ht + (size_t)(r0 + lr) * C, (size_t)C * 4u);
+                    jtq_v10_xorrht_fwd(dst, C); wr[lr] = dst;
+                } else wr[lr] = NULL;
+            }
+            jtq_v12_encode_row_group(wr, C, f, bh12 + (size_t)rg * nb * tsz);
+            if (fmts[fi].has_v11) jtq_v11_encode_row_group(wr, C, f & ~JTQ2_FLAG_V12_CD, bh11 + (size_t)rg * nb * tsz);
+        }
+        jtq_v11_prepare_act(x, xr, C, C, f, &a11);
+        if (f & JTQ2_FLAG_V12_3B64)      jtq_v11_3b64_range_portable((const V12_3B64_T *)bh12, &a11, 0, R, C, yport);
+        else if (f & JTQ2_FLAG_V10_2Q)   jtq_v11_2q_range_portable  ((const V11_2Q_T *)bh12,   &a11, 0, R, C, yport);
+        else if (f & JTQ2_FLAG_V10_2D16) jtq_v11_2d16_range_portable((const V11_2D16_T *)bh12, &a11, 0, R, C, yport);
+        else if (f & JTQ2_FLAG_V10_2D32) jtq_v11_2d32_range_portable((const V11_2D32_T *)bh12, &a11, 0, R, C, yport);
+        else if (f & JTQ2_FLAG_V10_4B64) jtq_v11_4b64_range_portable((const V11_4B64_T *)bh12, &a11, 0, R, C, yport);
+        else if (f & JTQ2_FLAG_V10_5B32) jtq_v11_5b32_range_portable((const V11_5B32_T *)bh12, &a11, 0, R, C, yport);
+        else if (f & JTQ2_FLAG_V10_6BF)  jtq_v11_6bf_range_portable ((const V11_6BF_T *)bh12,  &a11, 0, R, C, yport);
+
+        jtq_v11_matvec_range_simd(bh12, &a11, f, 0, R, C, ysimd);
+        double par = v7_par_db(yport, ysimd, R);
+        double snr_h12 = v7_par_db(yref_h, ysimd, R);
+        if (par < 105.0) fails++;
+
+        jtq_v11_matvec_range_simd(bn12, &a11, f, 0, R, C, ysimd);
+        double snr_n12 = v7_par_db(yref_n, ysimd, R);
+        double snr_h11 = 0.0;
+        if (fmts[fi].has_v11) {
+            jtq_v11_matvec_range_simd(bh11, &a11, f & ~JTQ2_FLAG_V12_CD, 0, R, C, yport);
+            snr_h11 = v7_par_db(yref_h, yport, R);
+        }
+        int reps = 200;
+        double t0 = now_s();
+        for (int it = 0; it < reps; it++) jtq_v11_matvec_range_simd(bh12, &a11, f, 0, R, C, ysimd);
+        double mws12 = (double)R * C * reps / ((now_s() - t0) * 1e6);
+
+        if (fmts[fi].has_v11) {
+            printf("  %-5s | %.3f bpw | Norm=%5.2f dB | Outlier=%5.2f dB (v11 %5.2f, %+5.2f) | Par=%5.1f | %5.0f Mw/s\n",
+                   fmts[fi].name, (double)tsz * 8.0 / 4096.0, snr_n12, snr_h12, snr_h11, snr_h12 - snr_h11, par, mws12);
+        } else {
+            printf("  %-5s | %.3f bpw | Norm=%5.2f dB | Outlier=%5.2f dB (NEW 3-bit tier)     | Par=%5.1f | %5.0f Mw/s\n",
+                   fmts[fi].name, (double)tsz * 8.0 / 4096.0, snr_n12, snr_h12, par, mws12);
+        }
+        free(bn12); free(bh12); free(bh11);
+    }
+    jtq_v11_act_free(&a11);
+    free(W_nm); free(W_ht); free(x); free(dimp); free(xr); free(tmp); free(wrot);
+    free(yref_n); free(yref_h); free(yport); free(ysimd);
+    printf("JTQ v12 BENCH: %s (%d failures)\n", fails == 0 ? "ALL PASSED" : "FAILED", fails);
+    return fails ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "bench") == 0) return run_bench();
     if (argc > 1 && strcmp(argv[1], "v7bench") == 0) return run_v7bench();
     if (argc > 1 && strcmp(argv[1], "v8bench") == 0) return run_v8bench();
     if (argc > 1 && strcmp(argv[1], "v9bench") == 0) return run_v9bench();
+    if (argc > 1 && strcmp(argv[1], "v10bench") == 0) return run_v10bench();
+    if (argc > 1 && strcmp(argv[1], "v11bench") == 0) return run_v11bench();
+    if (argc > 1 && strcmp(argv[1], "v12bench") == 0) return run_v12bench();
     if (argc > 1 && strcmp(argv[1], "plan") == 0) {
         double pb = (argc > 2) ? atof(argv[2]) : 7.6;
         double rg = (argc > 3) ? atof(argv[3]) : 6.0;

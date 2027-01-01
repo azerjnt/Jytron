@@ -48,6 +48,8 @@
 #include "sha256_x86.h"
 #include "jy_progress.h"
 #include "jquant/jquant_v9_simd.h"
+#include "jquant/jquant_v10_simd.h"
+#include "jquant/jquant_v12.h"
 
 #define JYTRON_VERSION "2.9.1"
 
@@ -192,6 +194,78 @@ static float jy_f16_to_f32(uint16_t h) {
     float out;
     memcpy(&out, &bits, 4);
     return out;
+}
+
+/* Exact JTQ v11/v12 (R16C4 + XorRHT-1.5p + optional CD-3) zero-copy mmap matvec / GEMM helper. */
+static int jy_jtq11_gemm_range(const uint8_t *base, int64_t avail, int64_t first_row, int64_t rows,
+                               int64_t cols, int64_t m_tok, const float *xp, float *outp) {
+    if (avail < 0x28) return -1;
+    uint32_t j_rows, j_cols, j_rpad, j_cpad, j_flags;
+    uint64_t j_bbytes;
+    memcpy(&j_rows, base + 0x00, 4);
+    memcpy(&j_cols, base + 0x04, 4);
+    memcpy(&j_rpad, base + 0x08, 4);
+    memcpy(&j_cpad, base + 0x0C, 4);
+    memcpy(&j_flags, base + 0x10, 4);
+    memcpy(&j_bbytes, base + 0x20, 8);
+    uint32_t blk_sz = (uint32_t)jtq_v11_tile_bytes(j_flags);
+    if (blk_sz == 0u) return -1;
+    if (first_row < 0 || rows < 0 || first_row > (int64_t)j_rows ||
+        rows > (int64_t)j_rows - first_row || (int64_t)j_cols != cols ||
+        j_cpad == 0u || (j_cpad & 255u) != 0u || j_cpad < j_cols || j_cpad > 32768u) return -1;
+    if (j_rpad < j_rows || (j_rpad & 15u) != 0u) return -1;
+    uint64_t nrg = (uint64_t)(j_rpad / 16u);
+    uint64_t nb = (uint64_t)(j_cpad / 256u);
+    uint64_t need = nrg * nb * (uint64_t)blk_sz;
+    if (need > j_bbytes || j_bbytes > (uint64_t)(avail - 0x28)) return -1;
+    const uint8_t *blob = base + 0x28;
+    float *xr_scratch = (float *)malloc((size_t)j_cpad * sizeof(float));
+    V11Act act;
+    if (!xr_scratch || jtq_v11_act_alloc(&act, j_cpad) != 0) {
+        free(xr_scratch);
+        return -1;
+    }
+    uint32_t end_row = (uint32_t)(first_row + rows);
+    for (int64_t m = 0; m < m_tok; m++) {
+        jtq_v11_prepare_act(xp + m * cols, xr_scratch, (uint32_t)cols, j_cpad, j_flags, &act);
+        jtq_v11_matvec_range_simd(blob, &act, j_flags, (uint32_t)first_row, end_row, j_cpad, outp + m * rows);
+    }
+    jtq_v11_act_free(&act);
+    free(xr_scratch);
+    return 1;
+}
+
+/* Exact JTQ v10 (2Q/2D16/2D32/4B64/5B32/6BF + XorRHT-1.5p) zero-copy mmap matvec / GEMM helper. */
+static int jy_jtq10_gemm_range(const uint8_t *base, int64_t avail, int64_t first_row, int64_t rows,
+                               int64_t cols, int64_t m_tok, const float *xp, float *outp) {
+    if (avail < 0x28) return -1;
+    uint32_t j_rows, j_cols, j_rpad, j_cpad, j_flags;
+    uint64_t j_bbytes;
+    memcpy(&j_rows, base + 0x00, 4);
+    memcpy(&j_cols, base + 0x04, 4);
+    memcpy(&j_rpad, base + 0x08, 4);
+    memcpy(&j_cpad, base + 0x0C, 4);
+    memcpy(&j_flags, base + 0x10, 4);
+    memcpy(&j_bbytes, base + 0x20, 8);
+    uint32_t blk_sz = (uint32_t)jtq_v10_block_bytes(j_flags);
+    if (blk_sz == 0u) return -1;
+    if (first_row < 0 || rows < 0 || first_row > (int64_t)j_rows ||
+        rows > (int64_t)j_rows - first_row || (int64_t)j_cols != cols ||
+        j_cpad == 0u || (j_cpad & 255u) != 0u || j_cpad < j_cols || j_cpad > 32768u) return -1;
+    if (j_rpad < j_rows || (j_rpad & 15u) != 0u) return -1;
+    uint64_t nrg = (uint64_t)(j_rpad / 16u);
+    uint64_t nb = (uint64_t)(j_cpad / 256u);
+    uint64_t need = nrg * nb * (uint64_t)blk_sz;
+    if (need > j_bbytes || j_bbytes > (uint64_t)(avail - 0x28)) return -1;
+    const void *blob = (const void *)(base + 0x28);
+    for (int64_t m = 0; m < m_tok; m++) {
+        if (jtq_v10_matvec_range(j_flags, blob, (uint32_t)first_row, (uint32_t)rows,
+                                 (uint32_t)cols, j_cpad,
+                                 xp + m * cols, outp + m * rows) != 0) {
+            return -1;
+        }
+    }
+    return 1;
 }
 
 /* Exact JTQ v9 (2D16/2D32/4B64/5B32/6BF + CrossRHT) zero-copy mmap matvec / GEMM helper. */
@@ -644,6 +718,12 @@ static int jy_jtq2_vq2d_gemm_range(const uint8_t *base, int64_t avail, int64_t f
     if (avail >= 0x28) {
         uint32_t fl_chk;
         memcpy(&fl_chk, base + 0x10, 4);
+        if (fl_chk & JTQ2_FLAG_V11_ANY) {
+            return jy_jtq11_gemm_range(base, avail, first_row, rows, cols, m_tok, xp, outp);
+        }
+        if (fl_chk & JTQ2_FLAG_V10_ANY) {
+            return jy_jtq10_gemm_range(base, avail, first_row, rows, cols, m_tok, xp, outp);
+        }
         if (fl_chk & JTQ2_FLAG_V9_ANY) {
             return jy_jtq9_gemm_range(base, avail, first_row, rows, cols, m_tok, xp, outp);
         }
@@ -1138,7 +1218,7 @@ static int64_t jy_pin_big_cores(int64_t n_threads) {
     unsigned long mask[2] = {0, 0};
     int n_big = 0;
     for (int i = 0; i < 16; i++) {
-        if (freqs[i] > 0 && freqs[i] * 100L >= fmax * 85L) {
+        if (freqs[i] > 0 && freqs[i] * 100L >= fmax * 75L) {
             mask[0] |= (1UL << i);
             n_big++;
         }
@@ -5408,10 +5488,12 @@ static void vm_run_from(VM *vm, size_t start_pc) {
                     if (first_row > (int64_t)j_rows || rows > (int64_t)j_rows - first_row || (int64_t)j_cols != cols) {
                         die(2, "jtq2_matvec_mmap: shape mismatch");
                     }
-                    if (j_flags & (8u | 256u | 1024u | 2048u | 4096u | JTQ2_FLAG_V9_ANY)) {
+                    if (j_flags & (8u | 256u | 1024u | 2048u | 4096u | JTQ2_FLAG_V9_ANY | JTQ2_FLAG_V10_ANY | JTQ2_FLAG_V11_ANY)) {
                         if (jy_jtq2_vq2d_gemm_range(base, sz - aoff, first_row, rows, cols, 1,
                                                     (const float *)xa->data, (float *)outa->data, 0) != 1) {
-                            die(2, (j_flags & JTQ2_FLAG_V9_ANY) ? "jtq2_matvec_mmap: bad jtq9 tensor" :
+                            die(2, (j_flags & JTQ2_FLAG_V11_ANY) ? "jtq2_matvec_mmap: bad jtq11/12 tensor" :
+                                   (j_flags & JTQ2_FLAG_V10_ANY) ? "jtq2_matvec_mmap: bad jtq10 tensor" :
+                                   (j_flags & JTQ2_FLAG_V9_ANY) ? "jtq2_matvec_mmap: bad jtq9 tensor" :
                                    (j_flags & 4096u) ? "jtq2_matvec_mmap: bad jtq3 zidx tensor" :
                                    (j_flags & 2048u) ? "jtq2_matvec_mmap: bad jtq8k tensor" :
                                    (j_flags & 1024u) ? "jtq2_matvec_mmap: bad jtq4k tensor" :

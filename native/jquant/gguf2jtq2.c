@@ -22,6 +22,8 @@
 #include "../jy_progress.h"
 #include "jquant.h"
 #include "jquant_v9_simd.h"
+#include "jquant_v10_simd.h"
+#include "jquant_v12.h"
 #include "jquant_jtq2k.h"
 #include "jquant_jtq4k.h"
 #include "jquant_jtq8k.h"
@@ -1219,6 +1221,362 @@ static int stream_encode_v9(FILE *fin, FILE *fout, uint64_t data_start, TensorIn
     return 0;
 }
 
+typedef struct {
+    const uint8_t *raw_band;
+    uint8_t *enc_band;
+    uint32_t type;
+    uint64_t rb;
+    uint32_t rows, cols, cols_pad;
+    uint32_t r_start;
+    uint32_t rg_start, rg_end;
+    size_t rg_enc_b;
+    uint32_t v10_flags;
+    int calc_sqnr;
+    double sig, err;
+} V10RgJob;
+
+static void *v10_rg_band_worker(void *arg) {
+    V10RgJob *jb = (V10RgJob *)arg;
+    float *w_src = (float *)malloc(16u * (size_t)jb->cols * sizeof(float));
+    float *w_rot = (float *)malloc(16u * (size_t)jb->cols_pad * sizeof(float));
+    float *w_rec = jb->calc_sqnr ? (float *)malloc((size_t)jb->cols_pad * sizeof(float)) : NULL;
+    if (!w_src || !w_rot || (jb->calc_sqnr && !w_rec)) {
+        free(w_src); free(w_rot); free(w_rec);
+        return (void *)(intptr_t)-1;
+    }
+    double sig = 0.0, err = 0.0;
+    for (uint32_t lrg = jb->rg_start; lrg < jb->rg_end; lrg++) {
+        uint32_t gr = jb->r_start + lrg * 16u;
+        uint32_t rlim = (jb->rows - gr < 16u) ? (jb->rows - gr) : 16u;
+        for (uint32_t lr = 0u; lr < rlim; lr++) {
+            uint32_t band_row = lrg * 16u + lr;
+            dequant_row(jb->type, jb->raw_band + (size_t)band_row * (size_t)jb->rb,
+                        jb->cols, w_src + (size_t)lr * jb->cols);
+        }
+        uint8_t *dst_rg = jb->enc_band + (size_t)lrg * jb->rg_enc_b;
+        jtq_v10_encode_row_group(jb->v10_flags, w_src, rlim, jb->cols, jb->cols_pad,
+                                 w_rot, dst_rg);
+        if (jb->calc_sqnr) {
+            for (uint32_t lr = 0u; lr < rlim; lr++) {
+                const float *orig_rot = w_rot + (size_t)lr * jb->cols_pad;
+                jtq_v10_dequant_row(jb->v10_flags, dst_rg, lr, jb->cols_pad, w_rec);
+                for (uint32_t c = 0u; c < jb->cols_pad; c++) {
+                    double df = (double)orig_rot[c] - (double)w_rec[c];
+                    sig += (double)orig_rot[c] * (double)orig_rot[c];
+                    err += df * df;
+                }
+            }
+        }
+    }
+    free(w_src); free(w_rot); free(w_rec);
+    jb->sig = sig;
+    jb->err = err;
+    return NULL;
+}
+
+static const char *v10_tag_name(uint32_t v10_flags) {
+    if (v10_flags & JTQ2_FLAG_V10_2Q)   return "V10-2Q  ";
+    if (v10_flags & JTQ2_FLAG_V10_2D16) return "V10-2D16";
+    if (v10_flags & JTQ2_FLAG_V10_2D32) return "V10-2D32";
+    if (v10_flags & JTQ2_FLAG_V10_4B64) return "V10-4B64";
+    if (v10_flags & JTQ2_FLAG_V10_5B32) return "V10-5B32";
+    if (v10_flags & JTQ2_FLAG_V10_6BF)  return "V10-6BF ";
+    return "V10     ";
+}
+
+static int stream_encode_v10(FILE *fin, FILE *fout, uint64_t data_start, TensorInfo *ti,
+                             uint32_t v10_flags, int calc_sqnr, int n_threads) {
+    uint32_t cols = (uint32_t)ti->dims[0];
+    uint32_t rows = (uint32_t)ti->dims[1];
+    uint32_t rows_pad = (rows + 15u) & ~15u;
+    uint32_t cols_pad = (cols + 255u) & ~255u;
+    uint32_t n_rg = (rows + 15u) >> 4;
+    size_t blk_bytes = jtq_v10_block_bytes(v10_flags);
+    if (blk_bytes == 0u || cols_pad == 0u || rows == 0u) return -1;
+    uint32_t nb = cols_pad / 256u;
+    size_t rg_enc_b = (size_t)nb * blk_bytes;
+    size_t blob_bytes = jtq_v10_tensor_bytes(v10_flags, rows, cols_pad);
+    uint64_t rb = ti->orig_bytes / rows;
+
+    JTQ2TensorHdr hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.rows = rows;
+    hdr.cols = cols;
+    hdr.rows_pad = rows_pad;
+    hdr.cols_pad = cols_pad;
+    hdr.flags = v10_flags;
+    hdr.n_sym = (v10_flags & JTQ2_FLAG_V10_2Q) ? 4u :
+                ((v10_flags & (JTQ2_FLAG_V10_2D16 | JTQ2_FLAG_V10_4B64)) ? 16u :
+                 ((v10_flags & (JTQ2_FLAG_V10_2D32 | JTQ2_FLAG_V10_5B32)) ? 32u : 64u));
+    hdr.kmax = (v10_flags & JTQ2_FLAG_V10_6BF) ? 64u : ((v10_flags & JTQ2_FLAG_V10_2Q) ? 64u : 32u);
+    hdr.blob_bytes = (uint64_t)blob_bytes;
+    if (fwrite(&hdr, sizeof(hdr), 1, fout) != 1) return -1;
+
+    uint32_t band_rgs = 32u;
+    if (band_rgs > n_rg) band_rgs = n_rg;
+    size_t per_rg_est = (size_t)(16u * rb) + rg_enc_b;
+    while (band_rgs > 1u && (size_t)band_rgs * per_rg_est > 16u * 1024u * 1024u) band_rgs >>= 1;
+
+    uint8_t *raw_band = (uint8_t *)malloc((size_t)band_rgs * 16u * (size_t)rb);
+    uint8_t *enc_band = (uint8_t *)malloc((size_t)band_rgs * rg_enc_b);
+    if (!raw_band || !enc_band) { free(raw_band); free(enc_band); return -1; }
+
+    double tot_sig = 0.0, tot_err = 0.0;
+    for (uint32_t rg0 = 0u; rg0 < n_rg; rg0 += band_rgs) {
+        uint32_t nrgs = n_rg - rg0;
+        if (nrgs > band_rgs) nrgs = band_rgs;
+        uint32_t r_start = rg0 * 16u;
+        uint32_t r_rem = rows - r_start;
+        uint32_t r_cnt = (r_rem < nrgs * 16u) ? r_rem : (nrgs * 16u);
+        if (fseek(fin, (long)(data_start + ti->orig_off + (uint64_t)r_start * rb), SEEK_SET) != 0) {
+            free(raw_band); free(enc_band); return -1;
+        }
+        if (fread(raw_band, 1, (size_t)r_cnt * (size_t)rb, fin) != (size_t)r_cnt * (size_t)rb) {
+            free(raw_band); free(enc_band); return -1;
+        }
+
+        int nt = n_threads;
+        if ((uint32_t)nt > nrgs) nt = (int)nrgs;
+        if (nt < 1) nt = 1;
+        pthread_t th[16];
+        V10RgJob jb[16];
+        for (int t = 0; t < nt; t++) {
+            uint32_t ga = (uint32_t)(((uint64_t)t * nrgs) / (uint64_t)nt);
+            uint32_t gb = (uint32_t)(((uint64_t)(t + 1) * nrgs) / (uint64_t)nt);
+            jb[t].raw_band = raw_band;
+            jb[t].enc_band = enc_band;
+            jb[t].type = ti->type;
+            jb[t].rb = rb;
+            jb[t].rows = rows;
+            jb[t].cols = cols;
+            jb[t].cols_pad = cols_pad;
+            jb[t].r_start = r_start;
+            jb[t].rg_start = ga;
+            jb[t].rg_end = gb;
+            jb[t].rg_enc_b = rg_enc_b;
+            jb[t].v10_flags = v10_flags;
+            jb[t].calc_sqnr = calc_sqnr;
+            jb[t].sig = 0.0;
+            jb[t].err = 0.0;
+        }
+        if (nt == 1) {
+            if (v10_rg_band_worker(&jb[0]) != NULL) { free(raw_band); free(enc_band); return -1; }
+        } else {
+            for (int t = 0; t < nt; t++) pthread_create(&th[t], NULL, v10_rg_band_worker, &jb[t]);
+            for (int t = 0; t < nt; t++) {
+                void *ret = NULL;
+                pthread_join(th[t], &ret);
+                if (ret != NULL) { free(raw_band); free(enc_band); return -1; }
+            }
+        }
+        for (int t = 0; t < nt; t++) { tot_sig += jb[t].sig; tot_err += jb[t].err; }
+        if (fwrite(enc_band, 1, (size_t)nrgs * rg_enc_b, fout) != (size_t)nrgs * rg_enc_b) {
+            free(raw_band); free(enc_band); return -1;
+        }
+    }
+    free(raw_band);
+    free(enc_band);
+    ti->encoded_len = sizeof(JTQ2TensorHdr) + blob_bytes;
+    ti->new_type = GGML_TYPE_JTQ2;
+    ti->new_bytes = (uint64_t)ti->encoded_len;
+    ti->sqnr = (calc_sqnr && tot_err > 0.0) ? (10.0 * log10(tot_sig / tot_err)) : (calc_sqnr ? 99.9 : 0.0);
+    return 0;
+}
+
+typedef struct {
+    const uint8_t *raw_band;
+    uint8_t *enc_band;
+    uint32_t type;
+    uint64_t rb;
+    uint32_t rows, cols, cols_pad;
+    uint32_t r_start;
+    uint32_t rg_start, rg_end;
+    size_t rg_enc_b;
+    uint32_t v11_flags;
+    int use_v12_cd;
+    int calc_sqnr;
+    double sig, err;
+} V11RgJob;
+
+static void *v11_rg_band_worker(void *arg) {
+    V11RgJob *jb = (V11RgJob *)arg;
+    float *w_rot = (float *)malloc(16u * (size_t)jb->cols_pad * sizeof(float));
+    float *w_rec = jb->calc_sqnr ? (float *)malloc(256u * sizeof(float)) : NULL;
+    if (!w_rot || (jb->calc_sqnr && !w_rec)) {
+        free(w_rot); free(w_rec);
+        return (void *)(intptr_t)-1;
+    }
+    size_t tsz = jtq_v11_tile_bytes(jb->v11_flags);
+    uint32_t n_tpg = jb->cols_pad / 256u;
+    double sig = 0.0, err = 0.0;
+    for (uint32_t lrg = jb->rg_start; lrg < jb->rg_end; lrg++) {
+        uint32_t gr = jb->r_start + lrg * 16u;
+        uint32_t rlim = (jb->rows - gr < 16u) ? (jb->rows - gr) : 16u;
+        const float *wr[16];
+        for (uint32_t lr = 0u; lr < 16u; lr++) {
+            if (lr < rlim) {
+                float *dst = w_rot + (size_t)lr * jb->cols_pad;
+                uint32_t band_row = lrg * 16u + lr;
+                dequant_row(jb->type, jb->raw_band + (size_t)band_row * (size_t)jb->rb,
+                            jb->cols, dst);
+                if (jb->cols_pad > jb->cols) {
+                    memset(dst + jb->cols, 0, (size_t)(jb->cols_pad - jb->cols) * sizeof(float));
+                }
+                if (jb->v11_flags & JTQ2_FLAG_V10_XRHT) {
+                    jtq_v10_xorrht_fwd(dst, jb->cols_pad);
+                }
+                wr[lr] = dst;
+            } else {
+                wr[lr] = NULL;
+            }
+        }
+        uint8_t *dst_rg = jb->enc_band + (size_t)lrg * jb->rg_enc_b;
+        if (jb->use_v12_cd || (jb->v11_flags & JTQ2_FLAG_V12_3B64)) {
+            jtq_v12_encode_row_group(wr, jb->cols_pad, jb->v11_flags, dst_rg);
+        } else {
+            jtq_v11_encode_row_group(wr, jb->cols_pad, jb->v11_flags, dst_rg);
+        }
+        if (jb->calc_sqnr) {
+            for (uint32_t lr = 0u; lr < rlim; lr++) {
+                const float *orig_rot = wr[lr];
+                for (uint32_t tp = 0u; tp < n_tpg; tp++) {
+                    const uint8_t *dp = dst_rg + (size_t)tp * tsz;
+                    if (jb->v11_flags & JTQ2_FLAG_V12_3B64)      jtq_v11_dequant_tile_3b64((const V12_3B64_T *)dp, (int)lr, w_rec);
+                    else if (jb->v11_flags & JTQ2_FLAG_V10_2Q)   jtq_v11_dequant_tile_2q  ((const V11_2Q_T *)dp,   (int)lr, w_rec);
+                    else if (jb->v11_flags & JTQ2_FLAG_V10_2D16) jtq_v11_dequant_tile_2d16((const V11_2D16_T *)dp, (int)lr, w_rec);
+                    else if (jb->v11_flags & JTQ2_FLAG_V10_2D32) jtq_v11_dequant_tile_2d32((const V11_2D32_T *)dp, (int)lr, w_rec);
+                    else if (jb->v11_flags & JTQ2_FLAG_V10_4B64) jtq_v11_dequant_tile_4b64((const V11_4B64_T *)dp, (int)lr, w_rec);
+                    else if (jb->v11_flags & JTQ2_FLAG_V10_5B32) jtq_v11_dequant_tile_5b32((const V11_5B32_T *)dp, (int)lr, w_rec);
+                    else if (jb->v11_flags & JTQ2_FLAG_V10_6BF)  jtq_v11_dequant_tile_6bf ((const V11_6BF_T *)dp,  (int)lr, w_rec);
+                    const float *ot = orig_rot + (size_t)tp * 256u;
+                    for (uint32_t c = 0u; c < 256u; c++) {
+                        double df = (double)ot[c] - (double)w_rec[c];
+                        sig += (double)ot[c] * (double)ot[c];
+                        err += df * df;
+                    }
+                }
+            }
+        }
+    }
+    free(w_rot); free(w_rec);
+    jb->sig = sig;
+    jb->err = err;
+    return NULL;
+}
+
+static const char *v11_tag_name(uint32_t v11_flags) {
+    if (v11_flags & JTQ2_FLAG_V12_3B64) return "3B64";
+    if (v11_flags & JTQ2_FLAG_V10_2Q)   return "2Q  ";
+    if (v11_flags & JTQ2_FLAG_V10_2D16) return "2D16";
+    if (v11_flags & JTQ2_FLAG_V10_2D32) return "2D32";
+    if (v11_flags & JTQ2_FLAG_V10_4B64) return "4B64";
+    if (v11_flags & JTQ2_FLAG_V10_5B32) return "5B32";
+    if (v11_flags & JTQ2_FLAG_V10_6BF)  return "6BF ";
+    return "R16C4";
+}
+
+static int stream_encode_v11(FILE *fin, FILE *fout, uint64_t data_start, TensorInfo *ti,
+                             uint32_t v11_flags, int use_v12_cd, int calc_sqnr, int n_threads) {
+    uint32_t cols = (uint32_t)ti->dims[0];
+    uint32_t rows = (uint32_t)ti->dims[1];
+    uint32_t rows_pad = (rows + 15u) & ~15u;
+    uint32_t cols_pad = (cols + 255u) & ~255u;
+    uint32_t n_rg = (rows + 15u) >> 4;
+    size_t blk_bytes = jtq_v11_tile_bytes(v11_flags);
+    if (blk_bytes == 0u || cols_pad == 0u || rows == 0u) return -1;
+    uint32_t nb = cols_pad / 256u;
+    size_t rg_enc_b = (size_t)nb * blk_bytes;
+    size_t blob_bytes = jtq_v11_blob_bytes(rows, cols_pad, v11_flags);
+    uint64_t rb = ti->orig_bytes / rows;
+
+    JTQ2TensorHdr hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.rows = rows;
+    hdr.cols = cols;
+    hdr.rows_pad = rows_pad;
+    hdr.cols_pad = cols_pad;
+    hdr.flags = v11_flags;
+    if (use_v12_cd) hdr.flags |= JTQ2_FLAG_V12_CD;
+    hdr.n_sym = (v11_flags & JTQ2_FLAG_V12_3B64) ? 8u :
+                ((v11_flags & JTQ2_FLAG_V10_2Q) ? 4u :
+                 ((v11_flags & (JTQ2_FLAG_V10_2D16 | JTQ2_FLAG_V10_4B64)) ? 16u :
+                  ((v11_flags & (JTQ2_FLAG_V10_2D32 | JTQ2_FLAG_V10_5B32)) ? 32u : 64u)));
+    hdr.kmax = (v11_flags & (JTQ2_FLAG_V10_6BF | JTQ2_FLAG_V10_2Q | JTQ2_FLAG_V12_3B64)) ? 64u : 32u;
+    hdr.blob_bytes = (uint64_t)blob_bytes;
+    if (fwrite(&hdr, sizeof(hdr), 1, fout) != 1) return -1;
+
+    uint32_t band_rgs = 32u;
+    if (band_rgs > n_rg) band_rgs = n_rg;
+    size_t per_rg_est = (size_t)(16u * rb) + rg_enc_b;
+    while (band_rgs > 1u && (size_t)band_rgs * per_rg_est > 16u * 1024u * 1024u) band_rgs >>= 1;
+
+    uint8_t *raw_band = (uint8_t *)malloc((size_t)band_rgs * 16u * (size_t)rb);
+    uint8_t *enc_band = (uint8_t *)malloc((size_t)band_rgs * rg_enc_b);
+    if (!raw_band || !enc_band) { free(raw_band); free(enc_band); return -1; }
+
+    double tot_sig = 0.0, tot_err = 0.0;
+    for (uint32_t rg0 = 0u; rg0 < n_rg; rg0 += band_rgs) {
+        uint32_t nrgs = n_rg - rg0;
+        if (nrgs > band_rgs) nrgs = band_rgs;
+        uint32_t r_start = rg0 * 16u;
+        uint32_t r_rem = rows - r_start;
+        uint32_t r_cnt = (r_rem < nrgs * 16u) ? r_rem : (nrgs * 16u);
+        if (fseek(fin, (long)(data_start + ti->orig_off + (uint64_t)r_start * rb), SEEK_SET) != 0) {
+            free(raw_band); free(enc_band); return -1;
+        }
+        if (fread(raw_band, 1, (size_t)r_cnt * (size_t)rb, fin) != (size_t)r_cnt * (size_t)rb) {
+            free(raw_band); free(enc_band); return -1;
+        }
+
+        int nt = n_threads;
+        if ((uint32_t)nt > nrgs) nt = (int)nrgs;
+        if (nt < 1) nt = 1;
+        pthread_t th[16];
+        V11RgJob jb[16];
+        for (int t = 0; t < nt; t++) {
+            uint32_t ga = (uint32_t)(((uint64_t)t * nrgs) / (uint64_t)nt);
+            uint32_t gb = (uint32_t)(((uint64_t)(t + 1) * nrgs) / (uint64_t)nt);
+            jb[t].raw_band = raw_band;
+            jb[t].enc_band = enc_band;
+            jb[t].type = ti->type;
+            jb[t].rb = rb;
+            jb[t].rows = rows;
+            jb[t].cols = cols;
+            jb[t].cols_pad = cols_pad;
+            jb[t].r_start = r_start;
+            jb[t].rg_start = ga;
+            jb[t].rg_end = gb;
+            jb[t].rg_enc_b = rg_enc_b;
+            jb[t].v11_flags = hdr.flags;
+            jb[t].use_v12_cd = use_v12_cd;
+            jb[t].calc_sqnr = calc_sqnr;
+            jb[t].sig = 0.0;
+            jb[t].err = 0.0;
+        }
+        if (nt == 1) {
+            if (v11_rg_band_worker(&jb[0]) != NULL) { free(raw_band); free(enc_band); return -1; }
+        } else {
+            for (int t = 0; t < nt; t++) pthread_create(&th[t], NULL, v11_rg_band_worker, &jb[t]);
+            for (int t = 0; t < nt; t++) {
+                void *ret = NULL;
+                pthread_join(th[t], &ret);
+                if (ret != NULL) { free(raw_band); free(enc_band); return -1; }
+            }
+        }
+        for (int t = 0; t < nt; t++) { tot_sig += jb[t].sig; tot_err += jb[t].err; }
+        if (fwrite(enc_band, 1, (size_t)nrgs * rg_enc_b, fout) != (size_t)nrgs * rg_enc_b) {
+            free(raw_band); free(enc_band); return -1;
+        }
+    }
+    free(raw_band);
+    free(enc_band);
+    ti->encoded_len = sizeof(JTQ2TensorHdr) + blob_bytes;
+    ti->new_type = GGML_TYPE_JTQ2;
+    ti->new_bytes = (uint64_t)ti->encoded_len;
+    ti->sqnr = (calc_sqnr && tot_err > 0.0) ? (10.0 * log10(tot_sig / tot_err)) : (calc_sqnr ? 99.9 : 0.0);
+    return 0;
+}
+
 static int jtq_parse_layer_idx(const char *name) {
     const char *p = strstr(name, "blk.");
     if (!p) return -1;
@@ -1429,17 +1787,20 @@ int main(int argc, char **argv) {
     if (quiet) calc_sqnr = 0;
 
     int use_vq2d = 0, vq_sub16 = 0, use_jtq16 = 0, use_fast_blk = 0, fast_is_iq8 = 0, use_jtq2k = 0;
-    int use_jtq4k = 0, use_jtq8k = 0, use_jtq3 = 0, use_auto = 0, use_v9 = 0;
-    uint32_t v9_flags = 0u;
+    int use_jtq4k = 0, use_jtq8k = 0, use_jtq3 = 0, use_auto = 0, use_v9 = 0, use_v10 = 0, use_v11 = 0, v12_cd = 0;
+    uint32_t v9_flags = 0u, v10_flags = 0u, v11_flags = 0u;
     float jtq3_delta = 2.30f, jtq3_dz = 0.72f, jtq3_esc = 6.0f;
     double vq_esc = 0.0;
     const char *jtq_pname = preset_name;
-    /* JTQ v9 primary presets (CrossRHT + 16-row AVX-512/AVX2/NEON SIMD):
-     *   JTQ2 / JTQ9 / JTQ9-2D32  -> CrossRHT + 2D32 (2.56 bpw)
-     *   JTQ2-MIN / JTQ9-2D16     -> CrossRHT + 2D16 (2.06 bpw)
-     *   JTQ4 / JTQ9-4B64         -> CrossRHT + 4B64 (4.25 bpw)
-     *   JTQ5 / JTQ9-5B32         -> CrossRHT + 5B32 (5.06 bpw)
-     *   JTQ8 / JTQ9-6BF          -> CrossRHT + 6BF  (6.06 bpw)
+    /* JTQ v12 primary presets (R16C4 + XorRHT-1.5p + CD-3 outlier-adaptive MSE scale clipping):
+     *   JTQ2-MIN / JTQ12-2D16    -> V12 2D16 (2.0625 bpw)
+     *   JTQ2-FAST / JTQ12-2Q     -> V12 2Q   (2.2500 bpw, Lloyd-Max 4-level, zero shuffle)
+     *   JTQ2 / JTQ12 / JTQ12-2D32-> V12 2D32 (2.5625 bpw)
+     *   JTQ12-3B64 / JTQ3B       -> V12 3B64 (3.2500 bpw, symmetric 3-bit g64)
+     *   JTQ4 / JTQ12-4B64        -> V12 4B64 (4.2500 bpw)
+     *   JTQ5 / JTQ12-5B32        -> V12 5B32 (5.0625 bpw)
+     *   JTQ8 / JTQ12-6BF         -> V12 6BF  (6.0625 bpw)
+     *   JTQ11-* / JTQ10-* / JTQ9-* -> explicit legacy presets for A/B comparison
      *   JTQ2K / JTQ4K / JTQ8K    -> legacy v6/v8 compatible presets
      *   JTQ16                    -> F16 lossless-tier */
     if (strcasecmp(preset_name, "AUTO") == 0 || strcasecmp(preset_name, "JTQ-UNIFIED") == 0 ||
@@ -1453,20 +1814,63 @@ int main(int argc, char **argv) {
         use_jtq3 = 1; jtq3_delta = 2.80f; jtq3_dz = 0.85f; jtq3_esc = 6.0f;
     } else if (strcasecmp(preset_name, "JTQ3-z1.2") == 0 || strcasecmp(preset_name, "z1.2") == 0) {
         use_jtq3 = 1; jtq3_delta = 1.90f; jtq3_dz = 0.65f; jtq3_esc = 6.0f;
-    } else if (strcasecmp(preset_name, "JTQ2-MIN") == 0 || strcasecmp(preset_name, "JTQ9-2D16") == 0 ||
-               strcasecmp(preset_name, "j9-2d16") == 0) {
+    } else if (strcasecmp(preset_name, "JTQ2-MIN") == 0 || strcasecmp(preset_name, "JTQ12-2D16") == 0 ||
+               strcasecmp(preset_name, "j12-2d16") == 0) {
+        use_v11 = 1; v12_cd = 1; v11_flags = JTQ2_FLAG_V11_R16C4 | JTQ2_FLAG_V12_CD | JTQ2_FLAG_V10_XRHT | JTQ2_FLAG_V10_2D16;
+    } else if (strcasecmp(preset_name, "JTQ2-FAST") == 0 || strcasecmp(preset_name, "JTQ12-2Q") == 0 ||
+               strcasecmp(preset_name, "j12-2q") == 0 || strcasecmp(preset_name, "j2q") == 0) {
+        use_v11 = 1; v12_cd = 1; v11_flags = JTQ2_FLAG_V11_R16C4 | JTQ2_FLAG_V12_CD | JTQ2_FLAG_V10_XRHT | JTQ2_FLAG_V10_2Q;
+    } else if (strcasecmp(preset_name, "JTQ2") == 0 || strcasecmp(preset_name, "JTQ12") == 0 ||
+               strcasecmp(preset_name, "JTQ12-2D32") == 0 || strcasecmp(preset_name, "j12-2d32") == 0) {
+        use_v11 = 1; v12_cd = 1; v11_flags = JTQ2_FLAG_V11_R16C4 | JTQ2_FLAG_V12_CD | JTQ2_FLAG_V10_XRHT | JTQ2_FLAG_V10_2D32;
+    } else if (strcasecmp(preset_name, "JTQ12-3B64") == 0 || strcasecmp(preset_name, "JTQ3-3B64") == 0 ||
+               strcasecmp(preset_name, "JTQ3B") == 0 || strcasecmp(preset_name, "j12-3b64") == 0) {
+        use_v11 = 1; v12_cd = 1; v11_flags = JTQ2_FLAG_V11_R16C4 | JTQ2_FLAG_V12_CD | JTQ2_FLAG_V12_3B64 | JTQ2_FLAG_V10_XRHT;
+    } else if (strcasecmp(preset_name, "JTQ4") == 0 || strcasecmp(preset_name, "JTQ12-4B64") == 0 ||
+               strcasecmp(preset_name, "j12-4b64") == 0) {
+        use_v11 = 1; v12_cd = 1; v11_flags = JTQ2_FLAG_V11_R16C4 | JTQ2_FLAG_V12_CD | JTQ2_FLAG_V10_XRHT | JTQ2_FLAG_V10_4B64;
+    } else if (strcasecmp(preset_name, "JTQ5") == 0 || strcasecmp(preset_name, "JTQ12-5B32") == 0 ||
+               strcasecmp(preset_name, "j12-5b32") == 0) {
+        use_v11 = 1; v12_cd = 1; v11_flags = JTQ2_FLAG_V11_R16C4 | JTQ2_FLAG_V12_CD | JTQ2_FLAG_V10_XRHT | JTQ2_FLAG_V10_5B32;
+    } else if (strcasecmp(preset_name, "JTQ8") == 0 || strcasecmp(preset_name, "JTQ12-6BF") == 0 ||
+               strcasecmp(preset_name, "j12-6bf") == 0) {
+        use_v11 = 1; v12_cd = 1; v11_flags = JTQ2_FLAG_V11_R16C4 | JTQ2_FLAG_V12_CD | JTQ2_FLAG_V10_XRHT | JTQ2_FLAG_V10_6BF;
+    } else if (strcasecmp(preset_name, "JTQ11-2D16") == 0 || strcasecmp(preset_name, "j11-2d16") == 0) {
+        use_v11 = 1; v12_cd = 0; v11_flags = JTQ2_FLAG_V11_R16C4 | JTQ2_FLAG_V10_XRHT | JTQ2_FLAG_V10_2D16;
+    } else if (strcasecmp(preset_name, "JTQ11-2Q") == 0 || strcasecmp(preset_name, "j11-2q") == 0) {
+        use_v11 = 1; v12_cd = 0; v11_flags = JTQ2_FLAG_V11_R16C4 | JTQ2_FLAG_V10_XRHT | JTQ2_FLAG_V10_2Q;
+    } else if (strcasecmp(preset_name, "JTQ11") == 0 || strcasecmp(preset_name, "JTQ11-2D32") == 0 ||
+               strcasecmp(preset_name, "j11-2d32") == 0) {
+        use_v11 = 1; v12_cd = 0; v11_flags = JTQ2_FLAG_V11_R16C4 | JTQ2_FLAG_V10_XRHT | JTQ2_FLAG_V10_2D32;
+    } else if (strcasecmp(preset_name, "JTQ11-4B64") == 0 || strcasecmp(preset_name, "j11-4b64") == 0) {
+        use_v11 = 1; v12_cd = 0; v11_flags = JTQ2_FLAG_V11_R16C4 | JTQ2_FLAG_V10_XRHT | JTQ2_FLAG_V10_4B64;
+    } else if (strcasecmp(preset_name, "JTQ11-5B32") == 0 || strcasecmp(preset_name, "j11-5b32") == 0) {
+        use_v11 = 1; v12_cd = 0; v11_flags = JTQ2_FLAG_V11_R16C4 | JTQ2_FLAG_V10_XRHT | JTQ2_FLAG_V10_5B32;
+    } else if (strcasecmp(preset_name, "JTQ11-6BF") == 0 || strcasecmp(preset_name, "j11-6bf") == 0) {
+        use_v11 = 1; v12_cd = 0; v11_flags = JTQ2_FLAG_V11_R16C4 | JTQ2_FLAG_V10_XRHT | JTQ2_FLAG_V10_6BF;
+    } else if (strcasecmp(preset_name, "JTQ10-2D16") == 0 || strcasecmp(preset_name, "j10-2d16") == 0) {
+        use_v10 = 1; v10_flags = JTQ2_FLAG_V10_XRHT | JTQ2_FLAG_V10_2D16;
+    } else if (strcasecmp(preset_name, "JTQ10-2Q") == 0 || strcasecmp(preset_name, "j10-2q") == 0) {
+        use_v10 = 1; v10_flags = JTQ2_FLAG_V10_XRHT | JTQ2_FLAG_V10_2Q;
+    } else if (strcasecmp(preset_name, "JTQ10") == 0 || strcasecmp(preset_name, "JTQ10-2D32") == 0 ||
+               strcasecmp(preset_name, "j10-2d32") == 0) {
+        use_v10 = 1; v10_flags = JTQ2_FLAG_V10_XRHT | JTQ2_FLAG_V10_2D32;
+    } else if (strcasecmp(preset_name, "JTQ10-4B64") == 0 || strcasecmp(preset_name, "j10-4b64") == 0) {
+        use_v10 = 1; v10_flags = JTQ2_FLAG_V10_XRHT | JTQ2_FLAG_V10_4B64;
+    } else if (strcasecmp(preset_name, "JTQ10-5B32") == 0 || strcasecmp(preset_name, "j10-5b32") == 0) {
+        use_v10 = 1; v10_flags = JTQ2_FLAG_V10_XRHT | JTQ2_FLAG_V10_5B32;
+    } else if (strcasecmp(preset_name, "JTQ10-6BF") == 0 || strcasecmp(preset_name, "j10-6bf") == 0) {
+        use_v10 = 1; v10_flags = JTQ2_FLAG_V10_XRHT | JTQ2_FLAG_V10_6BF;
+    } else if (strcasecmp(preset_name, "JTQ9-2D16") == 0 || strcasecmp(preset_name, "j9-2d16") == 0) {
         use_v9 = 1; v9_flags = JTQ2_FLAG_V9_CRHT | JTQ2_FLAG_V9_2D16;
-    } else if (strcasecmp(preset_name, "JTQ2") == 0 || strcasecmp(preset_name, "JTQ9") == 0 ||
-               strcasecmp(preset_name, "JTQ9-2D32") == 0 || strcasecmp(preset_name, "j9-2d32") == 0) {
+    } else if (strcasecmp(preset_name, "JTQ9") == 0 || strcasecmp(preset_name, "JTQ9-2D32") == 0 ||
+               strcasecmp(preset_name, "j9-2d32") == 0) {
         use_v9 = 1; v9_flags = JTQ2_FLAG_V9_CRHT | JTQ2_FLAG_V9_2D32;
-    } else if (strcasecmp(preset_name, "JTQ4") == 0 || strcasecmp(preset_name, "JTQ9-4B64") == 0 ||
-               strcasecmp(preset_name, "j9-4b64") == 0) {
+    } else if (strcasecmp(preset_name, "JTQ9-4B64") == 0 || strcasecmp(preset_name, "j9-4b64") == 0) {
         use_v9 = 1; v9_flags = JTQ2_FLAG_V9_CRHT | JTQ2_FLAG_V9_4B64;
-    } else if (strcasecmp(preset_name, "JTQ5") == 0 || strcasecmp(preset_name, "JTQ9-5B32") == 0 ||
-               strcasecmp(preset_name, "j9-5b32") == 0) {
+    } else if (strcasecmp(preset_name, "JTQ9-5B32") == 0 || strcasecmp(preset_name, "j9-5b32") == 0) {
         use_v9 = 1; v9_flags = JTQ2_FLAG_V9_CRHT | JTQ2_FLAG_V9_5B32;
-    } else if (strcasecmp(preset_name, "JTQ8") == 0 || strcasecmp(preset_name, "JTQ9-6BF") == 0 ||
-               strcasecmp(preset_name, "j9-6bf") == 0) {
+    } else if (strcasecmp(preset_name, "JTQ9-6BF") == 0 || strcasecmp(preset_name, "j9-6bf") == 0) {
         use_v9 = 1; v9_flags = JTQ2_FLAG_V9_CRHT | JTQ2_FLAG_V9_6BF;
     } else if (strcasecmp(preset_name, "JTQ2K") == 0 || strcasecmp(preset_name, "j2k") == 0 ||
                strcasecmp(preset_name, "JTQ2-v6") == 0 || strcasecmp(preset_name, "jtq2v6") == 0) {
@@ -1593,7 +1997,7 @@ int main(int argc, char **argv) {
 
     uint64_t cur_off = 0u, tot_orig = 0u, tot_new = 0u, converted = 0u;
     uint64_t prot_routers = 0u, prot_shared = 0u, prot_norms = 0u, edge_upgraded = 0u;
-    if (use_v9 || use_vq2d || use_jtq2k || use_jtq4k || use_jtq8k || use_fast_blk || use_jtq16 || use_jtq3 || use_auto) {
+    if (use_v11 || use_v10 || use_v9 || use_vq2d || use_jtq2k || use_jtq4k || use_jtq8k || use_fast_blk || use_jtq16 || use_jtq3 || use_auto) {
         for (uint64_t i = 0; i < n_tensors; i++) {
             TensorInfo *ti = &tis[i];
             int role = jtq_tensor_role(ti);
@@ -1639,9 +2043,39 @@ int main(int argc, char **argv) {
                            (unsigned long long)ti->orig_bytes, (unsigned long long)ti->encoded_len, ti->sqnr);
                 }
             } else if (ti->convert && role == JTQ_ROLE_SHARED_EXPERT) {
-                /* Upgrade always-active heavy-tailed shared experts to 6BF (v9) or JTQ8K (v6) floor! */
+                /* Upgrade always-active heavy-tailed shared experts to 6BF (v12/v11/v10/v9) or JTQ8K (v6) floor! */
                 prot_shared++;
-                if (use_v9) {
+                if (use_v11) {
+                    uint32_t sh_flags = JTQ2_FLAG_V11_R16C4 | JTQ2_FLAG_V10_XRHT | JTQ2_FLAG_V10_6BF | (v12_cd ? JTQ2_FLAG_V12_CD : 0u);
+                    if (stream_encode_v11(fin, fout, data_start, ti, sh_flags, v12_cd, calc_sqnr, n_threads) != 0) {
+                        fprintf(stderr, "shared expert v11/12-6bf encode error on %s\n", ti->name); return 1;
+                    }
+                    uint32_t cols = (uint32_t)ti->dims[0], rows = (uint32_t)ti->dims[1];
+                    converted++;
+                    if (quiet) {
+                        jy_prog_draw(prog_label, converted < total_conv ? converted : total_conv - 1u, total_conv, NULL, &prog_ts);
+                    } else {
+                        printf("  [JTQ%d %s] %-36s %4ux%-5u | %8llu -> %8llu B (%.3f bpw) | SQNR=%5.2f dB [shared]\n",
+                               v12_cd ? 12 : 11, v11_tag_name(sh_flags), ti->name, rows, cols,
+                               (unsigned long long)ti->orig_bytes, (unsigned long long)ti->encoded_len,
+                               (double)ti->encoded_len * 8.0 / ((double)rows * cols), ti->sqnr);
+                    }
+                } else if (use_v10) {
+                    uint32_t sh_flags = JTQ2_FLAG_V10_XRHT | JTQ2_FLAG_V10_6BF;
+                    if (stream_encode_v10(fin, fout, data_start, ti, sh_flags, calc_sqnr, n_threads) != 0) {
+                        fprintf(stderr, "shared expert v10-6bf encode error on %s\n", ti->name); return 1;
+                    }
+                    uint32_t cols = (uint32_t)ti->dims[0], rows = (uint32_t)ti->dims[1];
+                    converted++;
+                    if (quiet) {
+                        jy_prog_draw(prog_label, converted < total_conv ? converted : total_conv - 1u, total_conv, NULL, &prog_ts);
+                    } else {
+                        printf("  [JTQ10 %s] %-35s %4ux%-5u | %8llu -> %8llu B (%.3f bpw) | SQNR=%5.2f dB [shared]\n",
+                               v10_tag_name(sh_flags), ti->name, rows, cols,
+                               (unsigned long long)ti->orig_bytes, (unsigned long long)ti->encoded_len,
+                               (double)ti->encoded_len * 8.0 / ((double)rows * cols), ti->sqnr);
+                    }
+                } else if (use_v9) {
                     uint32_t sh_flags = JTQ2_FLAG_V9_CRHT | JTQ2_FLAG_V9_6BF;
                     if (stream_encode_v9(fin, fout, data_start, ti, sh_flags, calc_sqnr, n_threads) != 0) {
                         fprintf(stderr, "shared expert v9-6bf encode error on %s\n", ti->name); return 1;
@@ -1685,6 +2119,54 @@ int main(int argc, char **argv) {
                                (unsigned long long)ti->orig_bytes, (unsigned long long)ti->encoded_len,
                                (double)ti->encoded_len * 8.0 / ((double)rows * cols), ti->sqnr);
                     }
+                }
+            } else if (ti->convert && use_v11) {
+                uint32_t t_flags = v11_flags;
+                int boosted = 0;
+                if (edge_boost && (v11_flags & (JTQ2_FLAG_V10_2Q | JTQ2_FLAG_V10_2D16 | JTQ2_FLAG_V10_2D32 | JTQ2_FLAG_V12_3B64)) &&
+                    jtq_is_edge_layer(ti->name, max_layer)) {
+                    t_flags = JTQ2_FLAG_V11_R16C4 | JTQ2_FLAG_V10_XRHT | JTQ2_FLAG_V10_4B64 | (v12_cd ? JTQ2_FLAG_V12_CD : 0u);
+                    boosted = 1;
+                    edge_upgraded++;
+                }
+                if (stream_encode_v11(fin, fout, data_start, ti, t_flags, v12_cd, calc_sqnr, n_threads) != 0) {
+                    fprintf(stderr, "v11/12 stream encode error on %s\n", ti->name);
+                    return 1;
+                }
+                uint32_t cols = (uint32_t)ti->dims[0], rows = (uint32_t)ti->dims[1];
+                converted++;
+                if (quiet) {
+                    jy_prog_draw(prog_label, converted < total_conv ? converted : total_conv - 1u, total_conv, NULL, &prog_ts);
+                } else {
+                    printf("  [JTQ%d %s] %-36s %4ux%-5u | %8llu -> %8llu B (%.3f bpw) | SQNR=%5.2f dB%s\n",
+                           v12_cd ? 12 : 11, v11_tag_name(t_flags), ti->name, rows, cols,
+                           (unsigned long long)ti->orig_bytes, (unsigned long long)ti->encoded_len,
+                           (double)ti->encoded_len * 8.0 / ((double)rows * cols), ti->sqnr,
+                           boosted ? " [edge-boost]" : "");
+                }
+            } else if (ti->convert && use_v10) {
+                uint32_t t_flags = v10_flags;
+                int boosted = 0;
+                if (edge_boost && (v10_flags & (JTQ2_FLAG_V10_2Q | JTQ2_FLAG_V10_2D16 | JTQ2_FLAG_V10_2D32)) &&
+                    jtq_is_edge_layer(ti->name, max_layer)) {
+                    t_flags = JTQ2_FLAG_V10_XRHT | JTQ2_FLAG_V10_4B64;
+                    boosted = 1;
+                    edge_upgraded++;
+                }
+                if (stream_encode_v10(fin, fout, data_start, ti, t_flags, calc_sqnr, n_threads) != 0) {
+                    fprintf(stderr, "v10 stream encode error on %s\n", ti->name);
+                    return 1;
+                }
+                uint32_t cols = (uint32_t)ti->dims[0], rows = (uint32_t)ti->dims[1];
+                converted++;
+                if (quiet) {
+                    jy_prog_draw(prog_label, converted < total_conv ? converted : total_conv - 1u, total_conv, NULL, &prog_ts);
+                } else {
+                    printf("  [JTQ10 %s] %-35s %4ux%-5u | %8llu -> %8llu B (%.3f bpw) | SQNR=%5.2f dB%s\n",
+                           v10_tag_name(t_flags), ti->name, rows, cols,
+                           (unsigned long long)ti->orig_bytes, (unsigned long long)ti->encoded_len,
+                           (double)ti->encoded_len * 8.0 / ((double)rows * cols), ti->sqnr,
+                           boosted ? " [edge-boost]" : "");
                 }
             } else if (ti->convert && use_v9) {
                 uint32_t t_flags = v9_flags;

@@ -61,9 +61,9 @@ typedef struct {
 #define JM_TIER_KEEP_ORIG 4
 
 static const JyJtqTier JY_JTQ_TIERS[4] = {
-    {"JTQ2",  "JTQ2",  2.56, "max compression, JTQ v9 2D32 + CrossRHT (best for tight RAM)"},
-    {"JTQ4",  "JTQ4",  4.25, "balanced 4-bit, JTQ v9 4B64 + CrossRHT (recommended)"},
-    {"JTQ8",  "JTQ8",  6.06, "high precision, JTQ v9 6BF + CrossRHT (~1% loss)"},
+    {"JTQ2",  "JTQ2",  2.56, "max compression, JTQ v12 2D32 + R16C4 CD-3 (best for tight RAM)"},
+    {"JTQ4",  "JTQ4",  4.25, "balanced 4-bit, JTQ v12 4B64 + R16C4 CD-3 (recommended)"},
+    {"JTQ8",  "JTQ8",  6.06, "high precision, JTQ v12 6BF + R16C4 CD-3 (<0.5% loss)"},
     {"JTQ16", "JTQ16", 16.00, "FP16 full-range precision (router/head safe)"},
 };
 
@@ -73,14 +73,23 @@ static int jm_parse_jtq_tier(const char *s) {
         strcasecmp(s, "raw") == 0 || strcasecmp(s, "orig") == 0 ||
         strcasecmp(s, "original") == 0) return JM_TIER_KEEP_ORIG;
     if (strcasecmp(s, "JTQ2") == 0 || strcasecmp(s, "JTQ2K") == 0 ||
-        strcasecmp(s, "JTQ2-MIN") == 0 || strcasecmp(s, "JTQ9") == 0 ||
-        strcasecmp(s, "JTQ9-2D16") == 0 || strcasecmp(s, "JTQ9-2D32") == 0 ||
-        strcmp(s, "2") == 0) return 0;
+        strcasecmp(s, "JTQ2-MIN") == 0 || strcasecmp(s, "JTQ2-FAST") == 0 ||
+        strcasecmp(s, "JTQ9") == 0 || strcasecmp(s, "JTQ9-2D16") == 0 ||
+        strcasecmp(s, "JTQ9-2D32") == 0 || strcasecmp(s, "JTQ10") == 0 ||
+        strcasecmp(s, "JTQ10-2Q") == 0 || strcasecmp(s, "JTQ10-2D16") == 0 ||
+        strcasecmp(s, "JTQ10-2D32") == 0 || strcasecmp(s, "JTQ11") == 0 ||
+        strcasecmp(s, "JTQ12") == 0 || strcmp(s, "2") == 0) return 0;
     if (strcasecmp(s, "JTQ4") == 0 || strcasecmp(s, "JTQ4K") == 0 ||
         strcasecmp(s, "JTQ5") == 0 || strcasecmp(s, "JTQ9-4B64") == 0 ||
-        strcasecmp(s, "JTQ9-5B32") == 0 || strcmp(s, "4") == 0) return 1;
+        strcasecmp(s, "JTQ9-5B32") == 0 || strcasecmp(s, "JTQ10-4B64") == 0 ||
+        strcasecmp(s, "JTQ10-5B32") == 0 || strcasecmp(s, "JTQ11-4B64") == 0 ||
+        strcasecmp(s, "JTQ12-3B64") == 0 || strcasecmp(s, "JTQ3-3B64") == 0 ||
+        strcasecmp(s, "JTQ3B") == 0 || strcasecmp(s, "JTQ12-4B64") == 0 ||
+        strcmp(s, "4") == 0) return 1;
     if (strcasecmp(s, "JTQ8") == 0 || strcasecmp(s, "JTQ8K") == 0 ||
-        strcasecmp(s, "JTQ9-6BF") == 0 || strcmp(s, "8") == 0) return 2;
+        strcasecmp(s, "JTQ9-6BF") == 0 || strcasecmp(s, "JTQ10-6BF") == 0 ||
+        strcasecmp(s, "JTQ11-6BF") == 0 || strcasecmp(s, "JTQ12-6BF") == 0 ||
+        strcmp(s, "8") == 0) return 2;
     if (strcasecmp(s, "JTQ16") == 0 || strcmp(s, "16") == 0) return 3;
     return -1;
 }
@@ -374,6 +383,35 @@ static int jm_online_cpus(void) {
     if (n < 1) return 1;
     if (n > 64) return 64;
     return (int)n;
+}
+
+static int jm_big_core_count(void) {
+#if defined(__linux__)
+    long freqs[16] = {0};
+    long fmax = 0;
+    int n_total = 0;
+    for (int i = 0; i < 16; i++) {
+        char path[80];
+        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", i);
+        FILE *f = fopen(path, "r");
+        if (!f) continue;
+        long fv = 0;
+        if (fscanf(f, "%ld", &fv) == 1 && fv > 0) {
+            freqs[i] = fv;
+            if (fv > fmax) fmax = fv;
+            n_total++;
+        }
+        fclose(f);
+    }
+    if (n_total < 2 || fmax <= 0) return 0;
+    int n_big = 0;
+    for (int i = 0; i < 16; i++) {
+        if (freqs[i] > 0 && freqs[i] * 100L >= fmax * 75L) n_big++;
+    }
+    return (n_big >= 1 && n_big < n_total) ? n_big : 0;
+#else
+    return 0;
+#endif
 }
 
 static bool jm_find_cached_file(const char *cache_dir, const char *filename, char *out, size_t cap, uint64_t *out_sz) {
@@ -1779,8 +1817,18 @@ static int run_models_run_cli(const char *argv0, int argc, char **argv, bool for
     }
 
     int ncpu = jm_online_cpus();
+    int n_big = jm_big_core_count();
     uint64_t model_mb = model_sz / (1024ULL * 1024ULL);
     int auto_nt = (model_sz <= 150ULL * 1024ULL * 1024ULL) ? 1 : (ncpu > 8 ? 8 : ncpu);
+    if (auto_nt > 1 && n_big >= 2 && n_big < auto_nt) {
+        auto_nt = (n_big > 4) ? 4 : n_big;
+    }
+#if defined(__linux__) && defined(__aarch64__)
+    if (auto_nt > 4) auto_nt = 4;
+#endif
+    if (avail_mb > 0 && avail_mb < model_mb + 600ULL && auto_nt > 4) {
+        auto_nt = 4;
+    }
     const char *auto_kv = (avail_mb >= model_mb + 1500ULL) ? "fp16" : (avail_mb >= 900ULL ? "int8" : "int4");
     char nt_buf[16];
     snprintf(nt_buf, sizeof(nt_buf), "%d", auto_nt);

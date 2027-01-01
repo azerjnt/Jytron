@@ -34,6 +34,8 @@
 #include "jquant_v7_simd.h"
 #include "jquant_v8_simd.h"
 #include "jquant_v9_simd.h"
+#include "jquant_v10_simd.h"
+#include "jquant_v12.h"
 #include "jquant_jtq3_zidx4.h"
 
 #ifndef M_PI
@@ -228,7 +230,30 @@ static int jtq_any_matvec_mmap(const uint8_t *base, size_t avail, uint32_t type,
     memcpy(&j_flags, base + 0x10, 4); memcpy(&j_bbytes, base + 0x20, 8);
     if (j_rows != rows || j_cols != cols) return -1;
 
-    /* 0. JTQ v9 (2D16/2D32/4B64/5B32/6BF + CrossRHT) */
+    /* 0. JTQ v11/v12 (R16C4 + XorRHT-1.5p + optional CD-3 / 3B64) */
+    if (j_flags & JTQ2_FLAG_V11_ANY) {
+        size_t tsz = jtq_v11_tile_bytes(j_flags);
+        if (tsz == 0u || j_cpad == 0u || (j_cpad & 255u) != 0u || j_rpad < rows || (j_rpad & 15u) != 0u) return -1;
+        size_t need = (size_t)(j_rpad / 16u) * (size_t)(j_cpad / 256u) * tsz;
+        if (0x28u + need > avail) return -1;
+        float *xr = (float *)malloc((size_t)j_cpad * sizeof(float));
+        V11Act act;
+        if (!xr || jtq_v11_act_alloc(&act, j_cpad) != 0) { free(xr); return -1; }
+        jtq_v11_prepare_act(x, xr, cols, j_cpad, j_flags, &act);
+        jtq_v11_matvec_range_simd(base + 0x28u, &act, j_flags, 0u, rows, j_cpad, y);
+        jtq_v11_act_free(&act);
+        free(xr);
+        return 0;
+    }
+    /* 0a. JTQ v10 (2Q/2D16/2D32/4B64/5B32/6BF + XorRHT-1.5p) */
+    if (j_flags & JTQ2_FLAG_V10_ANY) {
+        size_t bsz = jtq_v10_block_bytes(j_flags);
+        if (bsz == 0u || j_cpad == 0u || (j_cpad & 255u) != 0u || j_rpad < rows || (j_rpad & 15u) != 0u) return -1;
+        size_t need = (size_t)(j_rpad / 16u) * (size_t)(j_cpad / 256u) * bsz;
+        if (0x28u + need > avail) return -1;
+        return jtq_v10_matvec_range(j_flags, base + 0x28u, 0u, rows, cols, j_cpad, x, y);
+    }
+    /* 0b. JTQ v9 (2D16/2D32/4B64/5B32/6BF + CrossRHT) */
     if (j_flags & JTQ2_FLAG_V9_ANY) {
         size_t bsz = jtq_v9_block_bytes(j_flags);
         if (bsz == 0u || j_cpad == 0u || (j_cpad & 255u) != 0u || j_rpad < rows || (j_rpad & 15u) != 0u) return -1;
@@ -512,7 +537,7 @@ static int run_selftest(void) {
     for (uint32_t c = 0; c < d_ffn; c++) x_ff[c] = (float)rng_normal();
 
     const char *tiers[] = {
-        "JTQ2-MIN", "JTQ2", "JTQ4", "JTQ5", "JTQ8",
+        "JTQ2-MIN", "JTQ2-FAST", "JTQ2", "JTQ12-3B64", "JTQ10-2D32", "JTQ9-2D32", "JTQ4", "JTQ5", "JTQ8",
         "JTQ3-z0.8", "JTQ3-z1.0", "AUTO", "JTQ2K", "JTQ2+", "j2.7", "JTQ4K", "JTQ8K", "JTQ16"
     };
     const int nt = (int)(sizeof(tiers) / sizeof(tiers[0]));

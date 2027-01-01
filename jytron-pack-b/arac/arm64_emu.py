@@ -546,6 +546,9 @@ class AArch64Emu:
         if (w & 0xFFE0FC00) == 0x8A200000:
             self._sx(w & 0x1F, self._gx((w >> 5) & 0x1F) & (~self._gx((w >> 16) & 0x1F)))
             return
+        if (w & 0xFFE0FC00) == 0xCA000000:
+            self._sx(w & 0x1F, self._gx((w >> 5) & 0x1F) ^ self._gx((w >> 16) & 0x1F))
+            return
         if (w & 0xFFFFFC00) in (0x92400000, 0x92400400, 0x92400800, 0x92400C00, 0x92401000, 0x92401400, 0x92401800, 0x92401C00):
             mask = {0x92400000: 1, 0x92400400: 3, 0x92400800: 7, 0x92400C00: 15, 0x92401000: 31, 0x92401400: 63, 0x92401800: 127, 0x92401C00: 255}[w & 0xFFFFFC00]
             self._sx(w & 0x1F, self._gx((w >> 5) & 0x1F) & mask)
@@ -756,26 +759,29 @@ class AArch64Emu:
         if (w & 0xFFC00000) == 0xFD400000:  # LDR D [xn, #off]
             rt, rn = w & 0x1F, (w >> 5) & 0x1F
             off = ((w >> 10) & 0xFFF) * 8
-            self.v[rt][:] = self.mem.read_bytes(self._gx(rn) + off, 8) + bytes(8)
+            base = self.x[rn] if rn == 31 else self._gx(rn)
+            self.v[rt][:] = self.mem.read_bytes(base + off, 8) + bytes(8)
             return
         if (w & 0xFFC00000) == 0xBD400000:  # LDR S [xn, #off]
             rt, rn = w & 0x1F, (w >> 5) & 0x1F
             off = ((w >> 10) & 0xFFF) * 4
-            val = self.mem.read_u32(self._gx(rn) + off)
+            base = self.x[rn] if rn == 31 else self._gx(rn)
+            val = self.mem.read_u32(base + off)
             self.v[rt][:] = struct.pack("<I", val) + bytes(12)
             return
         if (w & 0xFFE00C00) == 0xBC000400:  # STR S [xn], #simm9 (post-index)
             rt, rn = w & 0x1F, (w >> 5) & 0x1F
             imm9 = (w >> 12) & 0x1FF
             if imm9 & 0x100: imm9 -= 0x200
-            addr = self._gx(rn)
+            addr = self.x[rn] if rn == 31 else self._gx(rn)
             self.mem.write_u32(addr, struct.unpack_from("<I", self.v[rt], 0)[0])
             self._sx(rn, (addr + imm9) & MASK64)
             return
         if (w & 0xFFC00000) == 0xBD000000:  # STR S [xn, #off]
             rt, rn = w & 0x1F, (w >> 5) & 0x1F
             off = ((w >> 10) & 0xFFF) * 4
-            self.mem.write_u32(self._gx(rn) + off, struct.unpack_from("<I", self.v[rt], 0)[0])
+            base = self.x[rn] if rn == 31 else self._gx(rn)
+            self.mem.write_u32(base + off, struct.unpack_from("<I", self.v[rt], 0)[0])
             return
         if (w & 0xFFE0FC00) == 0xBC606800:  # LDR S [xn, xm]
             rt, rn, rm = w & 0x1F, (w >> 5) & 0x1F, (w >> 16) & 0x1F
@@ -841,6 +847,31 @@ class AArch64Emu:
             for i in range(0, 16, 2):
                 out.extend(src[2 * i:2 * i + 2])
             self.v[rd][:] = out
+            return
+        # UZP1 vd.16b, vn.16b, vm.16b
+        if (w & 0xFFE0FC00) == 0x4E001800:
+            rd, rn, rm = w & 0x1F, (w >> 5) & 0x1F, (w >> 16) & 0x1F
+            src = bytes(self.v[rn]) + bytes(self.v[rm])
+            self.v[rd][:] = bytes(src[2 * i] for i in range(16))
+            return
+        # UZP2 vd.16b, vn.16b, vm.16b
+        if (w & 0xFFE0FC00) == 0x4E005800:
+            rd, rn, rm = w & 0x1F, (w >> 5) & 0x1F, (w >> 16) & 0x1F
+            src = bytes(self.v[rn]) + bytes(self.v[rm])
+            self.v[rd][:] = bytes(src[2 * i + 1] for i in range(16))
+            return
+        # SMAX / SMIN vd.4s, vn.4s, vm.4s
+        if (w & 0xFFE0FC00) == 0x4EA06400:
+            rd, rn, rm = w & 0x1F, (w >> 5) & 0x1F, (w >> 16) & 0x1F
+            a = [s32(x) for x in self._vu32(rn)]
+            b = [s32(x) for x in self._vu32(rm)]
+            self._set_vu32(rd, [max(a[i], b[i]) & MASK32 for i in range(4)])
+            return
+        if (w & 0xFFE0FC00) == 0x4EA06C00:
+            rd, rn, rm = w & 0x1F, (w >> 5) & 0x1F, (w >> 16) & 0x1F
+            a = [s32(x) for x in self._vu32(rn)]
+            b = [s32(x) for x in self._vu32(rm)]
+            self._set_vu32(rd, [min(a[i], b[i]) & MASK32 for i in range(4)])
             return
         # ZIP1 vd.4h, vn.4h, vm.4h
         if (w & 0xFFE0FC00) == 0x0E403800:
