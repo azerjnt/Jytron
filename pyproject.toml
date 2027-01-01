@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jytron"
-version = "2.9.1"
+version = "2.9.2"
 description = "Jytron programming language: standalone pure-C11 runtime/VM, zero-libc ARM64 ELF64 compiler, and JTQ v9 quantization (zero Python)"
 readme = "README.md"
 requires-python = ">=3.8"

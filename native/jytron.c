@@ -51,7 +51,7 @@
 #include "jquant/jquant_v10_simd.h"
 #include "jquant/jquant_v12.h"
 
-#define JYTRON_VERSION "2.9.1"
+#define JYTRON_VERSION "2.9.2"
 
 static int g_prog_argc = 0;
 static int g_cpu_spin_budget = 64;
