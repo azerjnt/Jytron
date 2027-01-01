@@ -14228,7 +14228,7 @@ static inline int jytronc_compile_prog(const Prog *pr, const char *out_path, cha
         ja_e(a, ja_add_i(15, 31, 0)); /* freqs[0..15] at sp */
         ja_e(a, ja_movz(11, 0, 0));  /* mask0 */
         ja_e(a, ja_movz(12, 0, 0));  /* n_big */
-        ja_e(a, ja_movz(14, 75, 0)); ja_e(a, ja_mul(14, 20, 14)); /* fmax * 75 */
+        ja_e(a, ja_movz(14, 85, 0)); ja_e(a, ja_mul(14, 20, 14)); /* fmax * 85 */
         ja_e(a, ja_movz(22, 0, 0));
         ja_label(a, "pbc_ml");
         ja_e(a, ja_cmp_i(22, 16)); ja_bcond(a, JA_GE, "pbc_md");
