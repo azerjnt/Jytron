@@ -42,5 +42,6 @@ include lib/*.jy
 include lib/std/*.jy
 include selfhost/*.jy
 include selfhost/jquant/*.jy
+include selfhost/jytron/*.jy
 recursive-include jytron *.c *.h
 include tests/*.py
