@@ -788,7 +788,7 @@ else
       else
         if repl_mode == 1
           if max_tok_set == 0
-            n_steps = 128
+            n_steps = 512
             if kv_win == 0
               if n_steps > ts_st[20]
                 n_steps = ts_st[20]

@@ -1,0 +1,1695 @@
+# selfhost/jquant/jquant_v13.jy — Pure-Jytron JTQ v10/v11/v12/v13 R16C4 + XorRHT-1.5p Codec
+# =============================================================================================
+# Zero C, zero Python, zero libc/libm. Exact on-disk layout parity with native/jquant/:
+#   - jquant_v10.h (XorRHT-1.5p orthogonal rotation + 2Q / 2D16 / 2D32 codebooks)
+#   - jquant_v11.h (Unified R16C4 16-row x 4-col cache-aligned tile layouts)
+#   - jquant_v12.h (Coordinate-Descent MSE scale clipping CD-3 + 3B64 3.25 bpw)
+#   - jquant_v13.h (Lloyd-Max non-linear 3Q64/4Q64 with pad0=0x56313301 + Fast Folded 2D)
+#
+# Depends on helpers from vq2d.jy (jq_f16_lut, jq_f16_to_f64, jq_f32_bits_to_f64,
+# jq_f64_to_f32_bits, jq_s8, jq_fabs, jq_sqrt, jq_rint_even, jq_w_mm, jq_dst_mm).
+
+# Bit flags inside JTQ2TensorHdr.flags (22..31)
+# J13_FLAG_XRHT  = 1 << 22 = 4194304
+# J13_FLAG_2Q    = 1 << 23 = 8388608
+# J13_FLAG_2D16  = 1 << 24 = 16777216
+# J13_FLAG_2D32  = 1 << 25 = 33554432
+# J13_FLAG_4B64  = 1 << 26 = 67108864
+# J13_FLAG_5B32  = 1 << 27 = 134217728
+# J13_FLAG_6BF   = 1 << 28 = 268435456
+# J13_FLAG_R16C4 = 1 << 29 = 536870912
+# J13_FLAG_CD    = 1 << 30 = 1073741824
+# J13_FLAG_3B64  = 1 << 31 = 2147483648
+# J13_HDR_TAG    = 0x56313301
+
+array j13_ready[2]
+array j13_wrot_mm[4]
+
+# Scratch tables and buffers (64-bit IEEE-754 storage cleanly rounded to f32 where C uses float)
+f32 j13_tw[256]
+f32 j13_rec[256]
+f32 j13_row_tmp[65536]
+
+array j13_2q_s8[4]
+array j13_v16_ev_s8[16]
+array j13_v16_od_s8[16]
+array j13_v32_ev_s8[16]
+array j13_v32_od_s8[16]
+array j13_3q_s8[16]
+array j13_4q_s8[16]
+
+f32 j13_2q_lv[4]
+f32 j13_2q_thr[3]
+f32 j13_v16_c0[16]
+f32 j13_v16_c1[16]
+f32 j13_v16_r2[16]
+f32 j13_v32_c0[16]
+f32 j13_v32_c1[16]
+f32 j13_v32_r2[16]
+f32 j13_3q_lv[16]
+f32 j13_3q_pthr[8]
+f32 j13_4q_lv[16]
+f32 j13_4q_pthr[8]
+
+f32 j13_rmults_ht[5]
+f32 j13_rmults_nm[3]
+f32 j13_lin_ht[5]
+f32 j13_lin_nm[3]
+f32 j13_cands[4]
+f32 j13_sc_buf[4]
+array j13_q_tmp[256]
+array j13_q_best[256]
+array j13_lo4_pack[16]
+array j13_sg_pack[16]
+array j13_lo2_pack[16]
+array j13_hi1_pack[8]
+array j13_hi2_pack[16]
+array j13_qs_pack[32]
+
+fn j13_f32(x)
+  return jq_f32_bits_to_f64(jq_f64_to_f32_bits(x))
+end
+
+# Exact match to native/jquant/jquant_v10.h:jtq_v10_f32_to_f16
+fn j13_f32_to_f16(v)
+  bits = jq_f64_to_f32_bits(v) & 0xFFFFFFFF
+  sign = (bits >> 16) & 0x8000
+  exp = ((bits >> 23) & 0xFF) - 127
+  mant = bits & 0x7FFFFF
+  if exp > 15
+    return (sign | 0x7BFF) & 0xFFFF
+  end
+  if exp < -24
+    return sign & 0xFFFF
+  end
+  if exp < -14
+    sh = 0 - 14 - exp + 13
+    return (sign | ((mant | 0x800000) >> sh)) & 0xFFFF
+  end
+  m10 = (mant + 0x1000) >> 13
+  e5 = exp + 15
+  if m10 >= 0x400
+    m10 = 0
+    e5 = e5 + 1
+    if e5 > 30
+      return (sign | 0x7BFF) & 0xFFFF
+    end
+  end
+  return (sign | (e5 << 10) | (m10 & 0x3FF)) & 0xFFFF
+end
+
+fn j13_init_tables()
+  if j13_ready[0] == 1
+    return 0
+  end
+  vq2d_init_tables()
+
+  # 2Q Lloyd-Max codebook (JTQ_V10_2Q_INV = 0.011913386f)
+  j13_2q_s8[0] = -126
+  j13_2q_s8[1] = -37
+  j13_2q_s8[2] = 39
+  j13_2q_s8[3] = 127
+  inv2q = j13_f32(0.011913386)
+  k = 0
+  while k < 4
+    j13_2q_lv[k] = j13_f32(float(j13_2q_s8[k]) * inv2q)
+    k = k + 1
+  end
+  j13_2q_thr[0] = j13_f32((0.0 - 0.5) * (126.0 + 37.0) * inv2q)
+  j13_2q_thr[1] = j13_f32(0.5 * ((0.0 - 37.0) + 39.0) * inv2q)
+  j13_2q_thr[2] = j13_f32(0.5 * (39.0 + 127.0) * inv2q)
+
+  # 2D-16 signed Lloyd-Max (JTQ_V10_V16_INV = 0.014936028f)
+  j13_v16_ev_s8[0] = 3
+  j13_v16_ev_s8[1] = 61
+  j13_v16_ev_s8[2] = 120
+  j13_v16_ev_s8[3] = 8
+  j13_v16_ev_s8[4] = 51
+  j13_v16_ev_s8[5] = -33
+  j13_v16_ev_s8[6] = -49
+  j13_v16_ev_s8[7] = -106
+  j13_v16_ev_s8[8] = -120
+  j13_v16_ev_s8[9] = -50
+  j13_v16_ev_s8[10] = -100
+  j13_v16_ev_s8[11] = -26
+  j13_v16_ev_s8[12] = 3
+  j13_v16_ev_s8[13] = 67
+  j13_v16_ev_s8[14] = 56
+  j13_v16_ev_s8[15] = 127
+
+  j13_v16_od_s8[0] = -3
+  j13_v16_od_s8[1] = 25
+  j13_v16_od_s8[2] = 63
+  j13_v16_od_s8[3] = 57
+  j13_v16_od_s8[4] = 113
+  j13_v16_od_s8[5] = 116
+  j13_v16_od_s8[6] = 33
+  j13_v16_od_s8[7] = 79
+  j13_v16_od_s8[8] = -2
+  j13_v16_od_s8[9] = -32
+  j13_v16_od_s8[10] = -83
+  j13_v16_od_s8[11] = -125
+  j13_v16_od_s8[12] = -64
+  j13_v16_od_s8[13] = -112
+  j13_v16_od_s8[14] = -36
+  j13_v16_od_s8[15] = -30
+
+  inv16 = j13_f32(0.014936028)
+  k = 0
+  while k < 16
+    c0 = j13_f32(float(j13_v16_ev_s8[k]) * inv16)
+    c1 = j13_f32(float(j13_v16_od_s8[k]) * inv16)
+    j13_v16_c0[k] = c0
+    j13_v16_c1[k] = c1
+    j13_v16_r2[k] = j13_f32(c0 * c0 + c1 * c1)
+    k = k + 1
+  end
+
+  # 2D-32 antipodal signed Lloyd-Max (JTQ_V10_V32_INV = 0.018292352f)
+  j13_v32_ev_s8[0] = 30
+  j13_v32_ev_s8[1] = 65
+  j13_v32_ev_s8[2] = 79
+  j13_v32_ev_s8[3] = 47
+  j13_v32_ev_s8[4] = 34
+  j13_v32_ev_s8[5] = 5
+  j13_v32_ev_s8[6] = 79
+  j13_v32_ev_s8[7] = 10
+  j13_v32_ev_s8[8] = 14
+  j13_v32_ev_s8[9] = -33
+  j13_v32_ev_s8[10] = -17
+  j13_v32_ev_s8[11] = -60
+  j13_v32_ev_s8[12] = -54
+  j13_v32_ev_s8[13] = -96
+  j13_v32_ev_s8[14] = -114
+  j13_v32_ev_s8[15] = -127
+
+  j13_v32_od_s8[0] = -9
+  j13_v32_od_s8[1] = 0
+  j13_v32_od_s8[2] = 36
+  j13_v32_od_s8[3] = 67
+  j13_v32_od_s8[4] = 30
+  j13_v32_od_s8[5] = 17
+  j13_v32_od_s8[6] = 101
+  j13_v32_od_s8[7] = 66
+  j13_v32_od_s8[8] = 117
+  j13_v32_od_s8[9] = 78
+  j13_v32_od_s8[10] = 42
+  j13_v32_od_s8[11] = 40
+  j13_v32_od_s8[12] = 122
+  j13_v32_od_s8[13] = 73
+  j13_v32_od_s8[14] = 17
+  j13_v32_od_s8[15] = -45
+
+  inv32 = j13_f32(0.018292352)
+  k = 0
+  while k < 16
+    c0 = j13_f32(float(j13_v32_ev_s8[k]) * inv32)
+    c1 = j13_f32(float(j13_v32_od_s8[k]) * inv32)
+    j13_v32_c0[k] = c0
+    j13_v32_c1[k] = c1
+    j13_v32_r2[k] = j13_f32(c0 * c0 + c1 * c1)
+    k = k + 1
+  end
+
+  # V13 3Q64 Lloyd-Max (JTQ_V13_3Q_INV = 0.016992721f)
+  j13_3q_s8[0] = -127
+  j13_3q_s8[1] = -80
+  j13_3q_s8[2] = -45
+  j13_3q_s8[3] = -15
+  j13_3q_s8[4] = 15
+  j13_3q_s8[5] = 45
+  j13_3q_s8[6] = 80
+  j13_3q_s8[7] = 127
+  inv3q = j13_f32(0.016992721)
+  k = 0
+  while k < 8
+    j13_3q_lv[k] = j13_f32(float(j13_3q_s8[k]) * inv3q)
+    k = k + 1
+  end
+  k = 0
+  while k < 3
+    j13_3q_pthr[k] = j13_f32(0.5 * (j13_3q_lv[4 + k] + j13_3q_lv[4 + k + 1]))
+    k = k + 1
+  end
+  j13_3q_pthr[3] = bits_f64(0x46293E5939A08CEA)
+
+  # V13 4Q64 Lloyd-Max (JTQ_V13_4Q_INV = 0.021724321f)
+  j13_4q_s8[0] = -127
+  j13_4q_s8[1] = -97
+  j13_4q_s8[2] = -76
+  j13_4q_s8[3] = -59
+  j13_4q_s8[4] = -45
+  j13_4q_s8[5] = -31
+  j13_4q_s8[6] = -19
+  j13_4q_s8[7] = -6
+  j13_4q_s8[8] = 6
+  j13_4q_s8[9] = 19
+  j13_4q_s8[10] = 31
+  j13_4q_s8[11] = 45
+  j13_4q_s8[12] = 59
+  j13_4q_s8[13] = 76
+  j13_4q_s8[14] = 97
+  j13_4q_s8[15] = 127
+  inv4q = j13_f32(0.021724321)
+  k = 0
+  while k < 16
+    j13_4q_lv[k] = j13_f32(float(j13_4q_s8[k]) * inv4q)
+    k = k + 1
+  end
+  k = 0
+  while k < 7
+    j13_4q_pthr[k] = j13_f32(0.5 * (j13_4q_lv[8 + k] + j13_4q_lv[8 + k + 1]))
+    k = k + 1
+  end
+  j13_4q_pthr[7] = bits_f64(0x46293E5939A08CEA)
+
+  # Adaptive kurtosis/sigma search multipliers
+  j13_rmults_ht[0] = j13_f32(0.72)
+  j13_rmults_ht[1] = j13_f32(0.88)
+  j13_rmults_ht[2] = j13_f32(1.01)
+  j13_rmults_ht[3] = j13_f32(1.18)
+  j13_rmults_ht[4] = j13_f32(1.40)
+
+  j13_rmults_nm[0] = j13_f32(0.88)
+  j13_rmults_nm[1] = j13_f32(1.01)
+  j13_rmults_nm[2] = j13_f32(1.16)
+
+  j13_lin_ht[0] = j13_f32(1.00)
+  j13_lin_ht[1] = j13_f32(0.80)
+  j13_lin_ht[2] = j13_f32(0.64)
+  j13_lin_ht[3] = j13_f32(0.50)
+  j13_lin_ht[4] = j13_f32(0.38)
+
+  j13_lin_nm[0] = j13_f32(1.00)
+  j13_lin_nm[1] = j13_f32(0.86)
+  j13_lin_nm[2] = j13_f32(0.74)
+
+  j13_ready[0] = 1
+  return 0
+end
+
+fn j13_tile_bytes(flags)
+  if (flags & 2147483648) != 0
+    return 1664
+  end
+  if (flags & 8388608) != 0
+    return 1152
+  end
+  if (flags & 16777216) != 0
+    return 1056
+  end
+  if (flags & 33554432) != 0
+    return 1312
+  end
+  if (flags & 67108864) != 0
+    return 2176
+  end
+  if (flags & 134217728) != 0
+    return 2592
+  end
+  if (flags & 268435456) != 0
+    return 3104
+  end
+  return 0
+end
+
+fn j13_blob_bytes(rows, cols_pad, flags)
+  n_rg = (rows + 15) >> 4
+  n_tpg = cols_pad >> 8
+  return n_rg * n_tpg * j13_tile_bytes(flags)
+end
+
+fn j13_is_lm(flags, pad0)
+  if pad0 != 0x56313301
+    return 0
+  end
+  if (flags & 536870912) == 0
+    return 0
+  end
+  if (flags & 2147483648) != 0
+    return 1
+  end
+  if (flags & 67108864) != 0
+    return 1
+  end
+  return 0
+end
+
+# ---------- Division-free orthogonal in-place XorRHT-1.5p ----------
+
+fn j13_sign_bit(idx)
+  h = ((idx + 0x9e3779b9) * 2654435761) & 0xFFFFFFFF
+  h = (h ^ (h >> 16)) & 0xFFFFFFFF
+  return h & 1
+end
+
+fn j13_fwht256_row_tmp(base)
+  ln = 1
+  while ln < 256
+    step = ln << 1
+    i = 0
+    while i < 256
+      j = 0
+      while j < ln
+        a = j13_row_tmp[base + i + j]
+        b = j13_row_tmp[base + i + j + ln]
+        j13_row_tmp[base + i + j] = a + b
+        j13_row_tmp[base + i + j + ln] = a - b
+        j = j + 1
+      end
+      i = i + step
+    end
+    ln = step
+  end
+  inv = 0.0625
+  i = 0
+  while i < 256
+    j13_row_tmp[base + i] = j13_row_tmp[base + i] * inv
+    i = i + 1
+  end
+  return 0
+end
+
+# Applies XorRHT-1.5p to jq_w_mm[0..cols-1] (zero-padded to cols_pad) and writes
+# f32-rounded rotated row into j13_wrot_mm[lr * cols_pad .. lr * cols_pad + cols_pad - 1].
+fn j13_xorrht_fwd_from_w(lr, cols, cols_pad, do_xrht)
+  i = 0
+  while i < cols_pad
+    v = 0.0
+    if i < cols
+      v = mm_f32_read(jq_w_mm, i)
+    end
+    if do_xrht != 0
+      if j13_sign_bit(i) != 0
+        v = 0.0 - v
+      end
+    end
+    j13_row_tmp[i] = v
+    i = i + 1
+  end
+  if do_xrht != 0
+    c = 0
+    while c < cols_pad
+      j13_fwht256_row_tmp(c)
+      c = c + 256
+    end
+    inv_s2 = 0.7071067811865475244
+    nb = cols_pad >> 8
+    b = 0
+    while (b + 1) < nb
+      ba = b << 8
+      bp = (b + 1) << 8
+      i = 0
+      while i < 256
+        x = j13_row_tmp[ba + i]
+        y = j13_row_tmp[bp + i]
+        j13_row_tmp[ba + i] = (x + y) * inv_s2
+        j13_row_tmp[bp + i] = (x - y) * inv_s2
+        i = i + 1
+      end
+      b = b + 2
+    end
+  end
+  base = lr * cols_pad
+  i = 0
+  while i < cols_pad
+    mm_f32_write(j13_wrot_mm, base + i, j13_row_tmp[i])
+    i = i + 1
+  end
+  return 0
+end
+
+# Inverse XorRHT-1.5p on j13_row_tmp[0..cols_pad-1]
+fn j13_xorrht_inv_row_tmp(cols_pad)
+  inv_s2 = 0.7071067811865475244
+  nb = cols_pad >> 8
+  b = 0
+  while (b + 1) < nb
+    ba = b << 8
+    bp = (b + 1) << 8
+    i = 0
+    while i < 256
+      x = j13_row_tmp[ba + i]
+      y = j13_row_tmp[bp + i]
+      j13_row_tmp[ba + i] = (x + y) * inv_s2
+      j13_row_tmp[bp + i] = (x - y) * inv_s2
+      i = i + 1
+    end
+    b = b + 2
+  end
+  c = 0
+  while c < cols_pad
+    j13_fwht256_row_tmp(c)
+    c = c + 256
+  end
+  i = 0
+  while i < cols_pad
+    if j13_sign_bit(i) != 0
+      j13_row_tmp[i] = 0.0 - j13_row_tmp[i]
+    end
+    i = i + 1
+  end
+  return 0
+end
+
+# ---------- Memory helpers on jq_dst_mm ----------
+
+fn j13_wr_u16_dst(off, v)
+  mm_u8_write(jq_dst_mm, off, v & 0xFF)
+  mm_u8_write(jq_dst_mm, off + 1, (v >> 8) & 0xFF)
+  return 0
+end
+
+fn j13_wr_u32_dst(off, v)
+  mm_u8_write(jq_dst_mm, off, v & 0xFF)
+  mm_u8_write(jq_dst_mm, off + 1, (v >> 8) & 0xFF)
+  mm_u8_write(jq_dst_mm, off + 2, (v >> 16) & 0xFF)
+  mm_u8_write(jq_dst_mm, off + 3, (v >> 24) & 0xFF)
+  return 0
+end
+
+fn j13_rd_u16_dst(off)
+  return mm_u8_read(jq_dst_mm, off) | (mm_u8_read(jq_dst_mm, off + 1) << 8)
+end
+
+fn j13_rd_u32_dst(off)
+  return mm_u8_read(jq_dst_mm, off) | (mm_u8_read(jq_dst_mm, off + 1) << 8) | (mm_u8_read(jq_dst_mm, off + 2) << 16) | (mm_u8_read(jq_dst_mm, off + 3) << 24)
+end
+
+fn j13_zero_dst(off, cnt)
+  i = 0
+  while i < cnt
+    mm_u8_write(jq_dst_mm, off + i, 0)
+    i = i + 1
+  end
+  return 0
+end
+
+fn j13_load_tile_row(lr, tp, cols_pad)
+  base = lr * cols_pad + (tp << 8)
+  c = 0
+  while c < 256
+    j13_tw[c] = mm_f32_read(j13_wrot_mm, base + c)
+    c = c + 1
+  end
+  return 0
+end
+
+fn j13_stats_tw(off, n)
+  am = 0.0
+  ss = 0.0
+  i = 0
+  while i < n
+    v = j13_tw[off + i]
+    av = jq_fabs(v)
+    if av > am
+      am = av
+    end
+    ss = ss + v * v
+    i = i + 1
+  end
+  j13_sc_buf[0] = j13_f32(am)
+  j13_sc_buf[1] = j13_f32(jq_sqrt(ss / float(n)))
+  return 0
+end
+
+# ---------- V13 Lloyd-Max Group Encoder (3Q64 / 4Q64) ----------
+
+# Encodes j13_tw[w_off..w_off+63] -> returns dh (u16), fills j13_q_best[0..63] with 0..n_levels-1
+fn j13_encode_lm_group(w_off, is_4q)
+  mid_lv = 4
+  if is_4q != 0
+    mid_lv = 8
+  end
+  j13_stats_tw(w_off, 64)
+  amax = j13_sc_buf[0]
+  rms = j13_sc_buf[1]
+  tiny = j13_f32(bits_f64(0x3D719799812DEA11))
+  if rms < tiny
+    if amax < tiny
+      k = 0
+      while k < 64
+        j13_q_best[k] = mid_lv
+        k = k + 1
+      end
+      return j13_f32_to_f16(tiny)
+    end
+  end
+
+  nc = 3
+  if amax > 3.2 * (rms + tiny)
+    nc = 5
+  end
+  d_init = rms
+  if d_init < tiny
+    d_init = tiny
+  end
+  best_dh = j13_f32_to_f16(d_init)
+  best_err = bits_f64(0x46293E5939A08CEA)
+
+  ci = 0
+  while ci < nc
+    rm = 0.0
+    if nc == 5
+      rm = j13_rmults_ht[ci]
+    else
+      rm = j13_rmults_nm[ci]
+    end
+    d0 = j13_f32(rms * rm)
+    if d0 < tiny
+      d0 = tiny
+    end
+    inv0 = 1.0 / d0
+    num = 0.0
+    den = 0.0
+    k = 0
+    while k < 64
+      s = j13_tw[w_off + k] * inv0
+      av = jq_fabs(s)
+      m = 0
+      if is_4q == 0
+        if av >= j13_3q_pthr[0]
+          m = m + 1
+        end
+        if av >= j13_3q_pthr[1]
+          m = m + 1
+        end
+        if av >= j13_3q_pthr[2]
+          m = m + 1
+        end
+        idx = 4 + m
+        if s < 0.0
+          idx = 3 - m
+        end
+        lv = j13_3q_lv[idx]
+      else
+        if av >= j13_4q_pthr[0]
+          m = m + 1
+        end
+        if av >= j13_4q_pthr[1]
+          m = m + 1
+        end
+        if av >= j13_4q_pthr[2]
+          m = m + 1
+        end
+        if av >= j13_4q_pthr[3]
+          m = m + 1
+        end
+        if av >= j13_4q_pthr[4]
+          m = m + 1
+        end
+        if av >= j13_4q_pthr[5]
+          m = m + 1
+        end
+        if av >= j13_4q_pthr[6]
+          m = m + 1
+        end
+        idx = 8 + m
+        if s < 0.0
+          idx = 7 - m
+        end
+        lv = j13_4q_lv[idx]
+      end
+      num = num + j13_tw[w_off + k] * lv
+      den = den + lv * lv
+      k = k + 1
+    end
+
+    d_opt = d0
+    if den > bits_f64(0x3BC79CA10C924223)
+      d_opt = j13_f32(num / den)
+    end
+    if d_opt < tiny
+      d_opt = tiny
+    end
+    dh = j13_f32_to_f16(d_opt)
+    dq = jq_f16_lut[dh]
+    invq = 0.0
+    if dq > bits_f64(0x39B4484BFEEBC2A0)
+      invq = 1.0 / dq
+    end
+    err = 0.0
+    k = 0
+    while k < 64
+      wv = j13_tw[w_off + k]
+      s = wv * invq
+      av = jq_fabs(s)
+      m = 0
+      if is_4q == 0
+        if av >= j13_3q_pthr[0]
+          m = m + 1
+        end
+        if av >= j13_3q_pthr[1]
+          m = m + 1
+        end
+        if av >= j13_3q_pthr[2]
+          m = m + 1
+        end
+        idx = 4 + m
+        if s < 0.0
+          idx = 3 - m
+        end
+        lv = j13_3q_lv[idx]
+      else
+        if av >= j13_4q_pthr[0]
+          m = m + 1
+        end
+        if av >= j13_4q_pthr[1]
+          m = m + 1
+        end
+        if av >= j13_4q_pthr[2]
+          m = m + 1
+        end
+        if av >= j13_4q_pthr[3]
+          m = m + 1
+        end
+        if av >= j13_4q_pthr[4]
+          m = m + 1
+        end
+        if av >= j13_4q_pthr[5]
+          m = m + 1
+        end
+        if av >= j13_4q_pthr[6]
+          m = m + 1
+        end
+        idx = 8 + m
+        if s < 0.0
+          idx = 7 - m
+        end
+        lv = j13_4q_lv[idx]
+      end
+      j13_q_tmp[k] = idx
+      df = wv - dq * lv
+      err = err + df * df
+      k = k + 1
+    end
+    if err < best_err
+      best_err = err
+      best_dh = dh
+      k = 0
+      while k < 64
+        j13_q_best[k] = j13_q_tmp[k]
+        k = k + 1
+      end
+    end
+    ci = ci + 1
+  end
+  return best_dh
+end
+
+# ---------- V12 Linear Group Encoder (3B64 / 4B64 / 5B32 / 6BF) ----------
+
+# Encodes j13_tw[w_off..w_off+n-1] -> returns dh (u16), fills j13_q_best[0..n-1] with signed q
+fn j13_encode_linear_group_cd(w_off, n, qmin, qmax, clip_div)
+  j13_stats_tw(w_off, n)
+  amax = j13_sc_buf[0]
+  rms = j13_sc_buf[1]
+  tiny = j13_f32(bits_f64(0x3D719799812DEA11))
+  if amax < tiny
+    k = 0
+    while k < n
+      j13_q_best[k] = 0
+      k = k + 1
+    end
+    return j13_f32_to_f16(tiny)
+  end
+  nc = 3
+  if amax > 3.2 * (rms + tiny)
+    nc = 5
+  end
+  d_base = j13_f32(amax / clip_div)
+  d_init = d_base
+  if d_init < tiny
+    d_init = tiny
+  end
+  best_dh = j13_f32_to_f16(d_init)
+  best_err = bits_f64(0x46293E5939A08CEA)
+  ci = 0
+  while ci < nc
+    rat = 0.0
+    if nc == 5
+      rat = j13_lin_ht[ci]
+    else
+      rat = j13_lin_nm[ci]
+    end
+    d0 = j13_f32(d_base * rat)
+    if d0 < tiny
+      d0 = tiny
+    end
+    inv0 = 1.0 / d0
+    num = 0.0
+    den = 0.0
+    k = 0
+    while k < n
+      iv = jq_rint_even(j13_tw[w_off + k] * inv0)
+      if iv < qmin
+        iv = qmin
+      elif iv > qmax
+        iv = qmax
+      end
+      fv = float(iv)
+      num = num + j13_tw[w_off + k] * fv
+      den = den + fv * fv
+      k = k + 1
+    end
+    d_opt = d0
+    if den > bits_f64(0x3BC79CA10C924223)
+      d_opt = j13_f32(num / den)
+    end
+    if d_opt < tiny
+      d_opt = tiny
+    end
+    dh = j13_f32_to_f16(d_opt)
+    dq = jq_f16_lut[dh]
+    invq = 0.0
+    if dq > bits_f64(0x39B4484BFEEBC2A0)
+      invq = 1.0 / dq
+    end
+    err = 0.0
+    k = 0
+    while k < n
+      wv = j13_tw[w_off + k]
+      iv = jq_rint_even(wv * invq)
+      if iv < qmin
+        iv = qmin
+      elif iv > qmax
+        iv = qmax
+      end
+      j13_q_tmp[k] = iv
+      df = wv - dq * float(iv)
+      err = err + df * df
+      k = k + 1
+    end
+    if err < best_err
+      best_err = err
+      best_dh = dh
+      k = 0
+      while k < n
+        j13_q_best[k] = j13_q_tmp[k]
+        k = k + 1
+      end
+    end
+    ci = ci + 1
+  end
+  return best_dh
+end
+
+fn j13_encode_linear_group_v11(w_off, n, qmin, qmax, clip_div)
+  j13_stats_tw(w_off, n)
+  amax = j13_sc_buf[0]
+  tiny = j13_f32(bits_f64(0x3D719799812DEA11))
+  d_est = tiny
+  if amax > tiny
+    d_est = j13_f32(amax / clip_div)
+  end
+  dh = j13_f32_to_f16(d_est)
+  dq = jq_f16_lut[dh]
+  inv_d = 0.0
+  if dq > bits_f64(0x39B4484BFEEBC2A0)
+    inv_d = 1.0 / dq
+  end
+  k = 0
+  while k < n
+    iv = jq_rint_even(j13_tw[w_off + k] * inv_d)
+    if iv < qmin
+      iv = qmin
+    elif iv > qmax
+      iv = qmax
+    end
+    j13_q_best[k] = iv
+    k = k + 1
+  end
+  return dh
+end
+
+# ---------- Row-tile Encoders (all output into jq_dst_mm at dst_off) ----------
+
+fn j13_enc_row_3q64_or_3b64(dst_off, r, use_lm)
+  g64 = 0
+  while g64 < 4
+    w_off = g64 * 64
+    dh = 0
+    if use_lm != 0
+      dh = j13_encode_lm_group(w_off, 0)
+    else
+      dh = j13_encode_linear_group_cd(w_off, 64, -4, 3, 3.5)
+    end
+    j13_wr_u16_dst(dst_off + 1536 + (g64 * 16 + r) * 2, dh)
+    cg = 0
+    while cg < 4
+      j13_lo2_pack[cg] = 0
+      cg = cg + 1
+    end
+    hh = 0
+    while hh < 2
+      hpack = 0
+      q = 0
+      while q < 8
+        cg = hh * 2 + (q >> 2)
+        qt = q & 3
+        lpack = j13_lo2_pack[cg]
+        k = 0
+        while k < 4
+          u = j13_q_best[hh * 32 + q * 4 + k]
+          if use_lm == 0
+            u = u + 4
+          end
+          u = u & 7
+          lpack = lpack | ((u & 3) << (k * 8 + qt * 2))
+          hpack = hpack | (((u >> 2) & 1) << (k * 8 + q))
+          k = k + 1
+        end
+        j13_lo2_pack[cg] = lpack
+        q = q + 1
+      end
+      j13_wr_u32_dst(dst_off + 1024 + ((g64 * 2 + hh) * 16 + r) * 4, hpack)
+      hh = hh + 1
+    end
+    cg = 0
+    while cg < 4
+      j13_wr_u32_dst(dst_off + ((g64 * 4 + cg) * 16 + r) * 4, j13_lo2_pack[cg])
+      cg = cg + 1
+    end
+    g64 = g64 + 1
+  end
+  return 0
+end
+
+fn j13_enc_row_4q64_or_4b64(dst_off, r, use_v12_cd, use_lm)
+  g64 = 0
+  while g64 < 4
+    w_off = g64 * 64
+    dh = 0
+    if use_lm != 0
+      dh = j13_encode_lm_group(w_off, 1)
+    elif use_v12_cd != 0
+      dh = j13_encode_linear_group_cd(w_off, 64, -8, 7, 7.5)
+    else
+      dh = j13_encode_linear_group_v11(w_off, 64, -8, 7, 7.5)
+    end
+    j13_wr_u16_dst(dst_off + 2048 + (g64 * 16 + r) * 2, dh)
+    p = 0
+    while p < 8
+      pk_w = 0
+      h = 0
+      while h < 2
+        k = 0
+        while k < 4
+          u = j13_q_best[p * 8 + h * 4 + k]
+          if use_lm == 0
+            u = u + 8
+          end
+          u = u & 15
+          pk_w = pk_w | (u << (k * 8 + h * 4))
+          k = k + 1
+        end
+        h = h + 1
+      end
+      j13_wr_u32_dst(dst_off + ((g64 * 8 + p) * 16 + r) * 4, pk_w)
+      p = p + 1
+    end
+    g64 = g64 + 1
+  end
+  return 0
+end
+
+fn j13_enc_row_5b32(dst_off, r, use_v12_cd)
+  dh = 0
+  if use_v12_cd != 0
+    dh = j13_encode_linear_group_cd(0, 256, -16, 15, 15.5)
+  else
+    dh = j13_encode_linear_group_v11(0, 256, -16, 15, 15.5)
+  end
+  j13_wr_u16_dst(dst_off + 2560 + r * 2, dh)
+  g64 = 0
+  while g64 < 4
+    p = 0
+    while p < 8
+      j13_qs_pack[p] = 0
+      p = p + 1
+    end
+    hh = 0
+    while hh < 2
+      hpack = 0
+      q = 0
+      while q < 8
+        p = hh * 4 + (q >> 1)
+        h = q & 1
+        lpack = j13_qs_pack[p]
+        k = 0
+        while k < 4
+          u = (j13_q_best[g64 * 64 + hh * 32 + q * 4 + k] + 16) & 31
+          lpack = lpack | ((u & 15) << (k * 8 + h * 4))
+          hpack = hpack | (((u >> 4) & 1) << (k * 8 + q))
+          k = k + 1
+        end
+        j13_qs_pack[p] = lpack
+        q = q + 1
+      end
+      j13_wr_u32_dst(dst_off + 2048 + ((g64 * 2 + hh) * 16 + r) * 4, hpack)
+      hh = hh + 1
+    end
+    p = 0
+    while p < 8
+      j13_wr_u32_dst(dst_off + ((g64 * 8 + p) * 16 + r) * 4, j13_qs_pack[p])
+      p = p + 1
+    end
+    g64 = g64 + 1
+  end
+  return 0
+end
+
+fn j13_enc_row_6bf(dst_off, r, use_v12_cd)
+  dh = 0
+  if use_v12_cd != 0
+    dh = j13_encode_linear_group_cd(0, 256, -32, 31, 31.5)
+  else
+    dh = j13_encode_linear_group_v11(0, 256, -32, 31, 31.5)
+  end
+  j13_wr_u16_dst(dst_off + 3072 + r * 2, dh)
+  g64 = 0
+  while g64 < 4
+    p = 0
+    while p < 8
+      j13_qs_pack[p] = 0
+      p = p + 1
+    end
+    cg = 0
+    while cg < 4
+      hpack = 0
+      q = 0
+      while q < 4
+        p = cg * 2 + (q >> 1)
+        h = q & 1
+        lpack = j13_qs_pack[p]
+        k = 0
+        while k < 4
+          u = (j13_q_best[g64 * 64 + cg * 16 + q * 4 + k] + 32) & 63
+          lpack = lpack | ((u & 15) << (k * 8 + h * 4))
+          hpack = hpack | (((u >> 4) & 3) << (k * 8 + q * 2))
+          k = k + 1
+        end
+        j13_qs_pack[p] = lpack
+        q = q + 1
+      end
+      j13_wr_u32_dst(dst_off + 2048 + ((g64 * 4 + cg) * 16 + r) * 4, hpack)
+      cg = cg + 1
+    end
+    p = 0
+    while p < 8
+      j13_wr_u32_dst(dst_off + ((g64 * 8 + p) * 16 + r) * 4, j13_qs_pack[p])
+      p = p + 1
+    end
+    g64 = g64 + 1
+  end
+  return 0
+end
+
+fn j13_enc_row_2q(dst_off, r, use_v12_cd)
+  tiny = j13_f32(bits_f64(0x3D719799812DEA11))
+  t0 = j13_2q_thr[0]
+  t1 = j13_2q_thr[1]
+  t2 = j13_2q_thr[2]
+  g64 = 0
+  while g64 < 4
+    w_off = g64 * 64
+    best_dh = 0
+    if use_v12_cd != 0
+      j13_stats_tw(w_off, 64)
+      amax = j13_sc_buf[0]
+      rms = j13_sc_buf[1]
+      if rms < tiny
+        if amax < tiny
+          k = 0
+          while k < 64
+            j13_q_best[k] = 0
+            k = k + 1
+          end
+          best_dh = j13_f32_to_f16(tiny)
+        else
+          # Fall through to CD search
+          best_dh = 0
+        end
+      end
+      if best_dh == 0
+        nc = 3
+        if amax > 3.2 * (rms + tiny)
+          nc = 5
+        end
+        d_init = rms
+        if d_init < tiny
+          d_init = tiny
+        end
+        best_dh = j13_f32_to_f16(d_init)
+        best_err = bits_f64(0x46293E5939A08CEA)
+        k = 0
+        while k < 64
+          j13_q_best[k] = 1
+          k = k + 1
+        end
+        ci = 0
+        while ci < nc
+          rm = 0.0
+          if nc == 5
+            rm = j13_rmults_ht[ci]
+          else
+            rm = j13_rmults_nm[ci]
+          end
+          d0 = j13_f32(rms * rm)
+          if d0 < tiny
+            d0 = tiny
+          end
+          inv0 = 1.0 / d0
+          num = 0.0
+          den = 0.0
+          k = 0
+          while k < 64
+            v = j13_tw[w_off + k] * inv0
+            idx = 3
+            if v < t0
+              idx = 0
+            elif v < t1
+              idx = 1
+            elif v < t2
+              idx = 2
+            end
+            l = j13_2q_lv[idx]
+            num = num + j13_tw[w_off + k] * l
+            den = den + l * l
+            k = k + 1
+          end
+          d_opt = d0
+          if den > bits_f64(0x3BC79CA10C924223)
+            d_opt = j13_f32(num / den)
+          end
+          if d_opt < tiny
+            d_opt = tiny
+          end
+          dh = j13_f32_to_f16(d_opt)
+          dq = jq_f16_lut[dh]
+          invq = 0.0
+          if dq > bits_f64(0x39B4484BFEEBC2A0)
+            invq = 1.0 / dq
+          end
+          err = 0.0
+          k = 0
+          while k < 64
+            wv = j13_tw[w_off + k]
+            v = wv * invq
+            idx = 3
+            if v < t0
+              idx = 0
+            elif v < t1
+              idx = 1
+            elif v < t2
+              idx = 2
+            end
+            j13_q_tmp[k] = idx
+            df = wv - dq * j13_2q_lv[idx]
+            err = err + df * df
+            k = k + 1
+          end
+          if err < best_err
+            best_err = err
+            best_dh = dh
+            k = 0
+            while k < 64
+              j13_q_best[k] = j13_q_tmp[k]
+              k = k + 1
+            end
+          end
+          ci = ci + 1
+        end
+      end
+    else
+      j13_stats_tw(w_off, 64)
+      amax = j13_sc_buf[0]
+      d_est = tiny
+      if amax > tiny
+        d_est = j13_f32(amax / 1.513)
+      end
+      best_dh = j13_f32_to_f16(d_est)
+      dq = jq_f16_lut[best_dh]
+      inv_d = 0.0
+      if dq > bits_f64(0x39B4484BFEEBC2A0)
+        inv_d = 1.0 / dq
+      end
+      k = 0
+      while k < 64
+        v = j13_tw[w_off + k] * inv_d
+        idx = 3
+        if v < t0
+          idx = 0
+        elif v < t1
+          idx = 1
+        elif v < t2
+          idx = 2
+        end
+        j13_q_best[k] = idx
+        k = k + 1
+      end
+    end
+    j13_wr_u16_dst(dst_off + 1024 + (g64 * 16 + r) * 2, best_dh)
+    cg = 0
+    while cg < 4
+      pk_w = 0
+      q = 0
+      while q < 4
+        k = 0
+        while k < 4
+          pk_w = pk_w | (j13_q_best[cg * 16 + q * 4 + k] << (k * 8 + q * 2))
+          k = k + 1
+        end
+        q = q + 1
+      end
+      j13_wr_u32_dst(dst_off + ((g64 * 4 + cg) * 16 + r) * 4, pk_w)
+      cg = cg + 1
+    end
+    g64 = g64 + 1
+  end
+  return 0
+end
+
+# Assigns j13_tw[0..255] against folded 2D-16 or 2D-32 codebook.
+# Returns num in j13_sc_buf[0], den in j13_sc_buf[1], err in j13_sc_buf[2].
+fn j13_assign_2d16_fast(d, want_c)
+  num = 0.0
+  den = 0.0
+  err = 0.0
+  p = 0
+  while p < 128
+    w0 = j13_tw[p * 2]
+    w1 = j13_tw[p * 2 + 1]
+    best = 0
+    bsc = 0.0 - bits_f64(0x46293E5939A08CEA)
+    k = 0
+    while k < 16
+      sc = 2.0 * (w0 * j13_v16_c0[k] + w1 * j13_v16_c1[k]) - d * j13_v16_r2[k]
+      if sc > bsc
+        bsc = sc
+        best = k
+      end
+      k = k + 1
+    end
+    cc0 = j13_v16_c0[best]
+    cc1 = j13_v16_c1[best]
+    if want_c != 0
+      j13_q_tmp[p] = best
+      de = w0 - d * cc0
+      do_ = w1 - d * cc1
+      err = err + de * de + do_ * do_
+    else
+      num = num + w0 * cc0 + w1 * cc1
+      den = den + j13_v16_r2[best]
+    end
+    p = p + 1
+  end
+  j13_sc_buf[0] = num
+  j13_sc_buf[1] = den
+  j13_sc_buf[2] = err
+  return 0
+end
+
+fn j13_assign_2d32_fast(d, want_c)
+  num = 0.0
+  den = 0.0
+  err = 0.0
+  p = 0
+  while p < 128
+    w0 = j13_tw[p * 2]
+    w1 = j13_tw[p * 2 + 1]
+    best_b = 0
+    best_neg = 0
+    best_sc = 0.0 - bits_f64(0x46293E5939A08CEA)
+    b = 0
+    while b < 16
+      dot = w0 * j13_v32_c0[b] + w1 * j13_v32_c1[b]
+      neg = 0
+      ad = dot
+      if dot < 0.0
+        neg = 1
+        ad = 0.0 - dot
+      end
+      sc = 2.0 * ad - d * j13_v32_r2[b]
+      if sc > best_sc
+        best_sc = sc
+        best_b = b
+        best_neg = neg
+      end
+      b = b + 1
+    end
+    sgn = 1.0
+    if best_neg != 0
+      sgn = 0.0 - 1.0
+    end
+    cc0 = j13_v32_c0[best_b] * sgn
+    cc1 = j13_v32_c1[best_b] * sgn
+    if want_c != 0
+      j13_q_tmp[p] = best_b | (best_neg << 4)
+      de = w0 - d * cc0
+      do_ = w1 - d * cc1
+      err = err + de * de + do_ * do_
+    else
+      num = num + w0 * cc0 + w1 * cc1
+      den = den + j13_v32_r2[best_b]
+    end
+    p = p + 1
+  end
+  j13_sc_buf[0] = num
+  j13_sc_buf[1] = den
+  j13_sc_buf[2] = err
+  return 0
+end
+
+fn j13_enc_row_2d16(dst_off, r, use_v12_cd)
+  tiny = j13_f32(bits_f64(0x3D719799812DEA11))
+  j13_stats_tw(0, 256)
+  amax = j13_sc_buf[0]
+  rms = j13_sc_buf[1]
+  if amax < tiny
+    j13_wr_u16_dst(dst_off + 1024 + r * 2, j13_f32_to_f16(tiny))
+    cg = 0
+    while cg < 16
+      j13_wr_u32_dst(dst_off + (cg * 16 + r) * 4, 0)
+      cg = cg + 1
+    end
+    return 0
+  end
+  best_dh = 0
+  if use_v12_cd != 0
+    nc = 3
+    if amax > 3.2 * (rms + tiny)
+      nc = 4
+    end
+    j13_cands[0] = j13_f32(amax / 1.90)
+    j13_cands[1] = j13_f32(rms * 1.15)
+    j13_cands[2] = j13_f32(rms * 0.90)
+    j13_cands[3] = j13_f32(rms * 1.45)
+    best_dh = j13_f32_to_f16(j13_cands[0])
+    best_err = bits_f64(0x46293E5939A08CEA)
+    p = 0
+    while p < 128
+      j13_q_best[p] = 0
+      p = p + 1
+    end
+    ci = 0
+    while ci < nc
+      d0 = j13_cands[ci]
+      if d0 < tiny
+        d0 = tiny
+      end
+      j13_assign_2d16_fast(d0, 0)
+      num = j13_sc_buf[0]
+      den = j13_sc_buf[1]
+      d_opt = d0
+      if den > bits_f64(0x3BC79CA10C924223)
+        d_opt = j13_f32(num / den)
+      end
+      if d_opt < tiny
+        d_opt = tiny
+      end
+      dh = j13_f32_to_f16(d_opt)
+      dq = jq_f16_lut[dh]
+      j13_assign_2d16_fast(dq, 1)
+      err = j13_sc_buf[2]
+      if err < best_err
+        best_err = err
+        best_dh = dh
+        p = 0
+        while p < 128
+          j13_q_best[p] = j13_q_tmp[p]
+          p = p + 1
+        end
+      end
+      ci = ci + 1
+    end
+  else
+    d_est = j13_f32(amax / 1.85)
+    best_dh = j13_f32_to_f16(d_est)
+    dq = jq_f16_lut[best_dh]
+    j13_assign_2d16_fast(dq, 1)
+    p = 0
+    while p < 128
+      j13_q_best[p] = j13_q_tmp[p]
+      p = p + 1
+    end
+  end
+  j13_wr_u16_dst(dst_off + 1024 + r * 2, best_dh)
+  cg = 0
+  while cg < 16
+    pk_w = 0
+    m = 0
+    while m < 4
+      h = 0
+      while h < 2
+        pk_w = pk_w | ((j13_q_best[cg * 8 + m * 2 + h] & 15) << (m * 8 + h * 4))
+        h = h + 1
+      end
+      m = m + 1
+    end
+    j13_wr_u32_dst(dst_off + (cg * 16 + r) * 4, pk_w)
+    cg = cg + 1
+  end
+  return 0
+end
+
+fn j13_enc_row_2d32(dst_off, r, use_v12_cd)
+  tiny = j13_f32(bits_f64(0x3D719799812DEA11))
+  j13_stats_tw(0, 256)
+  amax = j13_sc_buf[0]
+  rms = j13_sc_buf[1]
+  if amax < tiny
+    j13_wr_u16_dst(dst_off + 1280 + r * 2, j13_f32_to_f16(tiny))
+    cg = 0
+    while cg < 16
+      j13_wr_u32_dst(dst_off + (cg * 16 + r) * 4, 0)
+      mm_u8_write(jq_dst_mm, dst_off + 1024 + cg * 16 + r, 0)
+      cg = cg + 1
+    end
+    return 0
+  end
+  best_dh = 0
+  if use_v12_cd != 0
+    nc = 3
+    if amax > 3.2 * (rms + tiny)
+      nc = 4
+    end
+    j13_cands[0] = j13_f32(amax / 2.25)
+    j13_cands[1] = j13_f32(rms * 1.15)
+    j13_cands[2] = j13_f32(rms * 0.90)
+    j13_cands[3] = j13_f32(rms * 1.45)
+    best_dh = j13_f32_to_f16(j13_cands[0])
+    best_err = bits_f64(0x46293E5939A08CEA)
+    p = 0
+    while p < 128
+      j13_q_best[p] = 0
+      p = p + 1
+    end
+    ci = 0
+    while ci < nc
+      d0 = j13_cands[ci]
+      if d0 < tiny
+        d0 = tiny
+      end
+      j13_assign_2d32_fast(d0, 0)
+      num = j13_sc_buf[0]
+      den = j13_sc_buf[1]
+      d_opt = d0
+      if den > bits_f64(0x3BC79CA10C924223)
+        d_opt = j13_f32(num / den)
+      end
+      if d_opt < tiny
+        d_opt = tiny
+      end
+      dh = j13_f32_to_f16(d_opt)
+      dq = jq_f16_lut[dh]
+      j13_assign_2d32_fast(dq, 1)
+      err = j13_sc_buf[2]
+      if err < best_err
+        best_err = err
+        best_dh = dh
+        p = 0
+        while p < 128
+          j13_q_best[p] = j13_q_tmp[p]
+          p = p + 1
+        end
+      end
+      ci = ci + 1
+    end
+  else
+    d_est = j13_f32(amax / 2.20)
+    best_dh = j13_f32_to_f16(d_est)
+    dq = jq_f16_lut[best_dh]
+    j13_assign_2d32_fast(dq, 1)
+    p = 0
+    while p < 128
+      j13_q_best[p] = j13_q_tmp[p]
+      p = p + 1
+    end
+  end
+  j13_wr_u16_dst(dst_off + 1280 + r * 2, best_dh)
+  cg = 0
+  while cg < 16
+    pk_w = 0
+    sbyte = 0
+    m = 0
+    while m < 4
+      h = 0
+      while h < 2
+        c = j13_q_best[cg * 8 + m * 2 + h]
+        pk_w = pk_w | ((c & 15) << (m * 8 + h * 4))
+        if c >= 16
+          sbyte = sbyte | (1 << (h * 4 + m))
+        end
+        h = h + 1
+      end
+      m = m + 1
+    end
+    j13_wr_u32_dst(dst_off + (cg * 16 + r) * 4, pk_w)
+    mm_u8_write(jq_dst_mm, dst_off + 1024 + cg * 16 + r, sbyte)
+    cg = cg + 1
+  end
+  return 0
+end
+
+# ---------- Encodes a full 16-row group stored in j13_wrot_mm into jq_dst_mm ----------
+
+fn j13_encode_row_group(rlim, cols_pad, flags, use_v12_cd, use_lm)
+  n_tpg = cols_pad >> 8
+  tsz = j13_tile_bytes(flags)
+  j13_zero_dst(0, n_tpg * tsz)
+  cd_or_13 = use_v12_cd
+  if (flags & 2147483648) != 0
+    cd_or_13 = 1
+  end
+  tp = 0
+  while tp < n_tpg
+    dst_off = tp * tsz
+    r = 0
+    while r < rlim
+      j13_load_tile_row(r, tp, cols_pad)
+      if use_lm != 0
+        if (flags & 2147483648) != 0
+          j13_enc_row_3q64_or_3b64(dst_off, r, 1)
+        elif (flags & 67108864) != 0
+          j13_enc_row_4q64_or_4b64(dst_off, r, 1, 1)
+        end
+      elif (flags & 2147483648) != 0
+        j13_enc_row_3q64_or_3b64(dst_off, r, 0)
+      elif (flags & 8388608) != 0
+        j13_enc_row_2q(dst_off, r, cd_or_13)
+      elif (flags & 16777216) != 0
+        j13_enc_row_2d16(dst_off, r, cd_or_13)
+      elif (flags & 33554432) != 0
+        j13_enc_row_2d32(dst_off, r, cd_or_13)
+      elif (flags & 67108864) != 0
+        j13_enc_row_4q64_or_4b64(dst_off, r, cd_or_13, 0)
+      elif (flags & 134217728) != 0
+        j13_enc_row_5b32(dst_off, r, cd_or_13)
+      elif (flags & 268435456) != 0
+        j13_enc_row_6bf(dst_off, r, cd_or_13)
+      end
+      r = r + 1
+    end
+    tp = tp + 1
+  end
+  return 0
+end
+
+# ---------- Tile Dequantizers from jq_dst_mm[tile_off..] into j13_rec[0..255] ----------
+
+fn j13_dequant_tile_row(tile_off, r, flags, use_lm)
+  if (flags & 2147483648) != 0
+    g64 = 0
+    while g64 < 4
+      d = jq_f16_lut[j13_rd_u16_dst(tile_off + 1536 + (g64 * 16 + r) * 2)]
+      sc = d
+      if use_lm != 0
+        sc = j13_f32(d * j13_f32(0.016992721))
+      end
+      hh = 0
+      while hh < 2
+        hp = j13_rd_u32_dst(tile_off + 1024 + ((g64 * 2 + hh) * 16 + r) * 4)
+        q = 0
+        while q < 8
+          cg = hh * 2 + (q >> 2)
+          qt = q & 3
+          lp = j13_rd_u32_dst(tile_off + ((g64 * 4 + cg) * 16 + r) * 4) >> (qt * 2)
+          hb = hp >> q
+          k = 0
+          while k < 4
+            idx = ((lp >> (k * 8)) & 3) | (((hb >> (k * 8)) & 1) << 2)
+            w = 0.0
+            if use_lm != 0
+              w = float(j13_3q_s8[idx]) * sc
+            else
+              w = float(idx - 4) * sc
+            end
+            j13_rec[g64 * 64 + hh * 32 + q * 4 + k] = w
+            k = k + 1
+          end
+          q = q + 1
+        end
+        hh = hh + 1
+      end
+      g64 = g64 + 1
+    end
+    return 0
+  elif (flags & 8388608) != 0
+    inv2q = j13_f32(0.011913386)
+    g64 = 0
+    while g64 < 4
+      sc = j13_f32(jq_f16_lut[j13_rd_u16_dst(tile_off + 1024 + (g64 * 16 + r) * 2)] * inv2q)
+      cg = 0
+      while cg < 4
+        p = j13_rd_u32_dst(tile_off + ((g64 * 4 + cg) * 16 + r) * 4)
+        q = 0
+        while q < 4
+          b = (p >> (q * 2)) & 0x03030303
+          k = 0
+          while k < 4
+            j13_rec[g64 * 64 + cg * 16 + q * 4 + k] = float(j13_2q_s8[(b >> (k * 8)) & 3]) * sc
+            k = k + 1
+          end
+          q = q + 1
+        end
+        cg = cg + 1
+      end
+      g64 = g64 + 1
+    end
+    return 0
+  elif (flags & 16777216) != 0
+    inv16 = j13_f32(0.014936028)
+    sc = j13_f32(jq_f16_lut[j13_rd_u16_dst(tile_off + 1024 + r * 2)] * inv16)
+    cg = 0
+    while cg < 16
+      p = j13_rd_u32_dst(tile_off + (cg * 16 + r) * 4)
+      m = 0
+      while m < 4
+        h = 0
+        while h < 2
+          idx = (p >> (m * 8 + h * 4)) & 15
+          c = cg * 16 + (m * 2 + h) * 2
+          j13_rec[c] = float(j13_v16_ev_s8[idx]) * sc
+          j13_rec[c + 1] = float(j13_v16_od_s8[idx]) * sc
+          h = h + 1
+        end
+        m = m + 1
+      end
+      cg = cg + 1
+    end
+    return 0
+  elif (flags & 33554432) != 0
+    inv32 = j13_f32(0.018292352)
+    sc = j13_f32(jq_f16_lut[j13_rd_u16_dst(tile_off + 1280 + r * 2)] * inv32)
+    cg = 0
+    while cg < 16
+      p = j13_rd_u32_dst(tile_off + (cg * 16 + r) * 4)
+      sbyte = mm_u8_read(jq_dst_mm, tile_off + 1024 + cg * 16 + r)
+      m = 0
+      while m < 4
+        h = 0
+        while h < 2
+          idx = (p >> (m * 8 + h * 4)) & 15
+          sgn = sc
+          if (sbyte & (1 << (h * 4 + m))) != 0
+            sgn = 0.0 - sc
+          end
+          c = cg * 16 + (m * 2 + h) * 2
+          j13_rec[c] = float(j13_v32_ev_s8[idx]) * sgn
+          j13_rec[c + 1] = float(j13_v32_od_s8[idx]) * sgn
+          h = h + 1
+        end
+        m = m + 1
+      end
+      cg = cg + 1
+    end
+    return 0
+  elif (flags & 67108864) != 0
+    inv4q = j13_f32(0.021724321)
+    g64 = 0
+    while g64 < 4
+      d = jq_f16_lut[j13_rd_u16_dst(tile_off + 2048 + (g64 * 16 + r) * 2)]
+      sc = d
+      if use_lm != 0
+        sc = j13_f32(d * inv4q)
+      end
+      p = 0
+      while p < 8
+        pk = j13_rd_u32_dst(tile_off + ((g64 * 8 + p) * 16 + r) * 4)
+        h = 0
+        while h < 2
+          k = 0
+          while k < 4
+            idx = (pk >> (k * 8 + h * 4)) & 15
+            w = 0.0
+            if use_lm != 0
+              w = float(j13_4q_s8[idx]) * sc
+            else
+              w = float(idx - 8) * sc
+            end
+            j13_rec[g64 * 64 + p * 8 + h * 4 + k] = w
+            k = k + 1
+          end
+          h = h + 1
+        end
+        p = p + 1
+      end
+      g64 = g64 + 1
+    end
+    return 0
+  elif (flags & 134217728) != 0
+    sc = jq_f16_lut[j13_rd_u16_dst(tile_off + 2560 + r * 2)]
+    g64 = 0
+    while g64 < 4
+      hh = 0
+      while hh < 2
+        hp = j13_rd_u32_dst(tile_off + 2048 + ((g64 * 2 + hh) * 16 + r) * 4)
+        q = 0
+        while q < 8
+          p = hh * 4 + (q >> 1)
+          h = q & 1
+          lp = j13_rd_u32_dst(tile_off + ((g64 * 8 + p) * 16 + r) * 4) >> (h * 4)
+          hb = hp >> q
+          k = 0
+          while k < 4
+            w = ((lp >> (k * 8)) & 15) | (((hb >> (k * 8)) & 1) << 4)
+            j13_rec[g64 * 64 + hh * 32 + q * 4 + k] = float(w - 16) * sc
+            k = k + 1
+          end
+          q = q + 1
+        end
+        hh = hh + 1
+      end
+      g64 = g64 + 1
+    end
+    return 0
+  elif (flags & 268435456) != 0
+    sc = jq_f16_lut[j13_rd_u16_dst(tile_off + 3072 + r * 2)]
+    g64 = 0
+    while g64 < 4
+      cg = 0
+      while cg < 4
+        hp = j13_rd_u32_dst(tile_off + 2048 + ((g64 * 4 + cg) * 16 + r) * 4)
+        q = 0
+        while q < 4
+          p = cg * 2 + (q >> 1)
+          h = q & 1
+          lp = j13_rd_u32_dst(tile_off + ((g64 * 8 + p) * 16 + r) * 4) >> (h * 4)
+          hb = hp >> (q * 2)
+          k = 0
+          while k < 4
+            w = ((lp >> (k * 8)) & 15) | (((hb >> (k * 8)) & 3) << 4)
+            j13_rec[g64 * 64 + cg * 16 + q * 4 + k] = float(w - 32) * sc
+            k = k + 1
+          end
+          q = q + 1
+        end
+        cg = cg + 1
+      end
+      g64 = g64 + 1
+    end
+    return 0
+  end
+  return 0
+end

@@ -1,0 +1,224 @@
+# selfhost/jquant/selftest_v13.jy — Pure-Jytron JTQ v10/v11/v12/v13 R16C4 Selftest
+# =================================================================================
+# Verifies:
+#   1. XorRHT-1.5p orthogonal forward+inverse exact roundtrip (< 1e-5 error on 512 cols)
+#   2. R16C4 tile sizes, LM pad0=0x56313301 detection, and f32_to_f16 parity
+#   3. Encode + dequant + inverse XorRHT-1.5p SQNR across all 9 V11/V12/V13 codecs:
+#      2D16, 2Q, 2D32, 3B64, 3Q64, 4B64, 4Q64, 5B32, 6BF
+
+include "vq2d.jy"
+include "jquant_v13.jy"
+
+array st13_wref_mm[4]
+
+fn st13_run_codec(rows, cols_pad, flags, use_cd, use_lm, min_sqnr, tag)
+  n_rg = (rows + 15) >> 4
+  tsz = j13_tile_bytes(flags)
+  n_tpg = cols_pad >> 8
+  rg = 0
+  while rg < n_rg
+    r0 = rg * 16
+    rlim = rows - r0
+    if rlim > 16
+      rlim = 16
+    end
+    lr = 0
+    while lr < rlim
+      c = 0
+      while c < cols_pad
+        mm_f32_write(jq_w_mm, c, mm_f32_read(st13_wref_mm, (r0 + lr) * cols_pad + c))
+        c = c + 1
+      end
+      j13_xorrht_fwd_from_w(lr, cols_pad, cols_pad, 1)
+      lr = lr + 1
+    end
+    while lr < 16
+      b = lr * cols_pad
+      c = 0
+      while c < cols_pad
+        mm_f32_write(j13_wrot_mm, b + c, 0.0)
+        c = c + 1
+      end
+      lr = lr + 1
+    end
+    j13_encode_row_group(rlim, cols_pad, flags, use_cd, use_lm)
+
+    # Dequant + inverse XorRHT-1.5p and accumulate SQNR into jq_rec_mm
+    lr = 0
+    while lr < rlim
+      tp = 0
+      while tp < n_tpg
+        j13_dequant_tile_row(tp * tsz, lr, flags, use_lm)
+        c = 0
+        while c < 256
+          j13_row_tmp[(tp << 8) + c] = j13_rec[c]
+          c = c + 1
+        end
+        tp = tp + 1
+      end
+      j13_xorrht_inv_row_tmp(cols_pad)
+      c = 0
+      while c < cols_pad
+        mm_f32_write(jq_rec_mm, (r0 + lr) * cols_pad + c, j13_row_tmp[c])
+        c = c + 1
+      end
+      lr = lr + 1
+    end
+    rg = rg + 1
+  end
+
+  sig = 0.0
+  err = 0.0
+  i = 0
+  lim = rows * cols_pad
+  while i < lim
+    wv = mm_f32_read(st13_wref_mm, i)
+    rv = mm_f32_read(jq_rec_mm, i)
+    df = wv - rv
+    sig = sig + wv * wv
+    err = err + df * df
+    i = i + 1
+  end
+  sqnr = 10.0 * jq_log10(sig / (err + bits_f64(0x3AF79540E6AA3F8A)))
+  print(tag)
+  print(sqnr)
+  if sqnr < min_sqnr
+    print("FAIL CODEC SQNR")
+    return 1
+  end
+  return 0
+end
+
+fn st13_main()
+  j13_init_tables()
+  fails = 0
+
+  # 1. Tile byte sizes and pad0 LM detection
+  if j13_tile_bytes(16777216 | 536870912) != 1056
+    print("FAIL tile 2D16")
+    fails = fails + 1
+  end
+  if j13_tile_bytes(8388608 | 536870912) != 1152
+    print("FAIL tile 2Q")
+    fails = fails + 1
+  end
+  if j13_tile_bytes(33554432 | 536870912) != 1312
+    print("FAIL tile 2D32")
+    fails = fails + 1
+  end
+  if j13_tile_bytes(2147483648 | 536870912) != 1664
+    print("FAIL tile 3Q64")
+    fails = fails + 1
+  end
+  if j13_tile_bytes(67108864 | 536870912) != 2176
+    print("FAIL tile 4Q64")
+    fails = fails + 1
+  end
+  if j13_tile_bytes(134217728 | 536870912) != 2592
+    print("FAIL tile 5B32")
+    fails = fails + 1
+  end
+  if j13_tile_bytes(268435456 | 536870912) != 3104
+    print("FAIL tile 6BF")
+    fails = fails + 1
+  end
+  if j13_is_lm(2147483648 | 536870912, 0x56313301) != 1
+    print("FAIL is_lm 3Q64")
+    fails = fails + 1
+  end
+  if j13_is_lm(2147483648 | 536870912, 0) != 0
+    print("FAIL is_lm v12")
+    fails = fails + 1
+  end
+  if j13_f32_to_f16(1.5) != 0x3E00
+    print("FAIL f32_to_f16")
+    fails = fails + 1
+  end
+
+  # 2. XorRHT-1.5p orthogonality roundtrip (512 cols)
+  rows = 32
+  cols_pad = 512
+  mm_alloc_rw(jq_w_mm, cols_pad * 4)
+  mm_alloc_rw(j13_wrot_mm, 16 * cols_pad * 4)
+  mm_alloc_rw(jq_dst_mm, (cols_pad >> 8) * 3104 + 64)
+  mm_alloc_rw(jq_rec_mm, rows * cols_pad * 4)
+  mm_alloc_rw(st13_wref_mm, rows * cols_pad * 4)
+
+  # Deterministic Gaussian-like mixture + outlier spikes
+  r = 0
+  while r < rows
+    c = 0
+    while c < cols_pad
+      h1 = float(((r * 41 + c * 29 + 13) % 97) - 48) / 48.0
+      h2 = float(((r * 17 + c * 53 + 31) % 89) - 44) / 44.0
+      v = (h1 + h2) * 0.25
+      if r == 5
+        if c == 19
+          v = 3.8
+        end
+      end
+      if r == 21
+        if c == 411
+          v = 0.0 - 4.1
+        end
+      end
+      mm_f32_write(st13_wref_mm, r * cols_pad + c, v)
+      c = c + 1
+    end
+    r = r + 1
+  end
+
+  c = 0
+  while c < cols_pad
+    mm_f32_write(jq_w_mm, c, mm_f32_read(st13_wref_mm, c))
+    c = c + 1
+  end
+  j13_xorrht_fwd_from_w(0, cols_pad, cols_pad, 1)
+  c = 0
+  while c < cols_pad
+    j13_row_tmp[c] = mm_f32_read(j13_wrot_mm, c)
+    c = c + 1
+  end
+  j13_xorrht_inv_row_tmp(cols_pad)
+  max_err = 0.0
+  c = 0
+  while c < cols_pad
+    df = jq_fabs(j13_row_tmp[c] - mm_f32_read(jq_w_mm, c))
+    if df > max_err
+      max_err = df
+    end
+    c = c + 1
+  end
+  if max_err > 0.0001
+    print("FAIL xorrht roundtrip")
+    print(max_err)
+    fails = fails + 1
+  end
+
+  # 3. Codec SQNR checks (R16C4 | XRHT = 536870912 | 4194304 = 541065216)
+  base_f = 541065216
+  fails = fails + st13_run_codec(rows, cols_pad, base_f | 16777216, 1, 0, 7.0, 2016)
+  fails = fails + st13_run_codec(rows, cols_pad, base_f | 8388608, 1, 0, 8.0, 2002)
+  fails = fails + st13_run_codec(rows, cols_pad, base_f | 33554432, 1, 0, 10.0, 2032)
+  fails = fails + st13_run_codec(rows, cols_pad, base_f | 2147483648, 1, 0, 12.0, 3064)
+  fails = fails + st13_run_codec(rows, cols_pad, base_f | 2147483648, 1, 1, 13.5, 3164)
+  fails = fails + st13_run_codec(rows, cols_pad, base_f | 67108864, 1, 0, 16.0, 4064)
+  fails = fails + st13_run_codec(rows, cols_pad, base_f | 67108864, 1, 1, 18.0, 4164)
+  fails = fails + st13_run_codec(rows, cols_pad, base_f | 134217728, 1, 0, 21.0, 5032)
+  fails = fails + st13_run_codec(rows, cols_pad, base_f | 268435456, 1, 0, 27.0, 6000)
+
+  mm_free(jq_w_mm)
+  mm_free(j13_wrot_mm)
+  mm_free(jq_dst_mm)
+  mm_free(jq_rec_mm)
+  mm_free(st13_wref_mm)
+
+  if fails == 0
+    print("SELFTEST V13 ALL PASSED")
+    return 0
+  end
+  print("SELFTEST V13 FAILED")
+  return 1
+end
+
+st13_rc = st13_main()

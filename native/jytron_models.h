@@ -61,9 +61,9 @@ typedef struct {
 #define JM_TIER_KEEP_ORIG 4
 
 static const JyJtqTier JY_JTQ_TIERS[4] = {
-    {"JTQ2",  "JTQ2",  2.56, "max compression, JTQ v12 2D32 + R16C4 CD-3 (best for tight RAM)"},
-    {"JTQ4",  "JTQ4",  4.25, "balanced 4-bit, JTQ v12 4B64 + R16C4 CD-3 (recommended)"},
-    {"JTQ8",  "JTQ8",  6.06, "high precision, JTQ v12 6BF + R16C4 CD-3 (<0.5% loss)"},
+    {"JTQ2",  "JTQ2",  2.56, "max compression, JTQ v13 2D32 fast folded + R16C4 (best for tight RAM)"},
+    {"JTQ4",  "JTQ4",  4.25, "balanced 4-bit, JTQ v13 4Q64 Lloyd-Max + R16C4 (recommended)"},
+    {"JTQ8",  "JTQ8",  6.06, "high precision, JTQ v13 6BF + R16C4 (<0.5% loss)"},
     {"JTQ16", "JTQ16", 16.00, "FP16 full-range precision (router/head safe)"},
 };
 
@@ -78,18 +78,22 @@ static int jm_parse_jtq_tier(const char *s) {
         strcasecmp(s, "JTQ9-2D32") == 0 || strcasecmp(s, "JTQ10") == 0 ||
         strcasecmp(s, "JTQ10-2Q") == 0 || strcasecmp(s, "JTQ10-2D16") == 0 ||
         strcasecmp(s, "JTQ10-2D32") == 0 || strcasecmp(s, "JTQ11") == 0 ||
-        strcasecmp(s, "JTQ12") == 0 || strcmp(s, "2") == 0) return 0;
+        strcasecmp(s, "JTQ12") == 0 || strcasecmp(s, "JTQ12-2D32") == 0 ||
+        strcasecmp(s, "JTQ13") == 0 || strcasecmp(s, "JTQ13-2D32") == 0 ||
+        strcasecmp(s, "JTQ13-2D16") == 0 || strcasecmp(s, "JTQ13-2Q") == 0 ||
+        strcmp(s, "2") == 0) return 0;
     if (strcasecmp(s, "JTQ4") == 0 || strcasecmp(s, "JTQ4K") == 0 ||
         strcasecmp(s, "JTQ5") == 0 || strcasecmp(s, "JTQ9-4B64") == 0 ||
         strcasecmp(s, "JTQ9-5B32") == 0 || strcasecmp(s, "JTQ10-4B64") == 0 ||
         strcasecmp(s, "JTQ10-5B32") == 0 || strcasecmp(s, "JTQ11-4B64") == 0 ||
         strcasecmp(s, "JTQ12-3B64") == 0 || strcasecmp(s, "JTQ3-3B64") == 0 ||
         strcasecmp(s, "JTQ3B") == 0 || strcasecmp(s, "JTQ12-4B64") == 0 ||
-        strcmp(s, "4") == 0) return 1;
+        strcasecmp(s, "JTQ13-3Q64") == 0 || strcasecmp(s, "JTQ13-4Q64") == 0 ||
+        strcasecmp(s, "JTQ13-5B32") == 0 || strcmp(s, "4") == 0) return 1;
     if (strcasecmp(s, "JTQ8") == 0 || strcasecmp(s, "JTQ8K") == 0 ||
         strcasecmp(s, "JTQ9-6BF") == 0 || strcasecmp(s, "JTQ10-6BF") == 0 ||
         strcasecmp(s, "JTQ11-6BF") == 0 || strcasecmp(s, "JTQ12-6BF") == 0 ||
-        strcmp(s, "8") == 0) return 2;
+        strcasecmp(s, "JTQ13-6BF") == 0 || strcmp(s, "8") == 0) return 2;
     if (strcasecmp(s, "JTQ16") == 0 || strcmp(s, "16") == 0) return 3;
     return -1;
 }
@@ -406,7 +410,7 @@ static int jm_big_core_count(void) {
     if (n_total < 2 || fmax <= 0) return 0;
     int n_big = 0;
     for (int i = 0; i < 16; i++) {
-        if (freqs[i] > 0 && freqs[i] * 100L >= fmax * 75L) n_big++;
+        if (freqs[i] > 0 && freqs[i] * 100L >= fmax * 85L) n_big++;
     }
     return (n_big >= 1 && n_big < n_total) ? n_big : 0;
 #else
@@ -1873,7 +1877,7 @@ static int run_models_run_cli(const char *argv0, int argc, char **argv, bool for
     eav[n++] = (char *)"--kv-mode"; eav[n++] = (char *)use_kv;
     eav[n++] = (char *)"--cpu-mode"; eav[n++] = (char *)use_cpu;
     if (max_tok_opt) { eav[n++] = (char *)"--max-tokens"; eav[n++] = (char *)max_tok_opt; }
-    else if (!repl) { eav[n++] = (char *)"--max-tokens"; eav[n++] = (char *)"96"; }
+    else if (!repl) { eav[n++] = (char *)"--max-tokens"; eav[n++] = (char *)"256"; }
     if (temp_opt) { eav[n++] = (char *)"--temp"; eav[n++] = (char *)temp_opt; }
     if (topk_opt) { eav[n++] = (char *)"--top-k"; eav[n++] = (char *)topk_opt; }
     if (topp_opt) { eav[n++] = (char *)"--top-p"; eav[n++] = (char *)topp_opt; }

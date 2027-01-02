@@ -9,21 +9,29 @@
 pack8 jq_cli_arg[256]
 
 fn jqc_help()
-  print("jquant v2.4.0 (pure self-hosted Jytron JTQ2 v3 / VQ2D-K16)")
+  print("jquant v2.9.4 (pure self-hosted Jytron JTQ v13 R16C4 + VQ2D-K16)")
   print("Usage:")
   print("  jquant-cli --version")
   print("  jquant-cli --help")
   print("  jquant-cli presets")
-  print("  jquant-cli selftest   (run selfhost/jquant/selftest_vq2d.jy)")
+  print("  jquant-cli selftest   (run selfhost/jquant/selftest_v13.jy or selftest_vq2d.jy)")
   print("  gguf2jtq2             (run selfhost/jquant/gguf2jtq2.jy)")
   return 0
 end
 
 fn jqc_presets()
+  print("JTQ v13 / R16C4 + XorRHT-1.5p presets:")
+  print("  JTQ2-MIN / JTQ13-2D16 : 2.06 bpw R16C4 2D16 (1056 B/16x256 tile)")
+  print("  JTQ2-FAST / JTQ13-2Q  : 2.25 bpw R16C4 2Q Lloyd-Max (1152 B/tile)")
+  print("  JTQ2 / JTQ13-2D32     : 2.56 bpw R16C4 2D32 antipodal (1312 B/tile)")
+  print("  JTQ13-3Q64            : 3.25 bpw R16C4 3Q64 Lloyd-Max + pad0 tag (1664 B/tile)")
+  print("  JTQ4 / JTQ13-4Q64     : 4.25 bpw R16C4 4Q64 16-level Lloyd-Max (2176 B/tile)")
+  print("  JTQ5 / JTQ13-5B32     : 5.06 bpw R16C4 5B32 CD-3 (2592 B/tile)")
+  print("  JTQ8 / JTQ13-6BF      : 6.06 bpw R16C4 6BF CD-3 (3104 B/tile)")
+  print("  JTQ12-* / JTQ11-*     : explicit v12 CD-3 linear & v11 fast R16C4")
   print("JTQ2 v3 / VQ2D-K16 presets:")
-  print("  j2  : VQ2D-K16 sub32 (70 B/256, ~2.19 bpw, flags=8)")
-  print("  j2h : VQ2D-K16 sub16 (74 B/256, ~2.31 bpw, flags=40)")
-  print("  j2+ : VQ2D-K16 sub16 + sparse ESC FP16 (flags=56, 22/22 SHA-256 exact vs C)")
+  print("  j2 / j2h / j2+        : VQ2D-K16 sub32 / sub16 / sparse ESC FP16")
+  print("  JTQ2K / JTQ4K / JTQ8K : streaming v6 VQ2D / VQ4 / IQ8-tANS")
   return 0
 end
 
@@ -34,7 +42,7 @@ fn jqc_main()
   end
   al = argv(jq_cli_arg, 1)
   if str_eq(jq_cli_arg, 0, al, "--version") == 1
-    print("jquant v2.4.0 (pure Jytron JTQ2 v3)")
+    print("jquant v2.9.4 (pure Jytron JTQ v13 R16C4)")
     return 0
   elif str_eq(jq_cli_arg, 0, al, "--help") == 1
     return jqc_help()
@@ -43,7 +51,7 @@ fn jqc_main()
   elif str_eq(jq_cli_arg, 0, al, "presets") == 1
     return jqc_presets()
   elif str_eq(jq_cli_arg, 0, al, "selftest") == 1
-    print("Use selfhost/jquant/selftest_vq2d.jy (already verified: SELFTEST VQ2D ALL PASSED)")
+    print("Run selfhost/jquant/selftest_v13.jy and selfhost/jquant/selftest_vq2d.jy")
     return 0
   end
   return jqc_help()

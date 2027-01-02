@@ -12,6 +12,7 @@
 #include "jquant_v9_simd.h"
 #include "jquant_v10_simd.h"
 #include "jquant_v12.h"
+#include "jquant_v13.h"
 #include "jquant_jtq3_zidx4.h"
 #include <pthread.h>
 #include <time.h>
@@ -1460,6 +1461,122 @@ static int run_v12bench(void) {
     return fails ? 1 : 0;
 }
 
+static int run_v13bench(void) {
+    const uint32_t R = 512u, C = 1024u, nrg = (R + 15u) / 16u, nb = C / 256u;
+    float *W_nm = (float *)v8_xa(64, (size_t)R * C * 4u);
+    float *W_ht = (float *)v8_xa(64, (size_t)R * C * 4u);
+    float *x = (float *)v8_xa(64, (size_t)C * 4u);
+    float *xr = (float *)v8_xa(64, (size_t)C * 4u);
+    float *wrot = (float *)v8_xa(64, (size_t)R * C * 4u);
+    float *yref_n = (float *)v8_xa(64, (size_t)R * 4u);
+    float *yref_h = (float *)v8_xa(64, (size_t)R * 4u);
+    float *yport  = (float *)v8_xa(64, (size_t)R * 4u);
+    float *ysimd  = (float *)v8_xa(64, (size_t)R * 4u);
+    float *dimp = (float *)v8_xa(64, (size_t)C * 4u);
+    if (!W_nm || !W_ht || !x || !dimp || !xr || !wrot || !yref_n || !yref_h || !yport || !ysimd) return 1;
+    V11Act a11;
+    if (jtq_v11_act_alloc(&a11, C) != 0) return 1;
+
+    gen_qwen_like(W_nm, x, dimp, (int)R, (int)C, 0, 0);
+    gen_qwen_like(W_ht, x, dimp, (int)R, (int)C, 1, 1);
+    for (uint32_t i = 0; i < R * C; i += 257u) W_ht[i] *= 8.0f;
+    free(dimp);
+    for (uint32_t r = 0; r < R; r++) {
+        double sn = 0.0, sh = 0.0;
+        for (uint32_t c = 0; c < C; c++) {
+            sn += (double)W_nm[(size_t)r * C + c] * (double)x[c];
+            sh += (double)W_ht[(size_t)r * C + c] * (double)x[c];
+        }
+        yref_n[r] = (float)sn;
+        yref_h[r] = (float)sh;
+    }
+
+    struct { const char *name; uint32_t flags; int lm; int cmp_v12; } fmts[] = {
+        { "2D16", JTQ2_FLAG_V11_R16C4 | JTQ2_FLAG_V12_CD | JTQ2_FLAG_V10_XRHT | JTQ2_FLAG_V10_2D16, 0, 1 },
+        { "2D32", JTQ2_FLAG_V11_R16C4 | JTQ2_FLAG_V12_CD | JTQ2_FLAG_V10_XRHT | JTQ2_FLAG_V10_2D32, 0, 1 },
+        { "3Q64", JTQ2_FLAG_V11_R16C4 | JTQ2_FLAG_V12_CD | JTQ2_FLAG_V12_3B64 | JTQ2_FLAG_V10_XRHT, 1, 1 },
+        { "4Q64", JTQ2_FLAG_V11_R16C4 | JTQ2_FLAG_V12_CD | JTQ2_FLAG_V10_XRHT | JTQ2_FLAG_V10_4B64, 1, 1 },
+        { "5B32", JTQ2_FLAG_V11_R16C4 | JTQ2_FLAG_V12_CD | JTQ2_FLAG_V10_XRHT | JTQ2_FLAG_V10_5B32, 0, 0 },
+        { "6BF",  JTQ2_FLAG_V11_R16C4 | JTQ2_FLAG_V12_CD | JTQ2_FLAG_V10_XRHT | JTQ2_FLAG_V10_6BF,  0, 0 },
+    };
+    const int nf = (int)(sizeof(fmts) / sizeof(fmts[0]));
+    printf("=== JTQ v13 BENCH [%s] (512x1024, Lloyd-Max 3Q64/4Q64 + Fast Folded 2D vs v12, XorRHT-1.5p) ===\n",
+           jtq_v10_cpu_tier_name());
+    int fails = 0;
+    for (int fi = 0; fi < nf; fi++) {
+        uint32_t f = fmts[fi].flags;
+        uint32_t pad0 = fmts[fi].lm ? JTQ_V13_HDR_TAG : 0u;
+        size_t tsz = jtq_v11_tile_bytes(f);
+        size_t blb = (size_t)nrg * nb * tsz;
+        uint8_t *bn13 = (uint8_t *)v8_xa(64, blb);
+        uint8_t *bh13 = (uint8_t *)v8_xa(64, blb);
+        uint8_t *bh12 = (uint8_t *)v8_xa(64, blb);
+        if (!bn13 || !bh13 || !bh12) return 1;
+
+        for (uint32_t r = 0; r < R; r++) {
+            memcpy(wrot + (size_t)r * C, W_nm + (size_t)r * C, C * 4u);
+            jtq_v10_xorrht_fwd(wrot + (size_t)r * C, C);
+        }
+        for (uint32_t rg = 0; rg < nrg; rg++) {
+            const float *wr[16];
+            for (int i = 0; i < 16; i++) wr[i] = wrot + (size_t)(rg * 16u + (uint32_t)i) * C;
+            jtq_v13_encode_row_group(wr, C, f, fmts[fi].lm, bn13 + (size_t)rg * nb * tsz);
+        }
+
+        for (uint32_t r = 0; r < R; r++) {
+            memcpy(wrot + (size_t)r * C, W_ht + (size_t)r * C, C * 4u);
+            jtq_v10_xorrht_fwd(wrot + (size_t)r * C, C);
+        }
+        double t0 = now_s();
+        for (uint32_t rg = 0; rg < nrg; rg++) {
+            const float *wr[16];
+            for (int i = 0; i < 16; i++) wr[i] = wrot + (size_t)(rg * 16u + (uint32_t)i) * C;
+            jtq_v13_encode_row_group(wr, C, f, fmts[fi].lm, bh13 + (size_t)rg * nb * tsz);
+        }
+        double enc13_ms = (now_s() - t0) * 1000.0;
+
+        t0 = now_s();
+        for (uint32_t rg = 0; rg < nrg; rg++) {
+            const float *wr[16];
+            for (int i = 0; i < 16; i++) wr[i] = wrot + (size_t)(rg * 16u + (uint32_t)i) * C;
+            jtq_v12_encode_row_group(wr, C, f, bh12 + (size_t)rg * nb * tsz);
+        }
+        double enc12_ms = (now_s() - t0) * 1000.0;
+
+        jtq_v11_prepare_act(x, xr, C, C, f, &a11);
+        if (fmts[fi].lm && (f & JTQ2_FLAG_V12_3B64))      jtq_v13_3q64_range_portable((const V12_3B64_T *)bh13, &a11, 0, R, C, yport);
+        else if (fmts[fi].lm && (f & JTQ2_FLAG_V10_4B64)) jtq_v13_4q64_range_portable((const V11_4B64_T *)bh13, &a11, 0, R, C, yport);
+        else if (f & JTQ2_FLAG_V10_2D16) jtq_v11_2d16_range_portable((const V11_2D16_T *)bh13, &a11, 0, R, C, yport);
+        else if (f & JTQ2_FLAG_V10_2D32) jtq_v11_2d32_range_portable((const V11_2D32_T *)bh13, &a11, 0, R, C, yport);
+        else if (f & JTQ2_FLAG_V10_5B32) jtq_v11_5b32_range_portable((const V11_5B32_T *)bh13, &a11, 0, R, C, yport);
+        else if (f & JTQ2_FLAG_V10_6BF)  jtq_v11_6bf_range_portable ((const V11_6BF_T *)bh13,  &a11, 0, R, C, yport);
+
+        jtq_v13_matvec_range_simd(bh13, &a11, f, pad0, 0, R, C, ysimd);
+        double par = v7_par_db(yport, ysimd, R);
+        if (par < 100.0) { printf("  FAIL parity %s: %.2f dB\n", fmts[fi].name, par); fails++; }
+        double snr_h13 = v7_par_db(yref_h, ysimd, R);
+        jtq_v13_matvec_range_simd(bn13, &a11, f, pad0, 0, R, C, ysimd);
+        double snr_n13 = v7_par_db(yref_n, ysimd, R);
+        jtq_v11_matvec_range_simd(bh12, &a11, f, 0, R, C, yport);
+        double snr_h12 = v7_par_db(yref_h, yport, R);
+
+        int reps = 200;
+        t0 = now_s();
+        for (int it = 0; it < reps; it++) jtq_v13_matvec_range_simd(bh13, &a11, f, pad0, 0, R, C, ysimd);
+        double mws13 = (double)R * C * reps / ((now_s() - t0) * 1e6);
+
+        printf("  %-5s | %.3f bpw | Norm=%5.2f dB | Outlier=%5.2f dB (v12 %5.2f, %+5.2f) | Enc=%5.2fms (v12 %5.2fms, %.1fx) | Par=%5.1f | %5.0f Mw/s\n",
+               fmts[fi].name, (double)tsz * 8.0 / 4096.0, snr_n13, snr_h13, snr_h12, snr_h13 - snr_h12,
+               enc13_ms, enc12_ms, enc12_ms / (enc13_ms > 1e-6 ? enc13_ms : 1e-6), par, mws13);
+        free(bn13); free(bh13); free(bh12);
+    }
+    jtq_v11_act_free(&a11);
+    free(W_nm); free(W_ht); free(x); free(xr); free(wrot);
+    free(yref_n); free(yref_h); free(yport); free(ysimd);
+    printf("JTQ v13 BENCH: %s (%d failures)\n", fails == 0 ? "ALL PASSED" : "FAILED", fails);
+    return fails ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "bench") == 0) return run_bench();
     if (argc > 1 && strcmp(argv[1], "v7bench") == 0) return run_v7bench();
@@ -1468,6 +1585,7 @@ int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "v10bench") == 0) return run_v10bench();
     if (argc > 1 && strcmp(argv[1], "v11bench") == 0) return run_v11bench();
     if (argc > 1 && strcmp(argv[1], "v12bench") == 0) return run_v12bench();
+    if (argc > 1 && strcmp(argv[1], "v13bench") == 0) return run_v13bench();
     if (argc > 1 && strcmp(argv[1], "plan") == 0) {
         double pb = (argc > 2) ? atof(argv[2]) : 7.6;
         double rg = (argc > 3) ? atof(argv[3]) : 6.0;

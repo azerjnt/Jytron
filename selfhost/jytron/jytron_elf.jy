@@ -265,9 +265,9 @@ fn ke_write_elf(path_len)
   if ro_len > 0
     has_ro = 1
   end
-  n_ph = 1
+  n_ph = 2
   if has_ro == 1
-    n_ph = 2
+    n_ph = 3
   end
   hdr_sz = 64 + 56 * n_ph
   code_len = ke_meta[0]
@@ -324,6 +324,7 @@ fn ke_write_elf(path_len)
   ke_w64(104, code_end)
   ke_w64(112, 0x1000)
   # PT_LOAD 1: R-- rodata segment
+  stack_off = 120
   if has_ro == 1
     ke_w32(120, 1)
     ke_w32(124, 4)
@@ -333,7 +334,17 @@ fn ke_write_elf(path_len)
     ke_w64(152, ro_len)
     ke_w64(160, ro_len)
     ke_w64(168, 0x1000)
+    stack_off = 176
   end
+  # PT_GNU_STACK: RW- non-executable stack
+  ke_w32(stack_off, 0x6474E551)
+  ke_w32(stack_off + 4, 6)
+  ke_w64(stack_off + 8, 0)
+  ke_w64(stack_off + 16, 0)
+  ke_w64(stack_off + 24, 0)
+  ke_w64(stack_off + 32, 0)
+  ke_w64(stack_off + 40, 0)
+  ke_w64(stack_off + 48, 16)
   # Emit machine code words
   i = 0
   while i < code_len

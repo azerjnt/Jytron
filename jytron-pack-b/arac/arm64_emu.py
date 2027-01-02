@@ -397,6 +397,12 @@ class AArch64Emu:
             else:
                 self._sx(0, (-22) & MASK64)  # EINVAL
             return False
+        if nr == 29:  # ioctl -> -ENOTTY (non-TTY emulator)
+            self._sx(0, (-25) & MASK64)
+            return False
+        if nr == 73:  # ppoll -> 0 (no extra ready fd)
+            self._sx(0, 0)
+            return False
         raise NotImplementedError(f"unsupported syscall {nr} at pc=0x{self.pc:x}")
 
     def run(self) -> int:

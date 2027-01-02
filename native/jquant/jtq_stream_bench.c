@@ -36,6 +36,7 @@
 #include "jquant_v9_simd.h"
 #include "jquant_v10_simd.h"
 #include "jquant_v12.h"
+#include "jquant_v13.h"
 #include "jquant_jtq3_zidx4.h"
 
 #ifndef M_PI
@@ -223,14 +224,15 @@ static int jtq_any_matvec_mmap(const uint8_t *base, size_t avail, uint32_t type,
         return 0;
     }
     if (type != GGML_TYPE_JTQ2 || avail < 0x28u) return -1;
-    uint32_t j_rows, j_cols, j_rpad, j_cpad, j_flags;
+    uint32_t j_rows, j_cols, j_rpad, j_cpad, j_flags, j_pad0;
     uint64_t j_bbytes;
     memcpy(&j_rows, base + 0x00, 4); memcpy(&j_cols, base + 0x04, 4);
     memcpy(&j_rpad, base + 0x08, 4); memcpy(&j_cpad, base + 0x0C, 4);
-    memcpy(&j_flags, base + 0x10, 4); memcpy(&j_bbytes, base + 0x20, 8);
+    memcpy(&j_flags, base + 0x10, 4); memcpy(&j_pad0, base + 0x1C, 4);
+    memcpy(&j_bbytes, base + 0x20, 8);
     if (j_rows != rows || j_cols != cols) return -1;
 
-    /* 0. JTQ v11/v12 (R16C4 + XorRHT-1.5p + optional CD-3 / 3B64) */
+    /* 0. JTQ v11/v12/v13 (R16C4 + XorRHT-1.5p + optional CD-3 / 3B64 / LM 3Q64 & 4Q64) */
     if (j_flags & JTQ2_FLAG_V11_ANY) {
         size_t tsz = jtq_v11_tile_bytes(j_flags);
         if (tsz == 0u || j_cpad == 0u || (j_cpad & 255u) != 0u || j_rpad < rows || (j_rpad & 15u) != 0u) return -1;
@@ -240,7 +242,7 @@ static int jtq_any_matvec_mmap(const uint8_t *base, size_t avail, uint32_t type,
         V11Act act;
         if (!xr || jtq_v11_act_alloc(&act, j_cpad) != 0) { free(xr); return -1; }
         jtq_v11_prepare_act(x, xr, cols, j_cpad, j_flags, &act);
-        jtq_v11_matvec_range_simd(base + 0x28u, &act, j_flags, 0u, rows, j_cpad, y);
+        jtq_v13_matvec_range_simd(base + 0x28u, &act, j_flags, j_pad0, 0u, rows, j_cpad, y);
         jtq_v11_act_free(&act);
         free(xr);
         return 0;
@@ -537,7 +539,8 @@ static int run_selftest(void) {
     for (uint32_t c = 0; c < d_ffn; c++) x_ff[c] = (float)rng_normal();
 
     const char *tiers[] = {
-        "JTQ2-MIN", "JTQ2-FAST", "JTQ2", "JTQ12-3B64", "JTQ10-2D32", "JTQ9-2D32", "JTQ4", "JTQ5", "JTQ8",
+        "JTQ2-MIN", "JTQ2-FAST", "JTQ2", "JTQ12-3B64", "JTQ13-3Q64", "JTQ12-4B64", "JTQ4",
+        "JTQ10-2D32", "JTQ9-2D32", "JTQ5", "JTQ8",
         "JTQ3-z0.8", "JTQ3-z1.0", "AUTO", "JTQ2K", "JTQ2+", "j2.7", "JTQ4K", "JTQ8K", "JTQ16"
     };
     const int nt = (int)(sizeof(tiers) / sizeof(tiers[0]));
