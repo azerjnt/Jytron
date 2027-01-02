@@ -18,10 +18,16 @@ j6_library_mode[0] = 1
 include "jtq2k.jy"
 include "jtq4k.jy"
 include "jtq8k.jy"
+include "jquant_v13.jy"
 
 # ---------- Global buffers ----------
 # 0=legacy VQ2D, 2=JTQ2K, 4=JTQ4K, 8=JTQ8K.
 array g2_v6_mode[1]
+array g2_v13_mode[1]
+array g2_v13_ver[1]
+array g2_v13_cd[1]
+array g2_v13_lm[1]
+array g2_v13_flags[1]
 array g2_j6_sig[2]
 array g2_j6_err[2]
 pack8 g2_in_path[4096]
@@ -1166,6 +1172,201 @@ fn g2_encode_tensor_jtq_v6(idx, data_start, fd, out_pos, kind, calc_sqnr)
   return 40 + blob_bytes
 end
 
+fn g2_v13_write_header(fd, hdr_pos, rows, cols, rows_pad, cols_pad, flags, n_sym, kmax, pad0, blob_bytes)
+  k = 0
+  while k < 40
+    mm_u8_write(jq_dst_mm, k, 0)
+    k = k + 1
+  end
+  g2_j6_mm_u32(0, rows)
+  g2_j6_mm_u32(4, cols)
+  g2_j6_mm_u32(8, rows_pad)
+  g2_j6_mm_u32(12, cols_pad)
+  g2_j6_mm_u32(16, flags)
+  g2_j6_mm_u16(20, n_sym)
+  g2_j6_mm_u16(22, kmax)
+  g2_j6_mm_u32(28, pad0)
+  g2_j6_mm_u64(32, blob_bytes)
+  return g2_wr_mm_to_fd(0, fd, hdr_pos, 40)
+end
+
+fn g2_v13_tag_id(t_flags, eff_lm)
+  if (t_flags & 2147483648) != 0
+    if eff_lm != 0
+      return 40
+    end
+    return 41
+  elif (t_flags & 8388608) != 0
+    return 42
+  elif (t_flags & 16777216) != 0
+    return 43
+  elif (t_flags & 33554432) != 0
+    return 44
+  elif (t_flags & 67108864) != 0
+    if eff_lm != 0
+      return 45
+    end
+    return 46
+  elif (t_flags & 134217728) != 0
+    return 47
+  elif (t_flags & 268435456) != 0
+    return 48
+  end
+  return 44
+end
+
+fn g2_encode_tensor_v13(idx, data_start, fd, out_pos, t_flags, use_v12_cd, use_v13, t_lm, calc_sqnr)
+  j13_init_tables()
+  cols = g2_t_d0[idx]
+  rows = g2_t_d1[idx]
+  if rows < 1
+    return 0 - 1
+  end
+  if cols < 1
+    return 0 - 1
+  end
+  if cols > 65536
+    return 0 - 1
+  end
+  typ = g2_t_typ[idx]
+  orig_off = data_start + g2_t_ooff[idx]
+  row_in_b = g2_t_obyt[idx] / rows
+  rows_pad = (rows + 15) & (0 - 16)
+  cols_pad = (cols + 255) & (0 - 256)
+  n_rg = (rows + 15) >> 4
+  nb = cols_pad >> 8
+  tsz = j13_tile_bytes(t_flags)
+  if tsz <= 0
+    return 0 - 1
+  end
+  rg_enc_b = nb * tsz
+  blob_bytes = n_rg * rg_enc_b
+
+  eff_lm = 0
+  if use_v13 != 0
+    if t_lm != 0
+      if (t_flags & 2147483648) != 0
+        eff_lm = 1
+      elif (t_flags & 67108864) != 0
+        eff_lm = 1
+      end
+    end
+  end
+
+  hdr_flags = t_flags
+  if use_v12_cd != 0
+    hdr_flags = hdr_flags | 1073741824
+  end
+
+  n_sym = 64
+  if (t_flags & 2147483648) != 0
+    n_sym = 8
+  elif (t_flags & 8388608) != 0
+    n_sym = 4
+  elif (t_flags & (16777216 | 67108864)) != 0
+    n_sym = 16
+  elif (t_flags & (33554432 | 134217728)) != 0
+    n_sym = 32
+  end
+
+  kmax = 32
+  if (t_flags & (268435456 | 8388608 | 2147483648)) != 0
+    kmax = 64
+  end
+
+  pad0 = 0
+  if eff_lm != 0
+    pad0 = 0x56313301
+  end
+
+  hdr_pos = out_pos
+  cur = g2_wr_zeros(fd, out_pos, 40)
+  if mm_alloc_rw(j13_wrot_mm, 16 * cols_pad * 4) != 0
+    return 0 - 1
+  end
+  if mm_alloc_rw(jq_dst_mm, rg_enc_b) != 0
+    mm_free(j13_wrot_mm)
+    return 0 - 1
+  end
+
+  tot_sig = 0.0
+  tot_err = 0.0
+  do_xrht = 0
+  if (t_flags & 4194304) != 0
+    do_xrht = 1
+  end
+
+  rg = 0
+  while rg < n_rg
+    r_start = rg * 16
+    rlim = rows - r_start
+    if rlim > 16
+      rlim = 16
+    end
+    lr = 0
+    while lr < rlim
+      g2_dequant_row(typ, orig_off + (r_start + lr) * row_in_b, cols)
+      j13_xorrht_fwd_from_w(lr, cols, cols_pad, do_xrht)
+      lr = lr + 1
+    end
+    j13_encode_row_group(rlim, cols_pad, t_flags, use_v12_cd, eff_lm)
+    if calc_sqnr != 0
+      lr = 0
+      while lr < rlim
+        row_base = lr * cols_pad
+        tp = 0
+        while tp < nb
+          j13_dequant_tile_row(tp * tsz, lr, t_flags, eff_lm)
+          tcol_base = row_base + (tp << 8)
+          c = 0
+          while c < 256
+            wv = mm_f32_read(j13_wrot_mm, tcol_base + c)
+            rv = j13_rec[c]
+            df = wv - rv
+            tot_sig = tot_sig + wv * wv
+            tot_err = tot_err + df * df
+            c = c + 1
+          end
+          tp = tp + 1
+        end
+        lr = lr + 1
+      end
+    end
+    cur = g2_wr_mm_to_fd(0, fd, cur, rg_enc_b)
+    rg = rg + 1
+  end
+
+  mm_free(j13_wrot_mm)
+  mm_free(jq_dst_mm)
+  if mm_alloc_rw(jq_dst_mm, 40) != 0
+    return 0 - 1
+  end
+  g2_v13_write_header(fd, hdr_pos, rows, cols, rows_pad, cols_pad, hdr_flags, n_sym, kmax, pad0, blob_bytes)
+  mm_free(jq_dst_mm)
+
+  if calc_sqnr != 0
+    sqnr = 99.9
+    if tot_err > 0.0
+      sqnr = 10.0 * jq_log10(tot_sig / tot_err)
+    end
+    g2_esc_e2_cap[0] = sqnr
+    g2_t_sqnr[idx] = f64_bits(sqnr)
+  else
+    g2_esc_e2_cap[0] = 0.0
+    g2_t_sqnr[idx] = f64_bits(0.0)
+  end
+  g2_t_wht[idx] = 0
+  g2_t_v13_ver[idx] = 11
+  if use_v13 != 0
+    g2_t_v13_ver[idx] = 13
+  elif use_v12_cd != 0
+    g2_t_v13_ver[idx] = 12
+  end
+  g2_t_v13_tag[idx] = g2_v13_tag_id(t_flags, eff_lm)
+  g2_t_new_size[idx] = 40 + blob_bytes
+  return 40 + blob_bytes
+end
+
 # Legacy shared experts use native's fast IQ8 precision floor (34 B/32),
 # rather than the v6 JTQ8K refit/WHT codec.  Keep this writer byte-compatible
 # with stream_encode_fast_block(..., is_iq8=1).
@@ -1662,6 +1863,11 @@ fn g2_main()
   sub16 = 0
   esc_frac = 0.0
   g2_v6_mode[0] = 2
+  g2_v13_mode[0] = 0
+  g2_v13_ver[0] = 13
+  g2_v13_cd[0] = 1
+  g2_v13_lm[0] = 1
+  g2_v13_flags[0] = 0
   esc_override = 0 - 1.0
   use_gptq = 0
   edge_boost = 0
@@ -1711,8 +1917,249 @@ fn g2_main()
         ci = ci + 1
       end
       preset_v6 = 0
-      if str_eq(g2_preset_ci, 0, pl, "jtq2") == 1
-        preset_v6 = 2
+      preset_v13 = 0
+      v13_ver = 13
+      v13_cd = 1
+      v13_lm = 1
+      v13_fl = 0
+      # R16C4 | XRHT | CD = 536870912 + 4194304 + 1073741824 = 1614807040
+      # R16C4 | XRHT      = 536870912 + 4194304              = 541065216
+      if str_eq(g2_preset_ci, 0, pl, "jtq2-min") == 1
+        preset_v13 = 1
+        v13_fl = 1614807040 | 16777216
+      elif str_eq(g2_preset_ci, 0, pl, "jtq13-2d16") == 1
+        preset_v13 = 1
+        v13_fl = 1614807040 | 16777216
+      elif str_eq(g2_preset_ci, 0, pl, "j13-2d16") == 1
+        preset_v13 = 1
+        v13_fl = 1614807040 | 16777216
+      elif str_eq(g2_preset_ci, 0, pl, "jtq2-fast") == 1
+        preset_v13 = 1
+        v13_fl = 1614807040 | 8388608
+      elif str_eq(g2_preset_ci, 0, pl, "jtq13-2q") == 1
+        preset_v13 = 1
+        v13_fl = 1614807040 | 8388608
+      elif str_eq(g2_preset_ci, 0, pl, "j13-2q") == 1
+        preset_v13 = 1
+        v13_fl = 1614807040 | 8388608
+      elif str_eq(g2_preset_ci, 0, pl, "j2q") == 1
+        preset_v13 = 1
+        v13_fl = 1614807040 | 8388608
+      elif str_eq(g2_preset_ci, 0, pl, "jtq2") == 1
+        preset_v13 = 1
+        v13_fl = 1614807040 | 33554432
+      elif str_eq(g2_preset_ci, 0, pl, "jtq13") == 1
+        preset_v13 = 1
+        v13_fl = 1614807040 | 33554432
+      elif str_eq(g2_preset_ci, 0, pl, "jtq13-2d32") == 1
+        preset_v13 = 1
+        v13_fl = 1614807040 | 33554432
+      elif str_eq(g2_preset_ci, 0, pl, "j13-2d32") == 1
+        preset_v13 = 1
+        v13_fl = 1614807040 | 33554432
+      elif str_eq(g2_preset_ci, 0, pl, "jtq13-3q64") == 1
+        preset_v13 = 1
+        v13_fl = 1614807040 | 2147483648
+      elif str_eq(g2_preset_ci, 0, pl, "jtq3-3q64") == 1
+        preset_v13 = 1
+        v13_fl = 1614807040 | 2147483648
+      elif str_eq(g2_preset_ci, 0, pl, "jtq3b") == 1
+        preset_v13 = 1
+        v13_fl = 1614807040 | 2147483648
+      elif str_eq(g2_preset_ci, 0, pl, "j13-3q64") == 1
+        preset_v13 = 1
+        v13_fl = 1614807040 | 2147483648
+      elif str_eq(g2_preset_ci, 0, pl, "jtq4") == 1
+        preset_v13 = 1
+        v13_fl = 1614807040 | 67108864
+      elif str_eq(g2_preset_ci, 0, pl, "jtq13-4q64") == 1
+        preset_v13 = 1
+        v13_fl = 1614807040 | 67108864
+      elif str_eq(g2_preset_ci, 0, pl, "j13-4q64") == 1
+        preset_v13 = 1
+        v13_fl = 1614807040 | 67108864
+      elif str_eq(g2_preset_ci, 0, pl, "jtq5") == 1
+        preset_v13 = 1
+        v13_lm = 0
+        v13_fl = 1614807040 | 134217728
+      elif str_eq(g2_preset_ci, 0, pl, "jtq13-5b32") == 1
+        preset_v13 = 1
+        v13_lm = 0
+        v13_fl = 1614807040 | 134217728
+      elif str_eq(g2_preset_ci, 0, pl, "j13-5b32") == 1
+        preset_v13 = 1
+        v13_lm = 0
+        v13_fl = 1614807040 | 134217728
+      elif str_eq(g2_preset_ci, 0, pl, "jtq8") == 1
+        preset_v13 = 1
+        v13_lm = 0
+        v13_fl = 1614807040 | 268435456
+      elif str_eq(g2_preset_ci, 0, pl, "jtq13-6bf") == 1
+        preset_v13 = 1
+        v13_lm = 0
+        v13_fl = 1614807040 | 268435456
+      elif str_eq(g2_preset_ci, 0, pl, "j13-6bf") == 1
+        preset_v13 = 1
+        v13_lm = 0
+        v13_fl = 1614807040 | 268435456
+      elif str_eq(g2_preset_ci, 0, pl, "jtq12-2d16") == 1
+        preset_v13 = 1
+        v13_ver = 12
+        v13_lm = 0
+        v13_fl = 1614807040 | 16777216
+      elif str_eq(g2_preset_ci, 0, pl, "j12-2d16") == 1
+        preset_v13 = 1
+        v13_ver = 12
+        v13_lm = 0
+        v13_fl = 1614807040 | 16777216
+      elif str_eq(g2_preset_ci, 0, pl, "jtq12-2q") == 1
+        preset_v13 = 1
+        v13_ver = 12
+        v13_lm = 0
+        v13_fl = 1614807040 | 8388608
+      elif str_eq(g2_preset_ci, 0, pl, "j12-2q") == 1
+        preset_v13 = 1
+        v13_ver = 12
+        v13_lm = 0
+        v13_fl = 1614807040 | 8388608
+      elif str_eq(g2_preset_ci, 0, pl, "jtq12") == 1
+        preset_v13 = 1
+        v13_ver = 12
+        v13_lm = 0
+        v13_fl = 1614807040 | 33554432
+      elif str_eq(g2_preset_ci, 0, pl, "jtq12-2d32") == 1
+        preset_v13 = 1
+        v13_ver = 12
+        v13_lm = 0
+        v13_fl = 1614807040 | 33554432
+      elif str_eq(g2_preset_ci, 0, pl, "j12-2d32") == 1
+        preset_v13 = 1
+        v13_ver = 12
+        v13_lm = 0
+        v13_fl = 1614807040 | 33554432
+      elif str_eq(g2_preset_ci, 0, pl, "jtq12-3b64") == 1
+        preset_v13 = 1
+        v13_ver = 12
+        v13_lm = 0
+        v13_fl = 1614807040 | 2147483648
+      elif str_eq(g2_preset_ci, 0, pl, "jtq3-3b64") == 1
+        preset_v13 = 1
+        v13_ver = 12
+        v13_lm = 0
+        v13_fl = 1614807040 | 2147483648
+      elif str_eq(g2_preset_ci, 0, pl, "j12-3b64") == 1
+        preset_v13 = 1
+        v13_ver = 12
+        v13_lm = 0
+        v13_fl = 1614807040 | 2147483648
+      elif str_eq(g2_preset_ci, 0, pl, "jtq12-4b64") == 1
+        preset_v13 = 1
+        v13_ver = 12
+        v13_lm = 0
+        v13_fl = 1614807040 | 67108864
+      elif str_eq(g2_preset_ci, 0, pl, "j12-4b64") == 1
+        preset_v13 = 1
+        v13_ver = 12
+        v13_lm = 0
+        v13_fl = 1614807040 | 67108864
+      elif str_eq(g2_preset_ci, 0, pl, "jtq12-5b32") == 1
+        preset_v13 = 1
+        v13_ver = 12
+        v13_lm = 0
+        v13_fl = 1614807040 | 134217728
+      elif str_eq(g2_preset_ci, 0, pl, "j12-5b32") == 1
+        preset_v13 = 1
+        v13_ver = 12
+        v13_lm = 0
+        v13_fl = 1614807040 | 134217728
+      elif str_eq(g2_preset_ci, 0, pl, "jtq12-6bf") == 1
+        preset_v13 = 1
+        v13_ver = 12
+        v13_lm = 0
+        v13_fl = 1614807040 | 268435456
+      elif str_eq(g2_preset_ci, 0, pl, "j12-6bf") == 1
+        preset_v13 = 1
+        v13_ver = 12
+        v13_lm = 0
+        v13_fl = 1614807040 | 268435456
+      elif str_eq(g2_preset_ci, 0, pl, "jtq11-2d16") == 1
+        preset_v13 = 1
+        v13_ver = 11
+        v13_cd = 0
+        v13_lm = 0
+        v13_fl = 541065216 | 16777216
+      elif str_eq(g2_preset_ci, 0, pl, "j11-2d16") == 1
+        preset_v13 = 1
+        v13_ver = 11
+        v13_cd = 0
+        v13_lm = 0
+        v13_fl = 541065216 | 16777216
+      elif str_eq(g2_preset_ci, 0, pl, "jtq11-2q") == 1
+        preset_v13 = 1
+        v13_ver = 11
+        v13_cd = 0
+        v13_lm = 0
+        v13_fl = 541065216 | 8388608
+      elif str_eq(g2_preset_ci, 0, pl, "j11-2q") == 1
+        preset_v13 = 1
+        v13_ver = 11
+        v13_cd = 0
+        v13_lm = 0
+        v13_fl = 541065216 | 8388608
+      elif str_eq(g2_preset_ci, 0, pl, "jtq11") == 1
+        preset_v13 = 1
+        v13_ver = 11
+        v13_cd = 0
+        v13_lm = 0
+        v13_fl = 541065216 | 33554432
+      elif str_eq(g2_preset_ci, 0, pl, "jtq11-2d32") == 1
+        preset_v13 = 1
+        v13_ver = 11
+        v13_cd = 0
+        v13_lm = 0
+        v13_fl = 541065216 | 33554432
+      elif str_eq(g2_preset_ci, 0, pl, "j11-2d32") == 1
+        preset_v13 = 1
+        v13_ver = 11
+        v13_cd = 0
+        v13_lm = 0
+        v13_fl = 541065216 | 33554432
+      elif str_eq(g2_preset_ci, 0, pl, "jtq11-4b64") == 1
+        preset_v13 = 1
+        v13_ver = 11
+        v13_cd = 0
+        v13_lm = 0
+        v13_fl = 541065216 | 67108864
+      elif str_eq(g2_preset_ci, 0, pl, "j11-4b64") == 1
+        preset_v13 = 1
+        v13_ver = 11
+        v13_cd = 0
+        v13_lm = 0
+        v13_fl = 541065216 | 67108864
+      elif str_eq(g2_preset_ci, 0, pl, "jtq11-5b32") == 1
+        preset_v13 = 1
+        v13_ver = 11
+        v13_cd = 0
+        v13_lm = 0
+        v13_fl = 541065216 | 134217728
+      elif str_eq(g2_preset_ci, 0, pl, "j11-5b32") == 1
+        preset_v13 = 1
+        v13_ver = 11
+        v13_cd = 0
+        v13_lm = 0
+        v13_fl = 541065216 | 134217728
+      elif str_eq(g2_preset_ci, 0, pl, "jtq11-6bf") == 1
+        preset_v13 = 1
+        v13_ver = 11
+        v13_cd = 0
+        v13_lm = 0
+        v13_fl = 541065216 | 268435456
+      elif str_eq(g2_preset_ci, 0, pl, "j11-6bf") == 1
+        preset_v13 = 1
+        v13_ver = 11
+        v13_cd = 0
+        v13_lm = 0
+        v13_fl = 541065216 | 268435456
       elif str_eq(g2_preset_ci, 0, pl, "jtq2k") == 1
         preset_v6 = 2
       elif str_eq(g2_preset_ci, 0, pl, "j2k") == 1
@@ -1721,8 +2168,6 @@ fn g2_main()
         preset_v6 = 2
       elif str_eq(g2_preset_ci, 0, pl, "jtq2v6") == 1
         preset_v6 = 2
-      elif str_eq(g2_preset_ci, 0, pl, "jtq4") == 1
-        preset_v6 = 4
       elif str_eq(g2_preset_ci, 0, pl, "jtq4k") == 1
         preset_v6 = 4
       elif str_eq(g2_preset_ci, 0, pl, "j4k") == 1
@@ -1731,8 +2176,6 @@ fn g2_main()
         preset_v6 = 4
       elif str_eq(g2_preset_ci, 0, pl, "jtq4v6") == 1
         preset_v6 = 4
-      elif str_eq(g2_preset_ci, 0, pl, "jtq8") == 1
-        preset_v6 = 8
       elif str_eq(g2_preset_ci, 0, pl, "jtq8k") == 1
         preset_v6 = 8
       elif str_eq(g2_preset_ci, 0, pl, "j8k") == 1
@@ -1770,6 +2213,11 @@ fn g2_main()
         return 1
       end
       g2_v6_mode[0] = preset_v6
+      g2_v13_mode[0] = preset_v13
+      g2_v13_ver[0] = v13_ver
+      g2_v13_cd[0] = v13_cd
+      g2_v13_lm[0] = v13_lm
+      g2_v13_flags[0] = v13_fl
     elif str_eq(g2_arg, 0, al, "--edge-boost") == 1
       edge_boost = 1
     elif str_eq(g2_arg, 0, al, "--esc") == 1
@@ -2085,7 +2533,53 @@ fn g2_main()
       cur_off = cur_off + nbyt
       tot_new = tot_new + nbyt
     elif g2_t_conv[i] != 0
-      if g2_v6_mode[0] != 0
+      if g2_v13_mode[0] != 0
+        t_fl = g2_v13_flags[0]
+        t_lm = g2_v13_lm[0]
+        use_v13_f = 0
+        if g2_v13_ver[0] == 13
+          use_v13_f = 1
+        end
+        if g2_name_has_shared_expert(g2_t_noff[i], g2_t_nlen[i]) == 1
+          # Shared expert floor: 6BF (R16C4 | XRHT | 6BF, plus CD when v12/v13)
+          t_fl = 541065216 | 268435456
+          if g2_v13_cd[0] != 0
+            t_fl = t_fl | 1073741824
+          end
+          t_lm = 0
+          report_shared = 1
+          prot_shared = prot_shared + 1
+        elif edge_boost != 0
+          if (t_fl & (8388608 | 16777216 | 33554432 | 2147483648)) != 0
+            if max_layer >= 3
+              li = g2_name_layer_idx(g2_t_noff[i], g2_t_nlen[i])
+              edge_w = 1
+              if max_layer >= 12
+                edge_w = 2
+              end
+              if li >= 0
+                is_edge = 0
+                if li < edge_w
+                  is_edge = 1
+                elif li > max_layer - edge_w
+                  is_edge = 1
+                end
+                if is_edge != 0
+                  t_fl = 541065216 | 67108864
+                  if g2_v13_cd[0] != 0
+                    t_fl = t_fl | 1073741824
+                  end
+                  t_lm = use_v13_f
+                  report_boost = 1
+                  edge_upgraded = edge_upgraded + 1
+                end
+              end
+            end
+          end
+        end
+        report_kind = 13
+        nbyt = g2_encode_tensor_v13(i, data_start, fd, out_pos, t_fl, g2_v13_cd[0], use_v13_f, t_lm, calc_sqnr)
+      elif g2_v6_mode[0] != 0
         v6kind = g2_v6_mode[0]
         if g2_name_has_shared_expert(g2_t_noff[i], g2_t_nlen[i]) == 1
           v6kind = 8

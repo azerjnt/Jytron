@@ -1,0 +1,120 @@
+# selfhost/tests/test_jytron_jyt_x64.jy — Pure-Jytron Jytron v1 x86-64 compiler end-to-end test
+include "../jytron/jytron_jyt.jy"
+
+ok = 1
+
+# 1. Valid x86-64 compile: hello string + cap @out 16B
+n = str_put(kl_src, 0, "[cap: @out 16B, arena 0B, ops 16]\n\"hello world\\n\" -> @out\n")
+pn = str_put(ke_path, 0, "/tmp/tk_x64_hello.elf")
+sz = kx_compile(n, pn)
+if sz != 4108
+  print("FAIL tk_x64 hello size")
+  print(sz)
+  ok = 0
+end
+
+# 2. Reject symmetric s4 = -8 (err_code 2)
+n = str_put(kl_src, 0, "x: s4 = -8\n")
+if kx_compile(n, pn) >= 0
+  print("FAIL tk_x64 s4=-8 accepted")
+  ok = 0
+elif kc_st[25] != 2
+  print("FAIL tk_x64 s4=-8 code")
+  ok = 0
+end
+
+# 3. Reject immutable binding write (err_code 3)
+n = str_put(kl_src, 0, "x: i64 = 5\nx + 1 -> x\n")
+if kx_compile(n, pn) >= 0
+  print("FAIL tk_x64 immut accepted")
+  ok = 0
+elif kc_st[25] != 3
+  print("FAIL tk_x64 immut code")
+  ok = 0
+end
+
+# 4. Reject @out cap exceeded (err_code 4)
+n = str_put(kl_src, 0, "[cap: @out 4B]\n\"hello\" -> @out\n")
+if kx_compile(n, pn) >= 0
+  print("FAIL tk_x64 cap accepted")
+  ok = 0
+elif kc_st[25] != 4
+  print("FAIL tk_x64 cap code")
+  ok = 0
+end
+
+# 5. Valid recursive rule + range guard
+n = str_put(kl_src, 0, "rule fact(n: 0..20) -> i64\n  n - 1 ?\n    - : 1\n    0 : 1\n    + : n * fact(n - 1)\nfact(6) -> @1\n")
+pn = str_put(ke_path, 0, "/tmp/tk_x64_fact.elf")
+if kx_compile(n, pn) <= 0
+  print("FAIL tk_x64 fact compile")
+  print(kc_st[25])
+  ok = 0
+end
+
+# 6. Valid s4[4] dot product
+n = str_put(kl_src, 0, "a: s4[4] = [1, -2, 3, -4]\nb: s4[4] = [2, 1, -1, -2]\ns = (a * b) -> sum\ns -> @1\n")
+pn = str_put(ke_path, 0, "/tmp/tk_x64_dot.elf")
+if kx_compile(n, pn) <= 0
+  print("FAIL tk_x64 dot compile")
+  print(kc_st[25])
+  ok = 0
+end
+
+# 7. Reject s4[N] containing -8
+n = str_put(kl_src, 0, "w: s4[4] = [1, -8, 2, 3]\n")
+if kx_compile(n, pn) >= 0
+  print("FAIL tk_x64 s4 vec -8 accepted")
+  ok = 0
+elif kc_st[25] != 2
+  print("FAIL tk_x64 s4 vec -8 code")
+  ok = 0
+end
+
+# 8. Valid f64 + math builtins + sandbox + HTTP serve/client
+n = str_put(kl_src, 0, "[cap: @1 64B]\na: f64 = sin(0.5) + cos(0.5) + sqrt(4.0)\nb: i64 = clamp(abs(-9), 0, 5) + min(3, 7) + max(1, 4)\na -> @1\nb -> @1\n")
+pn = str_put(ke_path, 0, "/tmp/tk_x64_math.elf")
+if kx_compile(n, pn) <= 0
+  print("FAIL tk_x64 math compile")
+  print(kc_st[25])
+  ok = 0
+end
+
+n = str_put(kl_src, 0, "[cap: @1 32B, sandbox, cpu_sec 2]\n\"sb\\n\" -> @1\n")
+pn = str_put(ke_path, 0, "/tmp/tk_x64_sb.elf")
+if kx_compile(n, pn) <= 0
+  print("FAIL tk_x64 sandbox compile")
+  print(kc_st[25])
+  ok = 0
+end
+
+n = str_put(kl_src, 0, "[cap: net(listen: \"127.0.0.1:18080\", max_reqs: 1), sandbox, arena 8192B]\nserve req -> @net\n  GET \"/\" : \"<h1>ok</h1>\" -> @conn(200, \"text/html\")\n  _ : \"404\" -> @conn(404, \"text/plain\")\n")
+pn = str_put(ke_path, 0, "/tmp/tk_x64_srv.elf")
+if kx_compile(n, pn) <= 0
+  print("FAIL tk_x64 http serve compile")
+  print(kc_st[25])
+  ok = 0
+end
+
+n = str_put(kl_src, 0, "[cap: @1 64B, net(listen: \"127.0.0.1:18082\"), arena 4KB]\nbuf: bytes[64]\nbuf.http_get(\"127.0.0.1\", 18082, \"/?q=1\")\nbuf[0] -> @1\n")
+pn = str_put(ke_path, 0, "/tmp/tk_x64_cli.elf")
+if kx_compile(n, pn) <= 0
+  print("FAIL tk_x64 http client compile")
+  print(kc_st[25])
+  ok = 0
+end
+
+# 9. Valid PNG + PPM + WAV
+n = str_put(kl_src, 0, "[cap: out_file(\"t.png\"), arena 1MB]\nimg: canvas[16, 12]\nimg.line(0, 0, 15, 11, 255, 255, 0)\nimg.text(1, 2, \"OK\", 255, 255, 255)\nimg -> @file(\"t.png\")\n")
+pn = str_put(ke_path, 0, "/tmp/tk_x64_png.elf")
+if kx_compile(n, pn) <= 0
+  print("FAIL tk_x64 png compile")
+  print(kc_st[25])
+  ok = 0
+end
+
+if ok == 1
+  print("TEST JYTRONC X64 ALL PASSED")
+else
+  print("TEST JYTRONC X64 FAILED")
+end

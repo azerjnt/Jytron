@@ -1,0 +1,4888 @@
+# selfhost/jytron/jytron_jyt_x64.jy — Pure-Jytron Jytron v1 x86-64 W^X ELF64 Codegen
+# Reuses Pass 1 (kc_parse_one_stmt) and shared .rodata (ke_ro / ke_meta[1] / ke_path)
+# from jytron_jyt.jy and jytron_elf.jy. Uses jytron_x64_asm.jy for encoding & ELF64 output.
+# Zero C, zero libc, zero heap, zero RWX.
+#
+# Register conventions:
+#   R14 (14) = arena base (mirrors ARM64 x20)
+#   RSP (4)  = 16-byte aligned stack pointer
+#   RBP (5)  = rule frame pointer ([RBP - 16] = rule parameter)
+#   RAX (0), RCX (1), RDX (2), R8..R11 = scratch (note: syscall clobbers RCX, R11)
+#   RBX (3), R12 (12), R13 (13), R14 (14), R15 (15) = callee-saved across syscalls
+#
+# Linux x86-64 syscalls:
+#   read=0, write=1, close=3, pread64=17, socket=41, connect=42, accept=43,
+#   sendto=44, bind=49, listen=50, setsockopt=54, exit=60, prctl=157,
+#   setrlimit=160, sched_getaffinity=204, clock_gettime=228, openat=257
+
+array kx_reg_tok[8]
+array kx_reg_id[8]
+array kx_reg_meta[4]
+# kx_opt_meta: [0]=avx2_slot, [1]=in_fast_rule, [2]=need_avx2_check, [3]=fold_ok
+array kx_opt_meta[4]
+# kx_bind_var[0]=tmp flag for const_fold
+array kx_fold_val[2]
+
+fn kx_reg_find(ti)
+  ri = kx_reg_meta[0] - 1
+  while ri >= 0
+    if kc_tok_same(ti, kx_reg_tok[ri]) == 1
+      return kx_reg_id[ri]
+    end
+    ri = ri - 1
+  end
+  return 0 - 1
+end
+
+fn kx_reg_push(ti, reg)
+  n = kx_reg_meta[0]
+  if n >= 8
+    return 0 - 1
+  end
+  kx_reg_tok[n] = ti
+  kx_reg_id[n] = reg
+  kx_reg_meta[0] = n + 1
+  return n
+end
+
+fn kx_reg_pop()
+  if kx_reg_meta[0] > 0
+    kx_reg_meta[0] = kx_reg_meta[0] - 1
+  end
+  return 0
+end
+
+fn kx_fit_i32(v)
+  if v >= (0 - 2147483648)
+    if v <= 2147483647
+      return 1
+    end
+  end
+  return 0
+end
+
+fn kx_pow2_shift(v)
+  if v <= 1
+    return 0 - 1
+  end
+  if (v & (v - 1)) != 0
+    return 0 - 1
+  end
+  sh = 0
+  while v > 1
+    v = v >> 1
+    sh = sh + 1
+  end
+  return sh
+end
+
+fn kx_expr_uses_tok(eid, ti)
+  if eid < 0
+    return 0
+  end
+  k = ke_kind[eid]
+  if k == 2
+    return kc_tok_same(ke_a[eid], ti)
+  elif k == 3
+    return kx_expr_uses_tok(ke_a[eid], ti)
+  elif k == 4
+    if kx_expr_uses_tok(ke_a[eid], ti) == 1
+      return 1
+    end
+    return kx_expr_uses_tok(ke_b[eid], ti)
+  elif k == 5
+    return kx_expr_uses_tok(ke_b[eid], ti)
+  elif k == 6
+    if kx_expr_uses_tok(ke_a[eid], ti) == 1
+      return 1
+    elif kx_expr_uses_tok(ke_b[eid], ti) == 1
+      return 1
+    elif kx_expr_uses_tok(ke_c[eid], ti) == 1
+      return 1
+    end
+    return kx_expr_uses_tok(ke_d[eid], ti)
+  elif k == 17
+    if kx_expr_uses_tok(ke_a[eid], ti) == 1
+      return 1
+    end
+    return kx_expr_uses_tok(ke_b[eid], ti)
+  elif k == 18
+    if kx_expr_uses_tok(ke_a[eid], ti) == 1
+      return 1
+    end
+    return kx_expr_uses_tok(ke_b[eid], ti)
+  elif k == 19
+    if kx_expr_uses_tok(ke_a[eid], ti) == 1
+      return 1
+    elif kx_expr_uses_tok(ke_b[eid], ti) == 1
+      return 1
+    end
+    return kx_expr_uses_tok(ke_c[eid], ti)
+  elif k == 20
+    return kx_expr_uses_tok(ke_a[eid], ti)
+  end
+  return 0
+end
+
+fn kx_expr_has_call(eid)
+  if eid < 0
+    return 0
+  end
+  k = ke_kind[eid]
+  if k == 5
+    return 1
+  elif k == 3
+    return kx_expr_has_call(ke_a[eid])
+  elif k == 4
+    if kx_expr_has_call(ke_a[eid]) == 1
+      return 1
+    end
+    return kx_expr_has_call(ke_b[eid])
+  elif k == 6
+    if kx_expr_has_call(ke_a[eid]) == 1
+      return 1
+    elif kx_expr_has_call(ke_b[eid]) == 1
+      return 1
+    elif kx_expr_has_call(ke_c[eid]) == 1
+      return 1
+    end
+    return kx_expr_has_call(ke_d[eid])
+  elif k == 17
+    if kx_expr_has_call(ke_a[eid]) == 1
+      return 1
+    end
+    return kx_expr_has_call(ke_b[eid])
+  elif k == 18
+    if kx_expr_has_call(ke_a[eid]) == 1
+      return 1
+    end
+    return kx_expr_has_call(ke_b[eid])
+  elif k == 19
+    if kx_expr_has_call(ke_a[eid]) == 1
+      return 1
+    elif kx_expr_has_call(ke_b[eid]) == 1
+      return 1
+    end
+    return kx_expr_has_call(ke_c[eid])
+  elif k == 20
+    return kx_expr_has_call(ke_a[eid])
+  end
+  return 0
+end
+
+fn kx_expr_is_pure_loop_addend(eid)
+  if eid < 0
+    return 0
+  end
+  k = ke_kind[eid]
+  if k == 1
+    return 1
+  elif k == 2
+    return 1
+  elif k == 3
+    if kc_expr_is_f64(eid) == 1
+      return 0
+    end
+    return kx_expr_is_pure_loop_addend(ke_a[eid])
+  elif k == 4
+    if kc_expr_is_f64(eid) == 1
+      return 0
+    end
+    op = ke_op[eid]
+    if op == 47
+      return 0
+    elif op == 37
+      return 0
+    end
+    if kx_expr_is_pure_loop_addend(ke_a[eid]) == 0
+      return 0
+    end
+    return kx_expr_is_pure_loop_addend(ke_b[eid])
+  elif k == 17
+    if kx_expr_is_pure_loop_addend(ke_a[eid]) == 0
+      return 0
+    end
+    return kx_expr_is_pure_loop_addend(ke_b[eid])
+  elif k == 18
+    if kx_expr_is_pure_loop_addend(ke_a[eid]) == 0
+      return 0
+    end
+    return kx_expr_is_pure_loop_addend(ke_b[eid])
+  elif k == 20
+    return kx_expr_is_pure_loop_addend(ke_a[eid])
+  end
+  return 0
+end
+
+fn kx_fold_int(eid)
+  # Sets kx_opt_meta[3] = 1 and returns int value if eid is a pure compile-time integer constant.
+  if eid < 0
+    kx_opt_meta[3] = 0
+    return 0
+  end
+  k = ke_kind[eid]
+  if k == 1
+    kx_opt_meta[3] = 1
+    return ke_a[eid]
+  elif k == 3
+    if kc_expr_is_f64(ke_a[eid]) == 1
+      kx_opt_meta[3] = 0
+      return 0
+    end
+    sv = kx_fold_int(ke_a[eid])
+    if kx_opt_meta[3] == 0
+      return 0
+    end
+    return 0 - sv
+  elif k == 4
+    if kc_expr_is_f64(ke_a[eid]) == 1
+      kx_opt_meta[3] = 0
+      return 0
+    elif kc_expr_is_f64(ke_b[eid]) == 1
+      kx_opt_meta[3] = 0
+      return 0
+    end
+    lv = kx_fold_int(ke_a[eid])
+    if kx_opt_meta[3] == 0
+      return 0
+    end
+    rv = kx_fold_int(ke_b[eid])
+    if kx_opt_meta[3] == 0
+      return 0
+    end
+    op = ke_op[eid]
+    if op == 43
+      kx_opt_meta[3] = 1
+      return lv + rv
+    elif op == 45
+      kx_opt_meta[3] = 1
+      return lv - rv
+    elif op == 42
+      kx_opt_meta[3] = 1
+      return lv * rv
+    elif op == 47
+      if rv == 0
+        kx_opt_meta[3] = 0
+        return 0
+      end
+      if rv == (0 - 1)
+        if lv == (0 - 9223372036854775807 - 1)
+          kx_opt_meta[3] = 0
+          return 0
+        end
+      end
+      kx_opt_meta[3] = 1
+      return lv / rv
+    elif op == 37
+      if rv == 0
+        kx_opt_meta[3] = 0
+        return 0
+      end
+      if rv == (0 - 1)
+        if lv == (0 - 9223372036854775807 - 1)
+          kx_opt_meta[3] = 0
+          return 0
+        end
+      end
+      kx_opt_meta[3] = 1
+      return lv % rv
+    end
+  elif k == 20
+    if kc_expr_is_f64(ke_a[eid]) == 1
+      kx_opt_meta[3] = 0
+      return 0
+    end
+    sv = kx_fold_int(ke_a[eid])
+    if kx_opt_meta[3] == 0
+      return 0
+    end
+    if sv < 0
+      return 0 - sv
+    end
+    return sv
+  end
+  kx_opt_meta[3] = 0
+  return 0
+end
+
+fn kx_match_affine(eid, lvar)
+  # Matches c1 * lvar + c0 (integer only). Stores c1 in kx_fold_val[0], c0 in kx_fold_val[1].
+  if eid < 0
+    return 0
+  end
+  if kc_expr_is_f64(eid) == 1
+    return 0
+  end
+  k = ke_kind[eid]
+  if k == 2
+    if kc_tok_same(ke_a[eid], lvar) == 1
+      kx_fold_val[0] = 1
+      kx_fold_val[1] = 0
+      return 1
+    end
+    return 0
+  end
+  cv = kx_fold_int(eid)
+  if kx_opt_meta[3] == 1
+    kx_fold_val[0] = 0
+    kx_fold_val[1] = cv
+    return 1
+  end
+  if k == 4
+    op = ke_op[eid]
+    la = ke_a[eid]
+    rb = ke_b[eid]
+    if op == 42
+      rv = kx_fold_int(rb)
+      if kx_opt_meta[3] == 1
+        if ke_kind[la] == 2
+          if kc_tok_same(ke_a[la], lvar) == 1
+            kx_fold_val[0] = rv
+            kx_fold_val[1] = 0
+            return 1
+          end
+        end
+      end
+      lv = kx_fold_int(la)
+      if kx_opt_meta[3] == 1
+        if ke_kind[rb] == 2
+          if kc_tok_same(ke_a[rb], lvar) == 1
+            kx_fold_val[0] = lv
+            kx_fold_val[1] = 0
+            return 1
+          end
+        end
+      end
+      return 0
+    elif op == 43
+      if kx_match_affine(la, lvar) == 1
+        a1 = kx_fold_val[0]
+        a0 = kx_fold_val[1]
+        if kx_match_affine(rb, lvar) == 1
+          kx_fold_val[0] = a1 + kx_fold_val[0]
+          kx_fold_val[1] = a0 + kx_fold_val[1]
+          return 1
+        end
+      end
+      return 0
+    elif op == 45
+      if kx_match_affine(la, lvar) == 1
+        a1 = kx_fold_val[0]
+        a0 = kx_fold_val[1]
+        if kx_match_affine(rb, lvar) == 1
+          kx_fold_val[0] = a1 - kx_fold_val[0]
+          kx_fold_val[1] = a0 - kx_fold_val[1]
+          return 1
+        end
+      end
+      return 0
+    end
+  end
+  return 0
+end
+
+fn kx_match_acc_affine(rhs, acc_t, lvar)
+  # Matches left-associative chains: acc +/- affine1 +/- affine2 ...
+  # Stores net c1 in kx_fold_val[0], net c0 in kx_fold_val[1].
+  if rhs < 0
+    return 0
+  end
+  if kc_expr_is_f64(rhs) == 1
+    return 0
+  end
+  rk = ke_kind[rhs]
+  if rk == 2
+    if kc_tok_same(ke_a[rhs], acc_t) == 1
+      kx_fold_val[0] = 0
+      kx_fold_val[1] = 0
+      return 1
+    end
+    return 0
+  end
+  if rk == 4
+    rop = ke_op[rhs]
+    if rop == 43
+      if kx_match_acc_affine(ke_a[rhs], acc_t, lvar) == 1
+        a1 = kx_fold_val[0]
+        a0 = kx_fold_val[1]
+        if kx_match_affine(ke_b[rhs], lvar) == 1
+          kx_fold_val[0] = a1 + kx_fold_val[0]
+          kx_fold_val[1] = a0 + kx_fold_val[1]
+          return 1
+        end
+      end
+    elif rop == 45
+      if kx_match_acc_affine(ke_a[rhs], acc_t, lvar) == 1
+        a1 = kx_fold_val[0]
+        a0 = kx_fold_val[1]
+        if kx_match_affine(ke_b[rhs], lvar) == 1
+          kx_fold_val[0] = a1 - kx_fold_val[0]
+          kx_fold_val[1] = a0 - kx_fold_val[1]
+          return 1
+        end
+      end
+    end
+  end
+  return 0
+end
+
+fn kx_tri64(n)
+  if (n & 1) == 0
+    return (n / 2) * (n - 1)
+  end
+  return n * ((n - 1) / 2)
+end
+
+fn kx_s2_64(n)
+  inv3 = 0 - 0x5555555555555555
+  return kx_tri64(n) * (n + n - 1) * inv3
+end
+
+fn kx_s3_64(n)
+  t = kx_tri64(n)
+  return t * t
+end
+
+fn kx_is_lvar_sq(eid, lvar)
+  if eid < 0
+    return 0
+  end
+  if kc_expr_is_f64(eid) == 1
+    return 0
+  end
+  if ke_kind[eid] == 4
+    if ke_op[eid] == 42
+      if ke_kind[ke_a[eid]] == 2
+        if ke_kind[ke_b[eid]] == 2
+          if kc_tok_same(ke_a[ke_a[eid]], lvar) == 1
+            if kc_tok_same(ke_a[ke_b[eid]], lvar) == 1
+              return 1
+            end
+          end
+        end
+      end
+    end
+  end
+  return 0
+end
+
+fn kx_is_lvar_cube(eid, lvar)
+  if eid < 0
+    return 0
+  end
+  if kc_expr_is_f64(eid) == 1
+    return 0
+  end
+  if ke_kind[eid] == 4
+    if ke_op[eid] == 42
+      if kx_is_lvar_sq(ke_a[eid], lvar) == 1
+        if ke_kind[ke_b[eid]] == 2
+          if kc_tok_same(ke_a[ke_b[eid]], lvar) == 1
+            return 1
+          end
+        end
+      elif kx_is_lvar_sq(ke_b[eid], lvar) == 1
+        if ke_kind[ke_a[eid]] == 2
+          if kc_tok_same(ke_a[ke_a[eid]], lvar) == 1
+            return 1
+          end
+        end
+      end
+    end
+  end
+  return 0
+end
+
+fn kx_match_lcg(rhs, acc_t)
+  # Matches (acc * A), (acc * A + C), or (acc * A - C) where A, C are integer constants.
+  # Stores A in kx_fold_val[0], signed C in kx_fold_val[1].
+  if rhs < 0
+    return 0
+  end
+  if kc_expr_is_f64(rhs) == 1
+    return 0
+  end
+  if ke_kind[rhs] != 4
+    return 0
+  end
+  op = ke_op[rhs]
+  mul_e = 0 - 1
+  c_val = 0
+  if op == 42
+    mul_e = rhs
+    c_val = 0
+  elif op == 43
+    cv = kx_fold_int(ke_b[rhs])
+    if kx_opt_meta[3] == 1
+      mul_e = ke_a[rhs]
+      c_val = cv
+    else
+      cv = kx_fold_int(ke_a[rhs])
+      if kx_opt_meta[3] == 1
+        mul_e = ke_b[rhs]
+        c_val = cv
+      else
+        return 0
+      end
+    end
+  elif op == 45
+    cv = kx_fold_int(ke_b[rhs])
+    if kx_opt_meta[3] == 1
+      mul_e = ke_a[rhs]
+      c_val = 0 - cv
+    else
+      return 0
+    end
+  else
+    return 0
+  end
+  if mul_e < 0
+    return 0
+  end
+  if ke_kind[mul_e] != 4
+    return 0
+  end
+  if ke_op[mul_e] != 42
+    return 0
+  end
+  la = ke_a[mul_e]
+  rb = ke_b[mul_e]
+  if ke_kind[la] == 2
+    if kc_tok_same(ke_a[la], acc_t) == 1
+      av = kx_fold_int(rb)
+      if kx_opt_meta[3] == 1
+        kx_fold_val[0] = av
+        kx_fold_val[1] = c_val
+        return 1
+      end
+    end
+  end
+  if ke_kind[rb] == 2
+    if kc_tok_same(ke_a[rb], acc_t) == 1
+      av = kx_fold_int(la)
+      if kx_opt_meta[3] == 1
+        kx_fold_val[0] = av
+        kx_fold_val[1] = c_val
+        return 1
+      end
+    end
+  end
+  return 0
+end
+
+fn kx_emit_poly_sum(src_reg, kind)
+  # Computes exact mod 2^64 S2(n) (kind==2) or S3(n) (kind==3) from src_reg into RAX.
+  # Preserves src_reg (if not RAX/RCX/R8/R9), R12, R13, R14, R15, RBX.
+  kx_mov_r64_r64(9, src_reg)
+  kx_mov_r64_r64(0, src_reg)
+  kx_mov_r64_r64(1, 0)
+  kx_sub_r64_imm(1, 1)
+  kx_mov_r64_r64(8, 0)
+  kx_and_r64_imm(8, 1)
+  l_peven = kx_new_lbl()
+  l_pmul = kx_new_lbl()
+  kx_test_r64(8)
+  kx_jcc(4, l_peven)
+  kx_sar_r64_imm(1, 1)
+  kx_jmp(l_pmul)
+  kx_lbl_def(l_peven)
+  kx_sar_r64_imm(0, 1)
+  kx_lbl_def(l_pmul)
+  kx_imul_r64_r64(0, 1)
+  if kind == 2
+    kx_add_r64_r64(9, 9)
+    kx_sub_r64_imm(9, 1)
+    kx_imul_r64_r64(0, 9)
+    kx_mov_r64_imm(8, 0 - 0x5555555555555555)
+    kx_imul_r64_r64(0, 8)
+  elif kind == 3
+    kx_imul_r64_r64(0, 0)
+  end
+  return 0
+end
+
+fn kx_emit_int_bin_imm(op, imm)
+  if op == 43
+    if imm != 0
+      kx_add_r64_imm(0, imm)
+    end
+  elif op == 45
+    if imm != 0
+      kx_sub_r64_imm(0, imm)
+    end
+  elif op == 42
+    if imm == 0
+      kx_mov_r64_imm(0, 0)
+    elif imm == 1
+      return 0
+    elif imm == (0 - 1)
+      kx_neg_r64(0)
+    else
+      sh = kx_pow2_shift(imm)
+      if sh > 0
+        kx_shl_r64_imm(0, sh)
+      else
+        kx_imul_r64_imm(0, 0, imm)
+      end
+    end
+  elif op == 47
+    if imm == 1
+      return 0
+    end
+    kx_mov_r64_imm(1, imm)
+    kx_emit_int_div(0)
+  elif op == 37
+    kx_mov_r64_imm(1, imm)
+    kx_emit_int_div(1)
+  end
+  return 0
+end
+
+fn kx_emit_dot_s4_simd(va, vb, avx2_known)
+  # Emits AVX2 (16-wide, fully unrolled for N<=256 & N%16==0) or scalar fallback for s4[N] dot product.
+  # Preserves R12, R13, R14, RBX (only touches RAX, RCX, RDX, RSI, RDI, R8, R9, XMM0..2/YMM0..2).
+  vlen = kv_vlen[va]
+  if kv_kind[va] == 13
+    kx_lea(6, 14, kv_slot[va])
+  else
+    kx_mov_r64_ro(6, kv_slot[va])
+  end
+  if kv_kind[vb] == 13
+    kx_lea(7, 14, kv_slot[vb])
+  else
+    kx_mov_r64_ro(7, kv_slot[vb])
+  end
+  if vlen >= 16
+    l_scalar = kx_new_lbl()
+    l_done = kx_new_lbl()
+    l_try_a2 = kx_new_lbl()
+    l_vnni_tail = kx_new_lbl()
+    if avx2_known == 0
+      kx_load8u(8, 14, kx_opt_meta[0])
+      kx_test_r64(8)
+      kx_jcc(4, l_scalar)
+      # Prefer AVX-512 VNNI (bit 1) for vlen >= 64
+      if vlen >= 64
+        kx_mov_r64_r64(9, 8)
+        kx_and_r64_imm(9, 2)
+        kx_test_r64(9)
+        kx_jcc(4, l_try_a2)
+        kx_mov_r64_imm(0, 8)
+        kx_vpbroadcastb_zmm_r32(7, 0)
+        kx_vpxord_zmm(0, 0, 0)
+        kx_vpxord_zmm(3, 3, 3)
+        kx_vpxord_zmm(4, 4, 4)
+        kx_vpxord_zmm(5, 5, 5)
+        if vlen <= 256
+          if (vlen & 63) == 0
+            off = 0
+            sel = 0
+            while off < vlen
+              kx_vmovdqu8_load_zmm(1, 6, off)
+              kx_vmovdqu8_load_zmm(2, 7, off)
+              kx_vpaddb_zmm(1, 1, 7)
+              if sel == 0
+                kx_vpdpbusd_zmm(0, 1, 2)
+                kx_vpdpbusd_zmm(3, 7, 2)
+                sel = 1
+              else
+                kx_vpdpbusd_zmm(4, 1, 2)
+                kx_vpdpbusd_zmm(5, 7, 2)
+                sel = 0
+              end
+              off = off + 64
+            end
+          else
+            n64 = vlen & (0 - 64)
+            kx_mov_r64_imm(1, 0)
+            kx_mov_r64_imm(2, n64)
+            l_zv = kx_new_lbl()
+            kx_lbl_def(l_zv)
+            kx_vmovdqu8_load_zmm(1, 6, 0)
+            kx_vmovdqu8_load_zmm(2, 7, 0)
+            kx_vpaddb_zmm(1, 1, 7)
+            kx_vpdpbusd_zmm(0, 1, 2)
+            kx_vpdpbusd_zmm(3, 7, 2)
+            kx_add_r64_imm(6, 64)
+            kx_add_r64_imm(7, 64)
+            kx_add_r64_imm(1, 64)
+            kx_cmp_r64_r64(1, 2)
+            kx_jcc(12, l_zv)
+          end
+        else
+          n128 = vlen & (0 - 128)
+          if n128 > 0
+            kx_mov_r64_imm(1, 0)
+            kx_mov_r64_imm(2, n128)
+            l_zv = kx_new_lbl()
+            kx_lbl_def(l_zv)
+            kx_vmovdqu8_load_zmm(1, 6, 0)
+            kx_vmovdqu8_load_zmm(2, 7, 0)
+            kx_vpaddb_zmm(1, 1, 7)
+            kx_vpdpbusd_zmm(0, 1, 2)
+            kx_vpdpbusd_zmm(3, 7, 2)
+            kx_vmovdqu8_load_zmm(1, 6, 64)
+            kx_vmovdqu8_load_zmm(2, 7, 64)
+            kx_vpaddb_zmm(1, 1, 7)
+            kx_vpdpbusd_zmm(4, 1, 2)
+            kx_vpdpbusd_zmm(5, 7, 2)
+            kx_add_r64_imm(6, 128)
+            kx_add_r64_imm(7, 128)
+            kx_add_r64_imm(1, 128)
+            kx_cmp_r64_r64(1, 2)
+            kx_jcc(12, l_zv)
+          end
+          if (vlen & 64) != 0
+            kx_vmovdqu8_load_zmm(1, 6, 0)
+            kx_vmovdqu8_load_zmm(2, 7, 0)
+            kx_vpaddb_zmm(1, 1, 7)
+            kx_vpdpbusd_zmm(0, 1, 2)
+            kx_vpdpbusd_zmm(3, 7, 2)
+          end
+        end
+        kx_vpaddd_zmm(0, 0, 4)
+        kx_vpaddd_zmm(3, 3, 5)
+        kx_vpsubd_zmm(0, 0, 3)
+        kx_vextracti32x8(1, 0, 1)
+        kx_vpaddd_ymm(0, 0, 1)
+        kx_vextracti128(1, 0, 1)
+        kx_vpaddd_xmm(0, 0, 1)
+        kx_vpshufd_xmm(1, 0, 0x4E)
+        kx_vpaddd_xmm(0, 0, 1)
+        kx_vpshufd_xmm(1, 0, 0xB1)
+        kx_vpaddd_xmm(0, 0, 1)
+        kx_vmovd_r32_xmm(0, 0)
+        kx_movsxd_r64_r32(0, 0)
+        kx_vzeroupper()
+        if (vlen & 63) != 0
+          # Scalar tail for remaining <64 elements (reset base ptrs)
+          if kv_kind[va] == 13
+            kx_lea(6, 14, kv_slot[va])
+          else
+            kx_mov_r64_ro(6, kv_slot[va])
+          end
+          if kv_kind[vb] == 13
+            kx_lea(7, 14, kv_slot[vb])
+          else
+            kx_mov_r64_ro(7, kv_slot[vb])
+          end
+          kx_mov_r64_imm(1, vlen & (0 - 64))
+          kx_mov_r64_imm(2, vlen)
+          kx_lbl_def(l_vnni_tail)
+          kx_load8s_idx(8, 6, 1)
+          kx_load8s_idx(9, 7, 1)
+          kx_imul_r64_r64(8, 9)
+          kx_add_r64_r64(0, 8)
+          kx_add_r64_imm(1, 1)
+          kx_cmp_r64_r64(1, 2)
+          kx_jcc(12, l_vnni_tail)
+        end
+        kx_jmp(l_done)
+        kx_lbl_def(l_try_a2)
+      end
+    end
+    kx_vpxor_ymm(0, 0, 0)
+    if vlen <= 256
+      if (vlen & 15) == 0
+        # Fully unrolled straight-line AVX2 (zero loop branches)
+        off = 0
+        while off < vlen
+          kx_vpmovsxbw_disp(1, 6, off)
+          kx_vpmovsxbw_disp(2, 7, off)
+          kx_vpmaddwd_ymm(1, 1, 2)
+          kx_vpaddd_ymm(0, 0, 1)
+          off = off + 16
+        end
+      else
+        n16 = vlen & (0 - 16)
+        kx_mov_r64_imm(1, 0)
+        kx_mov_r64_imm(2, n16)
+        l_av = kx_new_lbl()
+        kx_lbl_def(l_av)
+        kx_vpmovsxbw_idx(1, 6, 1)
+        kx_vpmovsxbw_idx(2, 7, 1)
+        kx_vpmaddwd_ymm(1, 1, 2)
+        kx_vpaddd_ymm(0, 0, 1)
+        kx_add_r64_imm(1, 16)
+        kx_cmp_r64_r64(1, 2)
+        kx_jcc(12, l_av)
+      end
+    else
+      n16 = vlen & (0 - 16)
+      kx_mov_r64_imm(1, 0)
+      kx_mov_r64_imm(2, n16)
+      l_av = kx_new_lbl()
+      kx_lbl_def(l_av)
+      kx_vpmovsxbw_idx(1, 6, 1)
+      kx_vpmovsxbw_idx(2, 7, 1)
+      kx_vpmaddwd_ymm(1, 1, 2)
+      kx_vpaddd_ymm(0, 0, 1)
+      kx_add_r64_imm(1, 16)
+      kx_cmp_r64_r64(1, 2)
+      kx_jcc(12, l_av)
+    end
+    # Horizontal sum of 8 x i32 lanes in ymm0 -> sign-extended RAX (pure VEX, zero AVX-SSE stall)
+    kx_vextracti128(1, 0, 1)
+    kx_vpaddd_xmm(0, 0, 1)
+    kx_vpshufd_xmm(1, 0, 0x4E)
+    kx_vpaddd_xmm(0, 0, 1)
+    kx_vpshufd_xmm(1, 0, 0xB1)
+    kx_vpaddd_xmm(0, 0, 1)
+    kx_vmovd_r32_xmm(0, 0)
+    kx_movsxd_r64_r32(0, 0)
+    if avx2_known == 0
+      kx_vzeroupper()
+    end
+    if (vlen & 15) != 0
+      # Scalar tail for remaining elements
+      kx_mov_r64_imm(1, vlen & (0 - 16))
+      kx_mov_r64_imm(2, vlen)
+      l_tl = kx_new_lbl()
+      kx_lbl_def(l_tl)
+      kx_load8s_idx(8, 6, 1)
+      kx_load8s_idx(9, 7, 1)
+      kx_imul_r64_r64(8, 9)
+      kx_add_r64_r64(0, 8)
+      kx_add_r64_imm(1, 1)
+      kx_cmp_r64_r64(1, 2)
+      kx_jcc(12, l_tl)
+    end
+    if avx2_known == 0
+      kx_jmp(l_done)
+      kx_lbl_def(l_scalar)
+      kx_mov_r64_imm(0, 0)
+      kx_mov_r64_imm(1, 0)
+      kx_mov_r64_imm(2, vlen)
+      l_sc = kx_new_lbl()
+      kx_lbl_def(l_sc)
+      kx_load8s_idx(8, 6, 1)
+      kx_load8s_idx(9, 7, 1)
+      kx_imul_r64_r64(8, 9)
+      kx_add_r64_r64(0, 8)
+      kx_add_r64_imm(1, 1)
+      kx_cmp_r64_r64(1, 2)
+      kx_jcc(12, l_sc)
+      kx_lbl_def(l_done)
+    end
+    return 0
+  end
+  # Short vector (< 16 elements): compact scalar loop
+  kx_mov_r64_imm(0, 0)
+  kx_mov_r64_imm(1, 0)
+  kx_mov_r64_imm(2, vlen)
+  l_dot = kx_new_lbl()
+  kx_lbl_def(l_dot)
+  kx_load8s_idx(8, 6, 1)
+  kx_load8s_idx(9, 7, 1)
+  kx_imul_r64_r64(8, 9)
+  kx_add_r64_r64(0, 8)
+  kx_add_r64_imm(1, 1)
+  kx_cmp_r64_r64(1, 2)
+  kx_jcc(12, l_dot)
+  return 0
+end
+
+fn kx_load_slot(reg, off)
+  kx_load64(reg, 14, off)
+  return 0
+end
+
+fn kx_store_slot(reg, off)
+  kx_store64(14, off, reg)
+  return 0
+end
+
+fn kx_emit_int_div(is_rem)
+  # Inputs: RAX = dividend, RCX = divisor. Output: RAX = quotient or remainder.
+  # Traps on div/0 (exit 9). Handles INT64_MIN / -1 -> INT64_MIN and INT64_MIN % -1 -> 0.
+  kc_st[12] = 1
+  kx_test_r64(1)
+  kx_jcc(4, kc_st[15])
+  l_do_div = kx_new_lbl()
+  l_div_done = kx_new_lbl()
+  kx_cmp_r64_imm(1, 0 - 1)
+  kx_jcc(5, l_do_div)
+  kx_mov_r64_imm(11, 0x8000000000000000)
+  kx_cmp_r64_r64(0, 11)
+  kx_jcc(5, l_do_div)
+  if is_rem != 0
+    kx_mov_r64_imm(0, 0)
+  end
+  kx_jmp(l_div_done)
+  kx_lbl_def(l_do_div)
+  kx_cqo()
+  kx_idiv_r64(1)
+  if is_rem != 0
+    kx_mov_r64_r64(0, 2)
+  end
+  kx_lbl_def(l_div_done)
+  return 0
+end
+
+fn kx_emit_sendto_ro(fd_reg, ro_off, ln)
+  kx_mov_r64_r64(7, fd_reg)
+  kx_mov_r64_ro(6, ro_off)
+  kx_mov_r64_imm(2, ln)
+  kx_mov_r64_imm(10, 0x4000)
+  kx_mov_r64_imm(8, 0)
+  kx_mov_r64_imm(9, 0)
+  kx_mov_r64_imm(0, 44)
+  kx_syscall()
+  return 0
+end
+
+fn kx_emit_expr(eid)
+  k = ke_kind[eid]
+  if k == 1
+    kx_mov_r64_imm(0, ke_a[eid])
+    return 0
+  elif k == 2
+    ti = ke_a[eid]
+    rr = kx_reg_find(ti)
+    if rr >= 0
+      kx_mov_r64_r64(0, rr)
+      return 0
+    end
+    if kc_st[24] == 1
+      if kc_tok_same(ti, kc_st[20]) == 1
+        kx_load64(0, 5, 0 - 16)
+        return 0
+      end
+    end
+    vi = kc_find_var(ti)
+    if vi < 0
+      return kc_fail(kl_tok_line[ti], 5)
+    end
+    if kv_kind[vi] == 8
+      return kx_emit_expr(kv_slot[vi])
+    end
+    kx_load_slot(0, kv_slot[vi])
+    return 0
+  elif k == 17
+    # min(a, b)
+    if kx_emit_expr(ke_a[eid]) < 0
+      return 0 - 1
+    end
+    kx_sub_r64_imm(4, 16)
+    kx_store64(4, 0, 0)
+    if kx_emit_expr(ke_b[eid]) < 0
+      return 0 - 1
+    end
+    kx_mov_r64_r64(1, 0)
+    kx_load64(0, 4, 0)
+    kx_add_r64_imm(4, 16)
+    kx_cmp_r64_r64(0, 1)
+    kx_cmov(15, 0, 1)
+    return 0
+  elif k == 18
+    # max(a, b)
+    if kx_emit_expr(ke_a[eid]) < 0
+      return 0 - 1
+    end
+    kx_sub_r64_imm(4, 16)
+    kx_store64(4, 0, 0)
+    if kx_emit_expr(ke_b[eid]) < 0
+      return 0 - 1
+    end
+    kx_mov_r64_r64(1, 0)
+    kx_load64(0, 4, 0)
+    kx_add_r64_imm(4, 16)
+    kx_cmp_r64_r64(0, 1)
+    kx_cmov(12, 0, 1)
+    return 0
+  elif k == 19
+    # clamp(x, lo, hi)
+    if kx_emit_expr(ke_a[eid]) < 0
+      return 0 - 1
+    end
+    kx_sub_r64_imm(4, 32)
+    kx_store64(4, 0, 0)
+    if kx_emit_expr(ke_b[eid]) < 0
+      return 0 - 1
+    end
+    kx_store64(4, 8, 0)
+    if kx_emit_expr(ke_c[eid]) < 0
+      return 0 - 1
+    end
+    kx_mov_r64_r64(2, 0)
+    kx_load64(0, 4, 0)
+    kx_load64(1, 4, 8)
+    kx_add_r64_imm(4, 32)
+    kx_cmp_r64_r64(0, 1)
+    kx_cmov(12, 0, 1)
+    kx_cmp_r64_r64(0, 2)
+    kx_cmov(15, 0, 2)
+    return 0
+  elif k == 20
+    # abs(x): clear sign bit for f64, branchless neg/cmov for i64
+    if kx_emit_expr(ke_a[eid]) < 0
+      return 0 - 1
+    end
+    if kc_expr_is_f64(ke_a[eid]) == 1
+      kx_mov_r64_imm(1, 0x7FFFFFFFFFFFFFFF)
+      kx_and_r64_r64(0, 1)
+      return 0
+    end
+    kx_mov_r64_r64(1, 0)
+    kx_neg_r64(1)
+    kx_test_r64(0)
+    kx_cmov(12, 0, 1)
+    return 0
+  elif k == 21
+    # sqrt(x) -> sqrtsd
+    if kx_emit_expr(ke_a[eid]) < 0
+      return 0 - 1
+    end
+    if kc_expr_is_f64(ke_a[eid]) == 1
+      kx_movq_xmm_r64(0, 0)
+    else
+      kx_cvtsi2sd(0, 0)
+    end
+    kx_sqrtsd(0, 0)
+    kx_movq_r64_xmm(0, 0)
+    return 0
+  elif k == 22
+    # sin(x) -> cold Taylor helper (rdi=0)
+    if kx_emit_expr(ke_a[eid]) < 0
+      return 0 - 1
+    end
+    if kc_expr_is_f64(ke_a[eid]) == 0
+      kx_cvtsi2sd(0, 0)
+      kx_movq_r64_xmm(0, 0)
+    end
+    kc_st[33] = 1
+    kx_mov_r64_imm(7, 0)
+    kx_call(kc_st[34])
+    return 0
+  elif k == 23
+    # cos(x) -> cold Taylor helper (rdi=1)
+    if kx_emit_expr(ke_a[eid]) < 0
+      return 0 - 1
+    end
+    if kc_expr_is_f64(ke_a[eid]) == 0
+      kx_cvtsi2sd(0, 0)
+      kx_movq_r64_xmm(0, 0)
+    end
+    kc_st[33] = 1
+    kx_mov_r64_imm(7, 1)
+    kx_call(kc_st[34])
+    return 0
+  elif k == 24
+    # len(var)
+    lv = kc_find_var(ke_a[eid])
+    if lv < 0
+      return kc_fail(kl_tok_line[ke_a[eid]], 5)
+    end
+    kx_mov_r64_imm(0, kv_vlen[lv])
+    return 0
+  elif k == 16
+    # F64_LIT
+    kx_mov_r64_imm(0, ke_a[eid])
+    return 0
+  elif k == 3
+    if kx_emit_expr(ke_a[eid]) < 0
+      return 0 - 1
+    end
+    if kc_expr_is_f64(ke_a[eid]) == 1
+      kx_mov_r64_imm(1, 0x8000000000000000)
+      kx_xor_r64_r64(0, 1)
+    else
+      kx_neg_r64(0)
+    end
+    return 0
+  elif k == 4
+    lf = kc_expr_is_f64(ke_a[eid])
+    rf = kc_expr_is_f64(ke_b[eid])
+    is_fp = 0
+    if lf == 1
+      is_fp = 1
+    elif rf == 1
+      is_fp = 1
+    end
+    op = ke_op[eid]
+    if is_fp == 0
+      # Constant fold entire integer subtree
+      fv = kx_fold_int(eid)
+      if kx_opt_meta[3] == 1
+        kx_mov_r64_imm(0, fv)
+        return 0
+      end
+      # Fast path: constant RHS (zero stack spill, pow2 shift, imm32 ALU)
+      rv = kx_fold_int(ke_b[eid])
+      if kx_opt_meta[3] == 1
+        if kx_fit_i32(rv) == 1
+          if op == 42
+            if rv == 0
+              if kc_expr_has_effect(ke_a[eid]) == 0
+                kx_mov_r64_imm(0, 0)
+                return 0
+              end
+            end
+          end
+          # Single-instruction LEA for reg_var +/- imm32
+          if ke_kind[ke_a[eid]] == 2
+            lreg = kx_reg_find(ke_a[ke_a[eid]])
+            if lreg >= 0
+              if lreg != 4
+                if lreg != 5
+                  if op == 43
+                    if rv == 0
+                      kx_mov_r64_r64(0, lreg)
+                    else
+                      kx_lea(0, lreg, rv)
+                    end
+                    return 0
+                  elif op == 45
+                    if rv == 0
+                      kx_mov_r64_r64(0, lreg)
+                    elif kx_fit_i32(0 - rv) == 1
+                      kx_lea(0, lreg, 0 - rv)
+                    else
+                      kx_mov_r64_r64(0, lreg)
+                      kx_sub_r64_imm(0, rv)
+                    end
+                    return 0
+                  end
+                end
+              end
+            end
+          end
+          if kx_emit_expr(ke_a[eid]) < 0
+            return 0 - 1
+          end
+          kx_emit_int_bin_imm(op, rv)
+          return 0
+        end
+      end
+      # Fast path: commutative constant LHS (+ or *)
+      if op == 43
+        lv = kx_fold_int(ke_a[eid])
+        if kx_opt_meta[3] == 1
+          if kx_fit_i32(lv) == 1
+            if kx_emit_expr(ke_b[eid]) < 0
+              return 0 - 1
+            end
+            kx_emit_int_bin_imm(43, lv)
+            return 0
+          end
+        end
+      elif op == 42
+        lv = kx_fold_int(ke_a[eid])
+        if kx_opt_meta[3] == 1
+          if kx_fit_i32(lv) == 1
+            if lv == 0
+              if kc_expr_has_effect(ke_b[eid]) == 0
+                kx_mov_r64_imm(0, 0)
+                return 0
+              end
+            end
+            if kx_emit_expr(ke_b[eid]) < 0
+              return 0 - 1
+            end
+            kx_emit_int_bin_imm(42, lv)
+            return 0
+          end
+        end
+      end
+      # Fast path: VAR RHS directly from register or memory (zero stack spill!)
+      if ke_kind[ke_b[eid]] == 2
+        if op == 43
+          if kx_emit_expr(ke_a[eid]) < 0
+            return 0 - 1
+          end
+          rt = ke_a[ke_b[eid]]
+          rr = kx_reg_find(rt)
+          if rr >= 0
+            kx_add_r64_r64(0, rr)
+            return 0
+          end
+          if kc_st[24] == 1
+            if kc_tok_same(rt, kc_st[20]) == 1
+              kx_add_r64_m64(0, 5, 0 - 16)
+              return 0
+            end
+          end
+          rvi = kc_find_var(rt)
+          if rvi >= 0
+            if kv_kind[rvi] != 8
+              kx_add_r64_m64(0, 14, kv_slot[rvi])
+              return 0
+            end
+          end
+        elif op == 45
+          if kx_emit_expr(ke_a[eid]) < 0
+            return 0 - 1
+          end
+          rt = ke_a[ke_b[eid]]
+          rr = kx_reg_find(rt)
+          if rr >= 0
+            kx_sub_r64_r64(0, rr)
+            return 0
+          end
+          if kc_st[24] == 1
+            if kc_tok_same(rt, kc_st[20]) == 1
+              kx_sub_r64_m64(0, 5, 0 - 16)
+              return 0
+            end
+          end
+          rvi = kc_find_var(rt)
+          if rvi >= 0
+            if kv_kind[rvi] != 8
+              kx_sub_r64_m64(0, 14, kv_slot[rvi])
+              return 0
+            end
+          end
+        elif op == 42
+          if kx_emit_expr(ke_a[eid]) < 0
+            return 0 - 1
+          end
+          rt = ke_a[ke_b[eid]]
+          rr = kx_reg_find(rt)
+          if rr >= 0
+            kx_imul_r64_r64(0, rr)
+            return 0
+          end
+          if kc_st[24] == 1
+            if kc_tok_same(rt, kc_st[20]) == 1
+              kx_imul_r64_m64(0, 5, 0 - 16)
+              return 0
+            end
+          end
+          rvi = kc_find_var(rt)
+          if rvi >= 0
+            if kv_kind[rvi] != 8
+              kx_imul_r64_m64(0, 14, kv_slot[rvi])
+              return 0
+            end
+          end
+        end
+      end
+      # Fast path: recursive CALL op CALL (e.g., fib(n-1) + fib(n-2)) using callee-saved R12
+      if kx_expr_has_call(ke_b[eid]) == 1
+        if op == 43
+          if kx_emit_expr(ke_a[eid]) < 0
+            return 0 - 1
+          end
+          kx_push(12)
+          kx_mov_r64_r64(12, 0)
+          if kx_emit_expr(ke_b[eid]) < 0
+            return 0 - 1
+          end
+          kx_add_r64_r64(0, 12)
+          kx_pop(12)
+          return 0
+        elif op == 42
+          if kx_emit_expr(ke_a[eid]) < 0
+            return 0 - 1
+          end
+          kx_push(12)
+          kx_mov_r64_r64(12, 0)
+          if kx_emit_expr(ke_b[eid]) < 0
+            return 0 - 1
+          end
+          kx_imul_r64_r64(0, 12)
+          kx_pop(12)
+          return 0
+        end
+      end
+    end
+    if kx_emit_expr(ke_a[eid]) < 0
+      return 0 - 1
+    end
+    kx_sub_r64_imm(4, 16)
+    kx_store64(4, 0, 0)
+    if kx_emit_expr(ke_b[eid]) < 0
+      return 0 - 1
+    end
+    kx_mov_r64_r64(1, 0)
+    kx_load64(0, 4, 0)
+    kx_add_r64_imm(4, 16)
+    if is_fp == 1
+      if lf == 1
+        kx_movq_xmm_r64(0, 0)
+      else
+        kx_cvtsi2sd(0, 0)
+      end
+      if rf == 1
+        kx_movq_xmm_r64(1, 1)
+      else
+        kx_cvtsi2sd(1, 1)
+      end
+      if op == 43
+        kx_sd_op(0x58, 0, 1)
+      elif op == 45
+        kx_sd_op(0x5C, 0, 1)
+      elif op == 42
+        kx_sd_op(0x59, 0, 1)
+      elif op == 47
+        kx_sd_op(0x5E, 0, 1)
+      else
+        return kc_fail(0, 1)
+      end
+      kx_movq_r64_xmm(0, 0)
+      return 0
+    end
+    if op == 43
+      kx_add_r64_r64(0, 1)
+    elif op == 45
+      kx_sub_r64_r64(0, 1)
+    elif op == 42
+      kx_imul_r64_r64(0, 1)
+    elif op == 47
+      kx_emit_int_div(0)
+    elif op == 37
+      kx_emit_int_div(1)
+    end
+    return 0
+  elif k == 5
+    ri = ke_a[eid]
+    if kx_emit_expr(ke_b[eid]) < 0
+      return 0 - 1
+    end
+    kx_call(kr_lbl[ri])
+    return 0
+  elif k == 8
+    # Dot product: (a * b) over two s4[N] vectors (AVX2 16-wide unrolled + scalar fallback)
+    ta = ke_a[eid]
+    tb = ke_b[eid]
+    va = kc_find_var(ta)
+    vb = kc_find_var(tb)
+    if va < 0
+      return kc_fail(kl_tok_line[ta], 5)
+    elif vb < 0
+      return kc_fail(kl_tok_line[tb], 5)
+    elif kv_kind[va] != 4
+      if kv_kind[va] != 13
+        return kc_fail(kl_tok_line[ta], 1)
+      end
+    end
+    if kv_kind[vb] != 4
+      if kv_kind[vb] != 13
+        return kc_fail(kl_tok_line[tb], 1)
+      end
+    end
+    if kv_vlen[va] != kv_vlen[vb]
+      return kc_fail(kl_tok_line[ta], 1)
+    end
+    kx_emit_dot_s4_simd(va, vb, 0)
+    return 0
+  elif k == 9
+    # find_byte(str_var, byte_expr) -> idx or -1
+    sv = ke_a[eid]
+    vi = kc_find_var(sv)
+    if vi < 0
+      return kc_fail(kl_tok_line[sv], 5)
+    elif kv_kind[vi] != 5
+      return kc_fail(kl_tok_line[sv], 1)
+    end
+    if kx_emit_expr(ke_b[eid]) < 0
+      return 0 - 1
+    end
+    kx_mov_r64_r64(8, 0)
+    kx_mov_r64_ro(6, kv_slot[vi])
+    kx_mov_r64_imm(7, kv_vlen[vi])
+    kx_mov_r64_imm(1, 0)
+    l_fb = kx_new_lbl()
+    l_fb_miss = kx_new_lbl()
+    l_fb_end = kx_new_lbl()
+    l_fb_ret = kx_new_lbl()
+    kx_lbl_def(l_fb)
+    kx_cmp_r64_r64(1, 7)
+    kx_jcc(13, l_fb_miss)
+    kx_load8u_idx(9, 6, 1)
+    kx_cmp_r64_r64(9, 8)
+    kx_jcc(4, l_fb_end)
+    kx_add_r64_imm(1, 1)
+    kx_jmp(l_fb)
+    kx_lbl_def(l_fb_miss)
+    kx_mov_r64_imm(0, 0 - 1)
+    kx_jmp(l_fb_ret)
+    kx_lbl_def(l_fb_end)
+    kx_mov_r64_r64(0, 1)
+    kx_lbl_def(l_fb_ret)
+    return 0
+  elif k == 12
+    # nproc() -> sched_getaffinity(0, 128, rsp) popcnt (fallback 1)
+    kx_sub_r64_imm(4, 128)
+    kx_mov_r64_imm(7, 0)
+    kx_mov_r64_imm(6, 128)
+    kx_mov_r64_r64(2, 4)
+    kx_mov_r64_imm(0, 204)
+    kx_syscall()
+    l_np_ok = kx_new_lbl()
+    l_np_lp = kx_new_lbl()
+    l_np_b = kx_new_lbl()
+    l_np_done = kx_new_lbl()
+    kx_test_r64(0)
+    kx_jcc(15, l_np_ok)
+    kx_mov_r64_imm(0, 1)
+    kx_jmp(l_np_done)
+    kx_lbl_def(l_np_ok)
+    kx_mov_r64_r64(2, 0)
+    kx_mov_r64_imm(0, 0)
+    kx_mov_r64_imm(1, 0)
+    kx_mov_r64_imm(10, 1)
+    kx_lbl_def(l_np_lp)
+    kx_cmp_r64_r64(1, 2)
+    kx_jcc(13, l_np_done)
+    kx_load8u_idx(8, 4, 1)
+    kx_mov_r64_imm(9, 8)
+    kx_lbl_def(l_np_b)
+    kx_mov_r64_r64(11, 8)
+    kx_and_r64_r64(11, 10)
+    kx_add_r64_r64(0, 11)
+    kx_shr_r64_imm(8, 1)
+    kx_sub_r64_imm(9, 1)
+    kx_test_r64(9)
+    kx_jcc(5, l_np_b)
+    kx_add_r64_imm(1, 1)
+    kx_jmp(l_np_lp)
+    kx_lbl_def(l_np_done)
+    kx_add_r64_imm(4, 128)
+    return 0
+  elif k == 13
+    # clock_ns() -> clock_gettime(CLOCK_MONOTONIC=1, rsp)
+    kx_sub_r64_imm(4, 16)
+    kx_mov_r64_imm(7, 1)
+    kx_mov_r64_r64(6, 4)
+    kx_mov_r64_imm(0, 228)
+    kx_syscall()
+    kx_load64(0, 4, 0)
+    kx_load64(1, 4, 8)
+    kx_mov_r64_imm(2, 1000000000)
+    kx_imul_r64_r64(0, 2)
+    kx_add_r64_r64(0, 1)
+    kx_add_r64_imm(4, 16)
+    return 0
+  elif k == 26
+    # clock_ns() duplicate AST kind
+    kx_sub_r64_imm(4, 16)
+    kx_mov_r64_imm(7, 1)
+    kx_mov_r64_r64(6, 4)
+    kx_mov_r64_imm(0, 228)
+    kx_syscall()
+    kx_load64(0, 4, 0)
+    kx_load64(1, 4, 8)
+    kx_mov_r64_imm(2, 1000000000)
+    kx_imul_r64_r64(0, 2)
+    kx_add_r64_r64(0, 1)
+    kx_add_r64_imm(4, 16)
+    return 0
+  elif k == 14
+    # buf[idx] unsigned byte read with runtime bounds check
+    bt = ke_a[eid]
+    vi = kc_find_var(bt)
+    if vi < 0
+      return kc_fail(kl_tok_line[bt], 5)
+    elif kv_kind[vi] != 7
+      return kc_fail(kl_tok_line[bt], 1)
+    end
+    if kx_emit_expr(ke_b[eid]) < 0
+      return 0 - 1
+    end
+    kc_st[11] = 1
+    kx_test_r64(0)
+    kx_jcc(12, kc_st[14])
+    kx_mov_r64_imm(1, kv_vlen[vi])
+    kx_cmp_r64_r64(0, 1)
+    kx_jcc(13, kc_st[14])
+    kx_lea(2, 14, kv_slot[vi])
+    kx_load8u_idx(0, 2, 0)
+    return 0
+  elif k == 15
+    # tbl.field[idx] i64 read with runtime bounds check
+    tt = ke_a[eid]
+    ft = ke_b[eid]
+    ti = kc_find_table(tt)
+    if ti < 0
+      return kc_fail(kl_tok_line[tt], 5)
+    end
+    fi = kc_find_tfield(ti, ft)
+    if fi < 0
+      return kc_fail(kl_tok_line[ft], 5)
+    end
+    if kx_emit_expr(ke_c[eid]) < 0
+      return 0 - 1
+    end
+    kc_st[11] = 1
+    kx_test_r64(0)
+    kx_jcc(12, kc_st[14])
+    kx_mov_r64_imm(1, ktb_len[ti])
+    kx_cmp_r64_r64(0, 1)
+    kx_jcc(13, kc_st[14])
+    kx_shl_r64_imm(0, 3)
+    kx_lea(2, 14, ktf_slot[fi])
+    kx_add_r64_r64(2, 0)
+    kx_load64(0, 2, 0)
+    return 0
+  elif k == 10
+    # json_int(str_var, "key") -> signed int64 or 0
+    sv = ke_a[eid]
+    vi = kc_find_var(sv)
+    if vi < 0
+      return kc_fail(kl_tok_line[sv], 5)
+    elif kv_kind[vi] != 5
+      return kc_fail(kl_tok_line[sv], 1)
+    end
+    kc_st[27] = 1
+    kx_mov_r64_ro(7, kv_slot[vi])
+    kx_mov_r64_imm(6, kv_vlen[vi])
+    kx_mov_r64_ro(2, ke_b[eid])
+    kx_mov_r64_imm(1, ke_c[eid])
+    kx_call(kc_st[26])
+    return 0
+  elif k == 6
+    # Dead arm elimination when condition is constant
+    cv = kx_fold_int(ke_a[eid])
+    if kx_opt_meta[3] == 1
+      if cv > 0
+        return kx_emit_expr(ke_b[eid])
+      elif cv < 0
+        return kx_emit_expr(ke_d[eid])
+      end
+      return kx_emit_expr(ke_c[eid])
+    end
+    # Direct cmp reg, imm32 when condition is (reg_var - imm32)
+    cmp_fast = 0
+    cmp_imm = 0
+    cmp_reg = 0 - 1
+    if ke_kind[ke_a[eid]] == 4
+      if ke_op[ke_a[eid]] == 45
+        cv2 = kx_fold_int(ke_b[ke_a[eid]])
+        if kx_opt_meta[3] == 1
+          if kx_fit_i32(cv2) == 1
+            if ke_kind[ke_a[ke_a[eid]]] == 2
+              creg = kx_reg_find(ke_a[ke_a[ke_a[eid]]])
+              if creg >= 0
+                cmp_fast = 1
+                cmp_imm = cv2
+                cmp_reg = creg
+              end
+            end
+            if cmp_fast == 0
+              if kx_emit_expr(ke_a[ke_a[eid]]) < 0
+                return 0 - 1
+              end
+              cmp_fast = 1
+              cmp_imm = cv2
+            end
+          end
+        end
+      end
+    end
+    # 3-pole value form: branchless CMOV for pure arms; short-circuit branch otherwise
+    pure = 1
+    if kc_expr_has_effect(ke_b[eid]) == 1
+      pure = 0
+    elif kc_expr_has_effect(ke_c[eid]) == 1
+      pure = 0
+    elif kc_expr_has_effect(ke_d[eid]) == 1
+      pure = 0
+    end
+    if cmp_fast == 0
+      if kx_emit_expr(ke_a[eid]) < 0
+        return 0 - 1
+      end
+    end
+    if pure == 1
+      kx_sub_r64_imm(4, 48)
+      if cmp_fast == 1
+        if cmp_reg >= 0
+          kx_mov_r64_r64(0, cmp_reg)
+        end
+        kx_sub_r64_imm(0, cmp_imm)
+      end
+      kx_store64(4, 0, 0)
+      if kx_emit_expr(ke_b[eid]) < 0
+        return 0 - 1
+      end
+      kx_store64(4, 8, 0)
+      if kx_emit_expr(ke_c[eid]) < 0
+        return 0 - 1
+      end
+      kx_store64(4, 16, 0)
+      if kx_emit_expr(ke_d[eid]) < 0
+        return 0 - 1
+      end
+      kx_mov_r64_r64(8, 0)
+      kx_load64(1, 4, 0)
+      kx_load64(2, 4, 8)
+      kx_load64(0, 4, 16)
+      kx_add_r64_imm(4, 48)
+      kx_test_r64(1)
+      kx_cmov(15, 0, 2)
+      kx_cmov(12, 0, 8)
+      return 0
+    end
+    is_tail = kx_opt_meta[1]
+    kx_opt_meta[1] = 0
+    l_pos = kx_new_lbl()
+    l_neg = kx_new_lbl()
+    l_end = kx_new_lbl()
+    if cmp_fast == 1
+      if cmp_reg >= 0
+        kx_cmp_r64_imm(cmp_reg, cmp_imm)
+      else
+        kx_cmp_r64_imm(0, cmp_imm)
+      end
+    else
+      kx_test_r64(0)
+    end
+    kx_jcc(15, l_pos)
+    kx_jcc(12, l_neg)
+    if kx_emit_expr(ke_c[eid]) < 0
+      return 0 - 1
+    end
+    if is_tail == 1
+      kx_pop(3)
+      kx_ret()
+    else
+      kx_jmp(l_end)
+    end
+    kx_lbl_def(l_pos)
+    if kx_emit_expr(ke_b[eid]) < 0
+      return 0 - 1
+    end
+    if is_tail == 1
+      kx_pop(3)
+      kx_ret()
+    else
+      kx_jmp(l_end)
+    end
+    kx_lbl_def(l_neg)
+    if kx_emit_expr(ke_d[eid]) < 0
+      return 0 - 1
+    end
+    if is_tail == 1
+      kx_pop(3)
+      kx_ret()
+    end
+    kx_lbl_def(l_end)
+    return 0
+  end
+  return 0
+end
+
+fn kx_emit_stmt(si)
+  k = ks_kind[si]
+  if k == 1
+    # OUT_STR: write(fd, ro, len)
+    ro_len = ks_b[si]
+    if ro_len > 0
+      kx_mov_r64_imm(7, ks_c[si])
+      kx_mov_r64_ro(6, ks_a[si])
+      kx_mov_r64_imm(2, ro_len)
+      kx_mov_r64_imm(0, 1)
+      kx_syscall()
+    end
+    return 0
+  elif k == 2
+    # OUT_EXPR: str var -> write; f64 -> print_f64; else print_i64
+    ae = ks_a[si]
+    if ke_kind[ae] == 2
+      svi = kc_find_var(ke_a[ae])
+      if svi >= 0
+        if kv_kind[svi] == 5
+          if kv_vlen[svi] > 0
+            kx_mov_r64_imm(7, ks_c[si])
+            kx_mov_r64_ro(6, kv_slot[svi])
+            kx_mov_r64_imm(2, kv_vlen[svi])
+            kx_mov_r64_imm(0, 1)
+            kx_syscall()
+          end
+          return 0
+        end
+      end
+    end
+    if kx_emit_expr(ae) < 0
+      return 0 - 1
+    end
+    if kc_expr_is_f64(ae) == 1
+      kc_st[30] = 1
+      kx_mov_r64_imm(7, ks_c[si])
+      kx_call(kc_st[29])
+    else
+      kc_st[10] = 1
+      kx_mov_r64_imm(7, ks_c[si])
+      kx_call(kc_st[13])
+    end
+    return 0
+  elif k == 3
+    if kx_emit_expr(ks_c[si]) < 0
+      return 0 - 1
+    end
+    vi = kc_add_var(ks_a[si], ks_b[si])
+    if vi < 0
+      return 0 - 1
+    end
+    kx_store_slot(0, kv_slot[vi])
+    return 0
+  elif k == 4
+    ti = ks_a[si]
+    vi = kc_find_var(ti)
+    if vi < 0
+      return kc_fail(kl_tok_line[ti], 5)
+    elif kv_kind[vi] != 3
+      return kc_fail(kl_tok_line[ti], 3)
+    end
+    if kx_emit_expr(ks_c[si]) < 0
+      return 0 - 1
+    end
+    kx_store_slot(0, kv_slot[vi])
+    return 0
+  elif k == 5
+    # LOOP: lo..hi | v -> body (exclusive hi)
+    bstart = ks_d[si]
+    bcnt = ks_op[si]
+    lvar = ks_a[si]
+    # Fast loop paths when not nested inside another register-bound loop
+    if kx_reg_meta[0] == 0
+      if bcnt == 1
+        s0 = ks_list[bstart]
+        if ks_kind[s0] == 4
+          acc_t = ks_a[s0]
+          acc_vi = kc_find_var(acc_t)
+          rhs = ks_c[s0]
+          if acc_vi >= 0
+            if kv_kind[acc_vi] == 3
+              if kc_tok_same(acc_t, lvar) == 0
+                # Case A: Exact O(1) closed-form affine sum folding for acc +/- (c1*i + c0) -> acc
+                # Handles compile-time constant folding when both lo and hi are constant.
+                if kx_match_acc_affine(rhs, acc_t, lvar) == 1
+                  c1 = kx_fold_val[0]
+                  c0 = kx_fold_val[1]
+                  lo_cf = kx_fold_int(ks_b[si])
+                  lo_cf_ok = kx_opt_meta[3]
+                  hi_cf = kx_fold_int(ks_c[si])
+                  hi_cf_ok = kx_opt_meta[3]
+                  if lo_cf_ok == 1
+                    if hi_cf_ok == 1
+                      if hi_cf <= lo_cf
+                        return 0
+                      end
+                      delta_a = c1 * (kx_tri64(hi_cf) - kx_tri64(lo_cf)) + c0 * (hi_cf - lo_cf)
+                      if delta_a != 0
+                        kx_mov_r64_imm(0, delta_a)
+                        kx_add_m64_r64(14, kv_slot[acc_vi], 0)
+                      end
+                      return 0
+                    end
+                  end
+                  if kx_emit_expr(ks_b[si]) < 0
+                    return 0 - 1
+                  end
+                  kx_push(12)
+                  kx_mov_r64_r64(12, 0)
+                  if kx_emit_expr(ks_c[si]) < 0
+                    return 0 - 1
+                  end
+                  # r12 = lo, rax = hi; rcx = n = hi - lo
+                  kx_mov_r64_r64(1, 0)
+                  kx_sub_r64_r64(1, 12)
+                  l_gdone = kx_new_lbl()
+                  kx_test_r64(1)
+                  kx_jcc(14, l_gdone)
+                  if c1 == 0
+                    if c0 == 0
+                      kx_lbl_def(l_gdone)
+                      kx_pop(12)
+                      return 0
+                    end
+                    kx_mov_r64_r64(0, 1)
+                    if c0 != 1
+                      if c0 == (0 - 1)
+                        kx_neg_r64(0)
+                      elif kx_fit_i32(c0) == 1
+                        kx_imul_r64_imm(0, 0, c0)
+                      else
+                        kx_mov_r64_imm(8, c0)
+                        kx_imul_r64_r64(0, 8)
+                      end
+                    end
+                    kx_add_m64_r64(14, kv_slot[acc_vi], 0)
+                    kx_lbl_def(l_gdone)
+                    kx_pop(12)
+                    return 0
+                  end
+                  # s = lo + hi - 1 (rax); r9 = n (saved if c0 != 0)
+                  kx_add_r64_r64(0, 12)
+                  kx_sub_r64_imm(0, 1)
+                  if c0 != 0
+                    kx_mov_r64_r64(9, 1)
+                  end
+                  l_geven = kx_new_lbl()
+                  l_gmul = kx_new_lbl()
+                  kx_mov_r64_r64(8, 1)
+                  kx_and_r64_imm(8, 1)
+                  kx_test_r64(8)
+                  kx_jcc(4, l_geven)
+                  kx_sar_r64_imm(0, 1)
+                  kx_jmp(l_gmul)
+                  kx_lbl_def(l_geven)
+                  kx_sar_r64_imm(1, 1)
+                  kx_lbl_def(l_gmul)
+                  kx_imul_r64_r64(0, 1)
+                  # rax = tri = sum_{i=lo}^{hi-1} i (exact mod 2^64)
+                  if c1 != 1
+                    if c1 == (0 - 1)
+                      kx_neg_r64(0)
+                    elif kx_fit_i32(c1) == 1
+                      kx_imul_r64_imm(0, 0, c1)
+                    else
+                      kx_mov_r64_imm(8, c1)
+                      kx_imul_r64_r64(0, 8)
+                    end
+                  end
+                  if c0 != 0
+                    if c0 != 1
+                      if c0 == (0 - 1)
+                        kx_neg_r64(9)
+                      elif kx_fit_i32(c0) == 1
+                        kx_imul_r64_imm(9, 9, c0)
+                      else
+                        kx_mov_r64_imm(8, c0)
+                        kx_imul_r64_r64(9, 8)
+                      end
+                    end
+                    kx_add_r64_r64(0, 9)
+                  end
+                  kx_add_m64_r64(14, kv_slot[acc_vi], 0)
+                  kx_lbl_def(l_gdone)
+                  kx_pop(12)
+                  return 0
+                end
+                # Case D: Zero-memory 4x unrolled register LCG / affine recurrence loop
+                # acc * A + C -> acc (where A, C are compile-time constants)
+                if kx_match_lcg(rhs, acc_t) == 1
+                  lcg_a = kx_fold_val[0]
+                  lcg_c = kx_fold_val[1]
+                  if kx_emit_expr(ks_b[si]) < 0
+                    return 0 - 1
+                  end
+                  kx_push(12)
+                  kx_push(13)
+                  kx_push(15)
+                  kx_mov_r64_r64(12, 0)
+                  if kx_emit_expr(ks_c[si]) < 0
+                    kx_pop(15)
+                    kx_pop(13)
+                    kx_pop(12)
+                    return 0 - 1
+                  end
+                  # r12 = count = hi - lo
+                  kx_sub_r64_r64(0, 12)
+                  kx_mov_r64_r64(12, 0)
+                  l_lcg_done = kx_new_lbl()
+                  l_lcg_tail = kx_new_lbl()
+                  l_lcg_tl = kx_new_lbl()
+                  l_lcg_4 = kx_new_lbl()
+                  l_lcg_st = kx_new_lbl()
+                  kx_test_r64(12)
+                  kx_jcc(14, l_lcg_done)
+                  kx_load_slot(13, kv_slot[acc_vi])
+                  kx_mov_r64_imm(15, lcg_a)
+                  c_is_i32 = 0
+                  if lcg_c != 0
+                    if kx_fit_i32(lcg_c) == 1
+                      c_is_i32 = 1
+                    else
+                      kx_mov_r64_imm(9, lcg_c)
+                    end
+                  end
+                  kx_mov_r64_r64(8, 12)
+                  kx_and_r64_imm(8, 3)
+                  kx_shr_r64_imm(12, 2)
+                  kx_test_r64(12)
+                  kx_jcc(4, l_lcg_tail)
+                  kx_lbl_def(l_lcg_4)
+                  ui = 0
+                  while ui < 4
+                    kx_imul_r64_r64(13, 15)
+                    if lcg_c != 0
+                      if c_is_i32 == 1
+                        kx_add_r64_imm(13, lcg_c)
+                      else
+                        kx_add_r64_r64(13, 9)
+                      end
+                    end
+                    ui = ui + 1
+                  end
+                  kx_sub_r64_imm(12, 1)
+                  kx_jcc(5, l_lcg_4)
+                  kx_lbl_def(l_lcg_tail)
+                  kx_test_r64(8)
+                  kx_jcc(4, l_lcg_st)
+                  kx_lbl_def(l_lcg_tl)
+                  kx_imul_r64_r64(13, 15)
+                  if lcg_c != 0
+                    if c_is_i32 == 1
+                      kx_add_r64_imm(13, lcg_c)
+                    else
+                      kx_add_r64_r64(13, 9)
+                    end
+                  end
+                  kx_sub_r64_imm(8, 1)
+                  kx_jcc(5, l_lcg_tl)
+                  kx_lbl_def(l_lcg_st)
+                  kx_store_slot(13, kv_slot[acc_vi])
+                  kx_lbl_def(l_lcg_done)
+                  kx_pop(15)
+                  kx_pop(13)
+                  kx_pop(12)
+                  return 0
+                end
+                if ke_kind[rhs] == 4
+                  rop = ke_op[rhs]
+                  if rop == 43
+                    is_acc_ok = 1
+                  elif rop == 45
+                    is_acc_ok = 1
+                  else
+                    is_acc_ok = 0
+                  end
+                  if is_acc_ok == 1
+                    if ke_kind[ke_a[rhs]] == 2
+                      if kc_tok_same(ke_a[ke_a[rhs]], acc_t) == 1
+                        addend = ke_b[rhs]
+                        # Case B1: Exact O(1) mod 2^64 S2 (sum of squares) and S3 (sum of cubes)
+                        poly_k = 0
+                        if kx_is_lvar_sq(addend, lvar) == 1
+                          poly_k = 2
+                        elif kx_is_lvar_cube(addend, lvar) == 1
+                          poly_k = 3
+                        end
+                        if poly_k > 0
+                          lo_cf = kx_fold_int(ks_b[si])
+                          lo_cf_ok = kx_opt_meta[3]
+                          hi_cf = kx_fold_int(ks_c[si])
+                          hi_cf_ok = kx_opt_meta[3]
+                          if lo_cf_ok == 1
+                            if hi_cf_ok == 1
+                              if hi_cf <= lo_cf
+                                return 0
+                              end
+                              if poly_k == 2
+                                delta_p = kx_s2_64(hi_cf) - kx_s2_64(lo_cf)
+                              else
+                                delta_p = kx_s3_64(hi_cf) - kx_s3_64(lo_cf)
+                              end
+                              if delta_p != 0
+                                kx_mov_r64_imm(0, delta_p)
+                                if rop == 43
+                                  kx_add_m64_r64(14, kv_slot[acc_vi], 0)
+                                else
+                                  kx_sub_m64_r64(14, kv_slot[acc_vi], 0)
+                                end
+                              end
+                              return 0
+                            end
+                          end
+                          if kx_emit_expr(ks_b[si]) < 0
+                            return 0 - 1
+                          end
+                          kx_push(12)
+                          kx_push(13)
+                          kx_mov_r64_r64(12, 0)
+                          if kx_emit_expr(ks_c[si]) < 0
+                            kx_pop(13)
+                            kx_pop(12)
+                            return 0 - 1
+                          end
+                          kx_mov_r64_r64(13, 0)
+                          l_p_done = kx_new_lbl()
+                          kx_cmp_r64_r64(13, 12)
+                          kx_jcc(14, l_p_done)
+                          kx_emit_poly_sum(13, poly_k)
+                          kx_mov_r64_r64(13, 0)
+                          kx_emit_poly_sum(12, poly_k)
+                          kx_sub_r64_r64(13, 0)
+                          if rop == 43
+                            kx_add_m64_r64(14, kv_slot[acc_vi], 13)
+                          else
+                            kx_sub_m64_r64(14, kv_slot[acc_vi], 13)
+                          end
+                          kx_lbl_def(l_p_done)
+                          kx_pop(13)
+                          kx_pop(12)
+                          return 0
+                        end
+                        # Case B: Zero-memory register-allocated accumulator loop (i=RBX, hi=R12, acc=R13)
+                        if kx_expr_is_pure_loop_addend(addend) == 1
+                          if kx_expr_uses_tok(addend, acc_t) == 0
+                            if kx_emit_expr(ks_b[si]) < 0
+                              return 0 - 1
+                            end
+                            kx_push(3)
+                            kx_push(12)
+                            kx_push(13)
+                            kx_mov_r64_r64(3, 0)
+                            hi_imm = kx_fold_int(ks_c[si])
+                            hi_is_imm = 0
+                            if kx_opt_meta[3] == 1
+                              if kx_fit_i32(hi_imm) == 1
+                                hi_is_imm = 1
+                              end
+                            end
+                            if hi_is_imm == 0
+                              if kx_emit_expr(ks_c[si]) < 0
+                                return 0 - 1
+                              end
+                              kx_mov_r64_r64(12, 0)
+                            end
+                            kx_load_slot(13, kv_slot[acc_vi])
+                            kx_reg_push(lvar, 3)
+                            kx_reg_push(acc_t, 13)
+                            l_rtop = kx_new_lbl()
+                            l_rdone = kx_new_lbl()
+                            kx_lbl_def(l_rtop)
+                            if hi_is_imm == 1
+                              kx_cmp_r64_imm(3, hi_imm)
+                            else
+                              kx_cmp_r64_r64(3, 12)
+                            end
+                            kx_jcc(13, l_rdone)
+                            if kx_emit_expr(addend) < 0
+                              kx_reg_pop()
+                              kx_reg_pop()
+                              return 0 - 1
+                            end
+                            if rop == 43
+                              kx_add_r64_r64(13, 0)
+                            else
+                              kx_sub_r64_r64(13, 0)
+                            end
+                            kx_add_r64_imm(3, 1)
+                            kx_jmp(l_rtop)
+                            kx_lbl_def(l_rdone)
+                            kx_reg_pop()
+                            kx_reg_pop()
+                            kx_store_slot(13, kv_slot[acc_vi])
+                            kx_pop(13)
+                            kx_pop(12)
+                            kx_pop(3)
+                            return 0
+                          end
+                        end
+                      end
+                    end
+                  end
+                end
+              end
+            end
+          end
+        end
+      elif bcnt == 2
+        # Case C: Hot s4 dot-accumulator loop: s = (a * b) -> sum; acc +/- s -> acc
+        s0 = ks_list[bstart]
+        s1 = ks_list[bstart + 1]
+        if ks_kind[s0] == 3
+          if ks_kind[s1] == 4
+            de = ks_c[s0]
+            tmp_t = ks_a[s0]
+            acc_t = ks_a[s1]
+            acc_vi = kc_find_var(acc_t)
+            rhs = ks_c[s1]
+            if ke_kind[de] == 8
+              if acc_vi >= 0
+                if kv_kind[acc_vi] == 3
+                  if kc_tok_same(acc_t, lvar) == 0
+                    if kc_tok_same(tmp_t, lvar) == 0
+                      if kc_tok_same(tmp_t, acc_t) == 0
+                        if ke_kind[rhs] == 4
+                          dop = ke_op[rhs]
+                          dop_ok = 0
+                          if dop == 43
+                            dop_ok = 1
+                          elif dop == 45
+                            dop_ok = 1
+                          end
+                          if dop_ok == 1
+                            if ke_kind[ke_a[rhs]] == 2
+                              if ke_kind[ke_b[rhs]] == 2
+                                if kc_tok_same(ke_a[ke_a[rhs]], acc_t) == 1
+                                  if kc_tok_same(ke_a[ke_b[rhs]], tmp_t) == 1
+                                    va = kc_find_var(ke_a[de])
+                                    vb = kc_find_var(ke_b[de])
+                                    if va >= 0
+                                      if vb >= 0
+                                        if kv_vlen[va] == kv_vlen[vb]
+                                          if kx_emit_expr(ks_b[si]) < 0
+                                            return 0 - 1
+                                          end
+                                          kx_push(12)
+                                          kx_mov_r64_r64(12, 0)
+                                          if kx_emit_expr(ks_c[si]) < 0
+                                            return 0 - 1
+                                          end
+                                          # r12 = count = hi - lo
+                                          kx_sub_r64_r64(0, 12)
+                                          kx_mov_r64_r64(12, 0)
+                                          l_dt_end = kx_new_lbl()
+                                          kx_test_r64(12)
+                                          kx_jcc(14, l_dt_end)
+                                          # Loop-invariant immutable s4[N] dot product: compute once via VNNI/AVX2/scalar, then * count
+                                          kx_emit_dot_s4_simd(va, vb, 0)
+                                          kx_imul_r64_r64(0, 12)
+                                          if dop == 43
+                                            kx_add_m64_r64(14, kv_slot[acc_vi], 0)
+                                          else
+                                            kx_sub_m64_r64(14, kv_slot[acc_vi], 0)
+                                          end
+                                          kx_lbl_def(l_dt_end)
+                                          kx_pop(12)
+                                          return 0
+                                        end
+                                      end
+                                    end
+                                  end
+                                end
+                              end
+                            end
+                          end
+                        end
+                      end
+                    end
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+    # General loop (register-free, supports arbitrary nesting/mutations/syscalls)
+    if kx_emit_expr(ks_b[si]) < 0
+      return 0 - 1
+    end
+    saved_nvars = kc_st[16]
+    vi = kc_add_var(lvar, 2)
+    if vi < 0
+      return 0 - 1
+    end
+    kx_store_slot(0, kv_slot[vi])
+    hi_imm = kx_fold_int(ks_c[si])
+    hi_is_imm = 0
+    if kx_opt_meta[3] == 1
+      if kx_fit_i32(hi_imm) == 1
+        hi_is_imm = 1
+      end
+    end
+    hi_slot = 0
+    if hi_is_imm == 0
+      if kx_emit_expr(ks_c[si]) < 0
+        return 0 - 1
+      end
+      hi_slot = kc_st[9]
+      kc_st[9] = kc_st[9] + 8
+      if kc_st[9] > kc_st[28]
+        kc_st[28] = kc_st[9]
+      end
+      kx_store_slot(0, hi_slot)
+    end
+    l_top = kx_new_lbl()
+    l_done = kx_new_lbl()
+    kx_lbl_def(l_top)
+    kx_load_slot(0, kv_slot[vi])
+    if hi_is_imm == 1
+      kx_cmp_r64_imm(0, hi_imm)
+    else
+      kx_load_slot(1, hi_slot)
+      kx_cmp_r64_r64(0, 1)
+    end
+    kx_jcc(13, l_done)
+    bi = 0
+    while bi < bcnt
+      if kx_emit_stmt(ks_list[bstart + bi]) < 0
+        return 0 - 1
+      end
+      bi = bi + 1
+    end
+    kx_add_m64_imm(14, kv_slot[vi], 1)
+    kx_jmp(l_top)
+    kx_lbl_def(l_done)
+    kc_st[16] = saved_nvars
+    return 0
+  elif k == 8
+    # READ_STDIN: read(0, buf, 32), parse signed int64 with overflow guard (exit 9), s4 check (exit 8)
+    kc_st[12] = 1
+    sc_off = (kc_st[9] + 7) & (0 - 8)
+    kc_st[9] = sc_off + 32
+    if kc_st[9] > kc_st[28]
+      kc_st[28] = kc_st[9]
+    end
+    vi = kc_add_var(ks_a[si], ks_b[si])
+    if vi < 0
+      return 0 - 1
+    end
+    l_skip = kx_new_lbl()
+    l_ws = kx_new_lbl()
+    l_neg = kx_new_lbl()
+    l_plus = kx_new_lbl()
+    l_after = kx_new_lbl()
+    l_dig = kx_new_lbl()
+    l_done = kx_new_lbl()
+    l_ok = kx_new_lbl()
+    kx_mov_r64_imm(7, 0)
+    kx_lea(6, 14, sc_off)
+    kx_mov_r64_imm(2, 32)
+    kx_mov_r64_imm(0, 0)
+    kx_syscall()
+    kx_test_r64(0)
+    kx_jcc(14, kc_st[15])
+    # r6 = ptr, r7 = end, r8 = neg, r9 = acc, r10 = got_digit
+    kx_lea(6, 14, sc_off)
+    kx_mov_r64_r64(7, 6)
+    kx_add_r64_r64(7, 0)
+    kx_mov_r64_imm(8, 0)
+    kx_mov_r64_imm(9, 0)
+    kx_mov_r64_imm(10, 0)
+    kx_lbl_def(l_skip)
+    kx_cmp_r64_r64(6, 7)
+    kx_jcc(13, kc_st[15])
+    kx_load8u(11, 6, 0)
+    kx_cmp_r64_imm(11, 32)
+    kx_jcc(4, l_ws)
+    kx_cmp_r64_imm(11, 9)
+    kx_jcc(4, l_ws)
+    kx_cmp_r64_imm(11, 10)
+    kx_jcc(4, l_ws)
+    kx_cmp_r64_imm(11, 13)
+    kx_jcc(4, l_ws)
+    kx_jmp(l_neg)
+    kx_lbl_def(l_ws)
+    kx_add_r64_imm(6, 1)
+    kx_jmp(l_skip)
+    kx_lbl_def(l_neg)
+    kx_cmp_r64_imm(11, 45)
+    kx_jcc(5, l_plus)
+    kx_mov_r64_imm(8, 1)
+    kx_add_r64_imm(6, 1)
+    kx_jmp(l_after)
+    kx_lbl_def(l_plus)
+    kx_cmp_r64_imm(11, 43)
+    kx_jcc(5, l_after)
+    kx_add_r64_imm(6, 1)
+    kx_lbl_def(l_after)
+    kx_mov_r64_imm(1, 10)
+    kx_lbl_def(l_dig)
+    kx_cmp_r64_r64(6, 7)
+    kx_jcc(13, l_done)
+    kx_load8u(11, 6, 0)
+    kx_sub_r64_imm(11, 48)
+    kx_cmp_r64_imm(11, 9)
+    kx_jcc(7, l_done)
+    # Overflow guard: limit = INT64_MAX + neg; if acc > (limit - d) / 10 -> exit(9)
+    kx_mov_r64_imm(0, 0x7FFFFFFFFFFFFFFF)
+    kx_add_r64_r64(0, 8)
+    kx_sub_r64_r64(0, 11)
+    kx_mov_r64_imm(2, 0)
+    kx_div_r64(1)
+    kx_cmp_r64_r64(9, 0)
+    kx_jcc(7, kc_st[15])
+    kx_imul_r64_r64(9, 1)
+    kx_add_r64_r64(9, 11)
+    kx_mov_r64_imm(10, 1)
+    kx_add_r64_imm(6, 1)
+    kx_jmp(l_dig)
+    kx_lbl_def(l_done)
+    kx_test_r64(10)
+    kx_jcc(4, kc_st[15])
+    kx_mov_r64_r64(0, 9)
+    kx_test_r64(8)
+    kx_jcc(4, l_ok)
+    kx_neg_r64(0)
+    kx_lbl_def(l_ok)
+    if ks_b[si] == 1
+      kc_st[11] = 1
+      kx_cmp_r64_imm(0, 0 - 7)
+      kx_jcc(12, kc_st[14])
+      kx_cmp_r64_imm(0, 7)
+      kx_jcc(15, kc_st[14])
+    end
+    kx_store_slot(0, kv_slot[vi])
+    return 0
+  elif k == 7
+    nv = kc_st[16]
+    if nv >= 512
+      return kc_fail(kl_tok_line[ks_a[si]], 8)
+    end
+    kv_tok[nv] = ks_a[si]
+    kv_kind[nv] = 4
+    kv_slot[nv] = ks_b[si]
+    kv_vlen[nv] = ks_c[si]
+    kc_st[16] = nv + 1
+    return 0
+  elif k == 9
+    nv = kc_st[16]
+    if nv >= 512
+      return kc_fail(kl_tok_line[ks_a[si]], 8)
+    end
+    kv_tok[nv] = ks_a[si]
+    kv_kind[nv] = 5
+    kv_slot[nv] = ks_b[si]
+    kv_vlen[nv] = ks_c[si]
+    kc_st[16] = nv + 1
+    return 0
+  elif k == 10
+    ve = ks_b[si]
+    tag = ke_op[ve]
+    pay_e = ke_b[ve]
+    vi = kc_add_var_sz(ks_a[si], 6, 16)
+    if vi < 0
+      return 0 - 1
+    end
+    kv_vlen[vi] = ks_op[si]
+    kx_mov_r64_imm(0, tag)
+    kx_store_slot(0, kv_slot[vi])
+    if pay_e >= 0
+      if kx_emit_expr(pay_e) < 0
+        return 0 - 1
+      end
+      kx_store_slot(0, kv_slot[vi] + 8)
+    else
+      kx_mov_r64_imm(0, 0)
+      kx_store_slot(0, kv_slot[vi] + 8)
+    end
+    return 0
+  elif k == 12
+    # FRAME: scoped arena rewind
+    saved_off = kc_st[9]
+    saved_nv = kc_st[16]
+    bi = 0
+    bstart = ks_a[si]
+    bcnt = ks_op[si]
+    while bi < bcnt
+      if kx_emit_stmt(ks_list[bstart + bi]) < 0
+        return 0 - 1
+      end
+      bi = bi + 1
+    end
+    kc_st[9] = saved_off
+    kc_st[16] = saved_nv
+    return 0
+  elif k == 13
+    # CELL: reactive expression binding
+    nv = kc_st[16]
+    if nv >= 512
+      return kc_fail(kl_tok_line[ks_a[si]], 8)
+    end
+    kv_tok[nv] = ks_a[si]
+    kv_kind[nv] = 8
+    kv_slot[nv] = ks_b[si]
+    kv_vlen[nv] = 0
+    kc_st[16] = nv + 1
+    return 0
+  elif k == 14
+    # BYTES_DECL: zero-init buffer in arena
+    blen = ks_b[si]
+    vi = kc_add_var_sz(ks_a[si], 7, blen)
+    if vi < 0
+      return 0 - 1
+    end
+    kv_vlen[vi] = blen
+    kx_lea(6, 14, kv_slot[vi])
+    kx_mov_r64_imm(7, blen)
+    kx_mov_r64_imm(1, 0)
+    kx_mov_r64_imm(0, 0)
+    l_bz = kx_new_lbl()
+    l_bz_end = kx_new_lbl()
+    kx_lbl_def(l_bz)
+    kx_cmp_r64_r64(1, 7)
+    kx_jcc(13, l_bz_end)
+    kx_store8_idx(6, 1, 0)
+    kx_add_r64_imm(1, 1)
+    kx_jmp(l_bz)
+    kx_lbl_def(l_bz_end)
+    return 0
+  elif k == 15
+    # TABLE_DECL: SoA i64 arrays
+    tbl_i = ks_op[si]
+    tlen = ks_b[si]
+    fi = 0
+    while fi < ktb_meta[1]
+      if ktf_tbl[fi] == tbl_i
+        off = (kc_st[9] + 7) & (0 - 8)
+        ktf_slot[fi] = off
+        kc_st[9] = off + (tlen * 8)
+        if kc_st[9] > kc_st[28]
+          kc_st[28] = kc_st[9]
+        end
+      end
+      fi = fi + 1
+    end
+    return 0
+  elif k == 16
+    # BYTES_SET / AUDIO sample LE16 store
+    bt = ks_a[si]
+    vi = kc_find_var(bt)
+    if vi < 0
+      return kc_fail(kl_tok_line[bt], 5)
+    elif kv_kind[vi] != 7
+      if kv_kind[vi] != 12
+        return kc_fail(kl_tok_line[bt], 1)
+      end
+    end
+    if kx_emit_expr(ks_b[si]) < 0
+      return 0 - 1
+    end
+    kx_sub_r64_imm(4, 16)
+    kx_store64(4, 0, 0)
+    if kx_emit_expr(ks_c[si]) < 0
+      return 0 - 1
+    end
+    kx_mov_r64_r64(1, 0)
+    kx_load64(0, 4, 0)
+    kx_add_r64_imm(4, 16)
+    kc_st[11] = 1
+    kx_test_r64(0)
+    kx_jcc(12, kc_st[14])
+    kx_mov_r64_imm(2, kv_vlen[vi])
+    kx_cmp_r64_r64(0, 2)
+    kx_jcc(13, kc_st[14])
+    if kv_kind[vi] == 12
+      kx_mov_r64_imm(8, 0 - 32768)
+      kx_cmp_r64_r64(1, 8)
+      kx_cmov(12, 1, 8)
+      kx_mov_r64_imm(8, 32767)
+      kx_cmp_r64_r64(1, 8)
+      kx_cmov(15, 1, 8)
+      kx_shl_r64_imm(0, 1)
+      kx_lea(6, 14, kv_slot[vi])
+      kx_store8_idx(6, 0, 1)
+      kx_add_r64_imm(0, 1)
+      kx_shr_r64_imm(1, 8)
+      kx_store8_idx(6, 0, 1)
+    else
+      kx_lea(6, 14, kv_slot[vi])
+      kx_store8_idx(6, 0, 1)
+    end
+    return 0
+  elif k == 19
+    # chunk.pread("path", off, n) -> openat, pread64, close
+    bt = ks_a[si]
+    vi = kc_find_var(bt)
+    if vi < 0
+      return kc_fail(kl_tok_line[bt], 5)
+    elif kv_kind[vi] != 7
+      return kc_fail(kl_tok_line[bt], 1)
+    end
+    if kx_emit_expr(ks_b[si]) < 0
+      return 0 - 1
+    end
+    kx_sub_r64_imm(4, 16)
+    kx_store64(4, 0, 0)
+    if kx_emit_expr(ks_c[si]) < 0
+      return 0 - 1
+    end
+    kx_mov_r64_r64(13, 0)
+    kx_load64(12, 4, 0)
+    kx_add_r64_imm(4, 16)
+    kc_st[11] = 1
+    kx_test_r64(12)
+    kx_jcc(12, kc_st[14])
+    kx_test_r64(13)
+    kx_jcc(12, kc_st[14])
+    kx_mov_r64_imm(8, kv_vlen[vi])
+    kx_cmp_r64_r64(13, 8)
+    kx_jcc(15, kc_st[14])
+    # openat(-100, path, 0, 0)
+    kx_mov_r64_imm(7, 0 - 100)
+    kx_mov_r64_ro(6, ks_op[si])
+    kx_mov_r64_imm(2, 0)
+    kx_mov_r64_imm(10, 0)
+    kx_mov_r64_imm(0, 257)
+    kx_syscall()
+    kx_test_r64(0)
+    kx_jcc(12, kc_st[14])
+    kx_mov_r64_r64(3, 0)
+    # pread64(fd, buf, n, off)
+    kx_mov_r64_r64(7, 3)
+    kx_lea(6, 14, kv_slot[vi])
+    kx_mov_r64_r64(2, 13)
+    kx_mov_r64_r64(10, 12)
+    kx_mov_r64_imm(0, 17)
+    kx_syscall()
+    # close(fd)
+    kx_mov_r64_r64(7, 3)
+    kx_mov_r64_imm(0, 3)
+    kx_syscall()
+    return 0
+  elif k == 20
+    cw = ks_b[si]
+    ch_h = ks_c[si]
+    vi = kc_add_var_sz(ks_a[si], 11, cw * ch_h * 3)
+    if vi < 0
+      return 0 - 1
+    end
+    kv_vlen[vi] = (cw << 16) | ch_h
+    return 0
+  elif k == 21
+    alen = ks_b[si]
+    vi = kc_add_var_sz(ks_a[si], 12, alen * 2)
+    if vi < 0
+      return 0 - 1
+    end
+    kv_vlen[vi] = alen
+    return 0
+  elif k == 22
+    # PIXEL_SET: (x, y, r, g, b) -> canvas
+    bt = ks_a[si]
+    vi = kc_find_var(bt)
+    if vi < 0
+      return kc_fail(kl_tok_line[bt], 5)
+    elif kv_kind[vi] != 11
+      return kc_fail(kl_tok_line[bt], 1)
+    end
+    cw = (kv_vlen[vi] >> 16) & 0xFFFF
+    ch_h = kv_vlen[vi] & 0xFFFF
+    rgb_e = ks_d[si]
+    kx_sub_r64_imm(4, 48)
+    if kx_emit_expr(ks_b[si]) < 0
+      return 0 - 1
+    end
+    kx_store64(4, 0, 0)
+    if kx_emit_expr(ks_c[si]) < 0
+      return 0 - 1
+    end
+    kx_store64(4, 8, 0)
+    if kx_emit_expr(ke_a[rgb_e]) < 0
+      return 0 - 1
+    end
+    kx_store64(4, 16, 0)
+    if kx_emit_expr(ke_b[rgb_e]) < 0
+      return 0 - 1
+    end
+    kx_store64(4, 24, 0)
+    if kx_emit_expr(ke_c[rgb_e]) < 0
+      return 0 - 1
+    end
+    kx_mov_r64_r64(10, 0)
+    kx_load64(6, 4, 0)
+    kx_load64(7, 4, 8)
+    kx_load64(8, 4, 16)
+    kx_load64(9, 4, 24)
+    kx_add_r64_imm(4, 48)
+    l_px_sk = kx_new_lbl()
+    kx_test_r64(6)
+    kx_jcc(12, l_px_sk)
+    kx_test_r64(7)
+    kx_jcc(12, l_px_sk)
+    kx_mov_r64_imm(1, cw)
+    kx_cmp_r64_r64(6, 1)
+    kx_jcc(13, l_px_sk)
+    kx_mov_r64_imm(2, ch_h)
+    kx_cmp_r64_r64(7, 2)
+    kx_jcc(13, l_px_sk)
+    # idx = (y * W + x) * 3
+    kx_imul_r64_r64(7, 1)
+    kx_add_r64_r64(7, 6)
+    kx_mov_r64_imm(1, 3)
+    kx_imul_r64_r64(7, 1)
+    kx_lea(6, 14, kv_slot[vi])
+    # Clamp r, g, b to [0..255]
+    kx_mov_r64_imm(1, 0)
+    kx_mov_r64_imm(2, 255)
+    kx_test_r64(8)
+    kx_cmov(12, 8, 1)
+    kx_cmp_r64_r64(8, 2)
+    kx_cmov(15, 8, 2)
+    kx_test_r64(9)
+    kx_cmov(12, 9, 1)
+    kx_cmp_r64_r64(9, 2)
+    kx_cmov(15, 9, 2)
+    kx_test_r64(10)
+    kx_cmov(12, 10, 1)
+    kx_cmp_r64_r64(10, 2)
+    kx_cmov(15, 10, 2)
+    kx_store8_idx(6, 7, 8)
+    kx_add_r64_imm(7, 1)
+    kx_store8_idx(6, 7, 9)
+    kx_add_r64_imm(7, 1)
+    kx_store8_idx(6, 7, 10)
+    kx_lbl_def(l_px_sk)
+    return 0
+  elif k == 24
+    # WRITE_FILE: var -> @file("path") (WAV / PNG / PPM P6)
+    ae = ks_a[si]
+    if ke_kind[ae] != 2
+      return kc_fail(0, 1)
+    end
+    vi = kc_find_var(ke_a[ae])
+    if vi < 0
+      return kc_fail(kl_tok_line[ke_a[ae]], 5)
+    end
+    pro = ks_b[si]
+    prl = ks_op[si]
+    # openat(-100, path, 0x241, 0644=420)
+    kx_mov_r64_imm(7, 0 - 100)
+    kx_mov_r64_ro(6, pro)
+    kx_mov_r64_imm(2, 0x241)
+    kx_mov_r64_imm(10, 420)
+    kx_mov_r64_imm(0, 257)
+    kx_syscall()
+    kc_st[11] = 1
+    kx_test_r64(0)
+    kx_jcc(12, kc_st[14])
+    kx_mov_r64_r64(3, 0)
+    if kv_kind[vi] == 12
+      alen = kv_vlen[vi]
+      data_sz = alen * 2
+      hro = ke_meta[1]
+      ke_ro_byte(82)
+      ke_ro_byte(73)
+      ke_ro_byte(70)
+      ke_ro_byte(70)
+      kc_ro_u32_le(36 + data_sz)
+      ke_ro_byte(87)
+      ke_ro_byte(65)
+      ke_ro_byte(86)
+      ke_ro_byte(69)
+      ke_ro_byte(102)
+      ke_ro_byte(109)
+      ke_ro_byte(116)
+      ke_ro_byte(32)
+      kc_ro_u32_le(16)
+      kc_ro_u16_le(1)
+      kc_ro_u16_le(1)
+      kc_ro_u32_le(44100)
+      kc_ro_u32_le(88200)
+      kc_ro_u16_le(2)
+      kc_ro_u16_le(16)
+      ke_ro_byte(100)
+      ke_ro_byte(97)
+      ke_ro_byte(116)
+      ke_ro_byte(97)
+      kc_ro_u32_le(data_sz)
+      kx_mov_r64_r64(7, 3)
+      kx_mov_r64_ro(6, hro)
+      kx_mov_r64_imm(2, 44)
+      kx_mov_r64_imm(0, 1)
+      kx_syscall()
+      kx_mov_r64_r64(7, 3)
+      kx_lea(6, 14, kv_slot[vi])
+      kx_mov_r64_imm(2, data_sz)
+      kx_mov_r64_imm(0, 1)
+      kx_syscall()
+    elif kv_kind[vi] == 11
+      cw = (kv_vlen[vi] >> 16) & 0xFFFF
+      ch_h = kv_vlen[vi] & 0xFFFF
+      is_png = 0
+      if prl >= 4
+        if u8_read(ke_ro, pro + prl - 4) == 46
+          if u8_read(ke_ro, pro + prl - 3) == 112
+            if u8_read(ke_ro, pro + prl - 2) == 110
+              if u8_read(ke_ro, pro + prl - 1) == 103
+                is_png = 1
+              end
+            end
+          end
+        end
+      end
+      if is_png == 1
+        kc_st[35] = 1
+        row_b = cw * 3
+        scan_b = row_b + 1
+        rows_per_blk = 65535 / scan_b
+        if rows_per_blk < 1
+          rows_per_blk = 1
+        end
+        if rows_per_blk > ch_h
+          rows_per_blk = ch_h
+        end
+        n_blks = (ch_h + rows_per_blk - 1) / rows_per_blk
+        raw_len = ch_h * scan_b
+        zlib_len = 2 + (n_blks * 5) + raw_len + 4
+        sig_ro = ke_meta[1]
+        ke_ro_byte(137)
+        ke_ro_byte(80)
+        ke_ro_byte(78)
+        ke_ro_byte(71)
+        ke_ro_byte(13)
+        ke_ro_byte(10)
+        ke_ro_byte(26)
+        ke_ro_byte(10)
+        kc_ro_u32_be(13)
+        ke_ro_byte(73)
+        ke_ro_byte(72)
+        ke_ro_byte(68)
+        ke_ro_byte(82)
+        kc_ro_u32_be(cw)
+        kc_ro_u32_be(ch_h)
+        ke_ro_byte(8)
+        ke_ro_byte(2)
+        ke_ro_byte(0)
+        ke_ro_byte(0)
+        ke_ro_byte(0)
+        # Write 8B sig + 21B IHDR
+        kx_mov_r64_r64(7, 3)
+        kx_mov_r64_ro(6, sig_ro)
+        kx_mov_r64_imm(2, 29)
+        kx_mov_r64_imm(0, 1)
+        kx_syscall()
+        # IHDR CRC-32 over 17 bytes at sig_ro+12
+        kx_mov_r64_imm(7, 0xFFFFFFFF)
+        kx_mov_r64_ro(6, sig_ro + 12)
+        kx_mov_r64_imm(2, 17)
+        kx_call(kc_st[36])
+        kx_mov_r64_imm(8, 0xFFFFFFFF)
+        kx_xor_r64_r64(0, 8)
+        # Reserve 32B frame: [rsp+0..7]=scratch bytes, [rsp+8]=row_ptr, [rsp+16]=blk_y
+        kx_sub_r64_imm(4, 32)
+        kx_mov_r64_r64(8, 0)
+        kx_shr_r64_imm(8, 24)
+        kx_store8(4, 0, 8)
+        kx_mov_r64_r64(8, 0)
+        kx_shr_r64_imm(8, 16)
+        kx_store8(4, 1, 8)
+        kx_mov_r64_r64(8, 0)
+        kx_shr_r64_imm(8, 8)
+        kx_store8(4, 2, 8)
+        kx_store8(4, 3, 0)
+        kx_mov_r64_r64(7, 3)
+        kx_mov_r64_r64(6, 4)
+        kx_mov_r64_imm(2, 4)
+        kx_mov_r64_imm(0, 1)
+        kx_syscall()
+        # IDAT header + zlib header (10B)
+        idat_ro = ke_meta[1]
+        kc_ro_u32_be(zlib_len)
+        ke_ro_byte(73)
+        ke_ro_byte(68)
+        ke_ro_byte(65)
+        ke_ro_byte(84)
+        ke_ro_byte(0x78)
+        ke_ro_byte(0x01)
+        kx_mov_r64_r64(7, 3)
+        kx_mov_r64_ro(6, idat_ro)
+        kx_mov_r64_imm(2, 10)
+        kx_mov_r64_imm(0, 1)
+        kx_syscall()
+        # Running CRC in R12, Adler s1 in R13, s2 in R15
+        kx_mov_r64_imm(7, 0xFFFFFFFF)
+        kx_mov_r64_ro(6, idat_ro + 4)
+        kx_mov_r64_imm(2, 6)
+        kx_call(kc_st[36])
+        kx_mov_r64_r64(12, 0)
+        kx_mov_r64_imm(13, 1)
+        kx_mov_r64_imm(15, 0)
+        kx_mov_r64_imm(8, 0)
+        kx_store8(4, 0, 8)
+        kx_lea(8, 14, kv_slot[vi])
+        kx_store64(4, 8, 8)
+        y_done = 0
+        while y_done < ch_h
+          blk_rows = ch_h - y_done
+          if blk_rows > rows_per_blk
+            blk_rows = rows_per_blk
+          end
+          is_last = 0
+          if y_done + blk_rows >= ch_h
+            is_last = 1
+          end
+          blen = blk_rows * scan_b
+          bh_ro = ke_meta[1]
+          ke_ro_byte(is_last)
+          kc_ro_u16_le(blen)
+          kc_ro_u16_le(blen ^ 0xFFFF)
+          kx_mov_r64_r64(7, 3)
+          kx_mov_r64_ro(6, bh_ro)
+          kx_mov_r64_imm(2, 5)
+          kx_mov_r64_imm(0, 1)
+          kx_syscall()
+          kx_mov_r64_r64(7, 12)
+          kx_mov_r64_ro(6, bh_ro)
+          kx_mov_r64_imm(2, 5)
+          kx_call(kc_st[36])
+          kx_mov_r64_r64(12, 0)
+          kx_mov_r64_imm(8, 0)
+          kx_store64(4, 16, 8)
+          l_py = kx_new_lbl()
+          l_py_end = kx_new_lbl()
+          kx_lbl_def(l_py)
+          kx_load64(8, 4, 16)
+          kx_cmp_r64_imm(8, blk_rows)
+          kx_jcc(13, l_py_end)
+          # Write filter byte 0
+          kx_mov_r64_r64(7, 3)
+          kx_mov_r64_r64(6, 4)
+          kx_mov_r64_imm(2, 1)
+          kx_mov_r64_imm(0, 1)
+          kx_syscall()
+          kx_mov_r64_r64(7, 12)
+          kx_mov_r64_r64(6, 4)
+          kx_mov_r64_imm(2, 1)
+          kx_call(kc_st[36])
+          kx_mov_r64_r64(12, 0)
+          kx_mov_r64_r64(7, 13)
+          kx_mov_r64_r64(6, 15)
+          kx_mov_r64_r64(2, 4)
+          kx_mov_r64_imm(1, 1)
+          kx_call(kc_st[37])
+          kx_mov_r64_r64(13, 0)
+          kx_mov_r64_r64(15, 2)
+          # Write scanline pixels
+          kx_mov_r64_r64(7, 3)
+          kx_load64(6, 4, 8)
+          kx_mov_r64_imm(2, row_b)
+          kx_mov_r64_imm(0, 1)
+          kx_syscall()
+          kx_mov_r64_r64(7, 12)
+          kx_load64(6, 4, 8)
+          kx_mov_r64_imm(2, row_b)
+          kx_call(kc_st[36])
+          kx_mov_r64_r64(12, 0)
+          kx_mov_r64_r64(7, 13)
+          kx_mov_r64_r64(6, 15)
+          kx_load64(2, 4, 8)
+          kx_mov_r64_imm(1, row_b)
+          kx_call(kc_st[37])
+          kx_mov_r64_r64(13, 0)
+          kx_mov_r64_r64(15, 2)
+          kx_load64(8, 4, 8)
+          kx_add_r64_imm(8, row_b)
+          kx_store64(4, 8, 8)
+          kx_load64(8, 4, 16)
+          kx_add_r64_imm(8, 1)
+          kx_store64(4, 16, 8)
+          kx_jmp(l_py)
+          kx_lbl_def(l_py_end)
+          y_done = y_done + blk_rows
+        end
+        # Pack BE Adler-32 = (s2 << 16) | s1 at [rsp..rsp+3]
+        kx_mov_r64_r64(8, 15)
+        kx_shl_r64_imm(8, 16)
+        kx_or_r64_r64(8, 13)
+        kx_mov_r64_r64(9, 8)
+        kx_shr_r64_imm(9, 24)
+        kx_store8(4, 0, 9)
+        kx_mov_r64_r64(9, 8)
+        kx_shr_r64_imm(9, 16)
+        kx_store8(4, 1, 9)
+        kx_mov_r64_r64(9, 8)
+        kx_shr_r64_imm(9, 8)
+        kx_store8(4, 2, 9)
+        kx_store8(4, 3, 8)
+        kx_mov_r64_r64(7, 12)
+        kx_mov_r64_r64(6, 4)
+        kx_mov_r64_imm(2, 4)
+        kx_call(kc_st[36])
+        kx_mov_r64_imm(8, 0xFFFFFFFF)
+        kx_xor_r64_r64(0, 8)
+        kx_mov_r64_r64(9, 0)
+        kx_shr_r64_imm(9, 24)
+        kx_store8(4, 4, 9)
+        kx_mov_r64_r64(9, 0)
+        kx_shr_r64_imm(9, 16)
+        kx_store8(4, 5, 9)
+        kx_mov_r64_r64(9, 0)
+        kx_shr_r64_imm(9, 8)
+        kx_store8(4, 6, 9)
+        kx_store8(4, 7, 0)
+        kx_mov_r64_r64(7, 3)
+        kx_mov_r64_r64(6, 4)
+        kx_mov_r64_imm(2, 8)
+        kx_mov_r64_imm(0, 1)
+        kx_syscall()
+        kx_add_r64_imm(4, 32)
+        iend_ro = ke_meta[1]
+        kc_ro_u32_be(0)
+        ke_ro_byte(73)
+        ke_ro_byte(69)
+        ke_ro_byte(78)
+        ke_ro_byte(68)
+        kc_ro_u32_be(0xAE426082)
+        kx_mov_r64_r64(7, 3)
+        kx_mov_r64_ro(6, iend_ro)
+        kx_mov_r64_imm(2, 12)
+        kx_mov_r64_imm(0, 1)
+        kx_syscall()
+      else
+        hro = ke_meta[1]
+        ke_ro_byte(80)
+        ke_ro_byte(54)
+        ke_ro_byte(10)
+        kc_ro_dec(cw)
+        ke_ro_byte(32)
+        kc_ro_dec(ch_h)
+        ke_ro_byte(10)
+        ke_ro_byte(50)
+        ke_ro_byte(53)
+        ke_ro_byte(53)
+        ke_ro_byte(10)
+        hlen = ke_meta[1] - hro
+        kx_mov_r64_r64(7, 3)
+        kx_mov_r64_ro(6, hro)
+        kx_mov_r64_imm(2, hlen)
+        kx_mov_r64_imm(0, 1)
+        kx_syscall()
+        kx_mov_r64_r64(7, 3)
+        kx_lea(6, 14, kv_slot[vi])
+        kx_mov_r64_imm(2, cw * ch_h * 3)
+        kx_mov_r64_imm(0, 1)
+        kx_syscall()
+      end
+    else
+      return kc_fail(0, 1)
+    end
+    kx_mov_r64_r64(7, 3)
+    kx_mov_r64_imm(0, 3)
+    kx_syscall()
+    return 0
+  elif k == 25
+    # CANVAS_LINE: integer Bresenham line
+    bt = ks_a[si]
+    vi = kc_find_var(bt)
+    if vi < 0
+      return kc_fail(kl_tok_line[bt], 5)
+    elif kv_kind[vi] != 11
+      return kc_fail(kl_tok_line[bt], 1)
+    end
+    cw = (kv_vlen[vi] >> 16) & 0xFFFF
+    ch_h = kv_vlen[vi] & 0xFFFF
+    p1 = ks_b[si]
+    p2 = ks_c[si]
+    kx_sub_r64_imm(4, 64)
+    if kx_emit_expr(ke_a[p1]) < 0
+      return 0 - 1
+    end
+    kx_store64(4, 0, 0)
+    if kx_emit_expr(ke_b[p1]) < 0
+      return 0 - 1
+    end
+    kx_store64(4, 8, 0)
+    if kx_emit_expr(ke_c[p1]) < 0
+      return 0 - 1
+    end
+    kx_store64(4, 16, 0)
+    if kx_emit_expr(ke_d[p1]) < 0
+      return 0 - 1
+    end
+    kx_store64(4, 24, 0)
+    if kx_emit_expr(ke_a[p2]) < 0
+      return 0 - 1
+    end
+    kx_store64(4, 32, 0)
+    if kx_emit_expr(ke_b[p2]) < 0
+      return 0 - 1
+    end
+    kx_store64(4, 40, 0)
+    if kx_emit_expr(ke_c[p2]) < 0
+      return 0 - 1
+    end
+    kx_store64(4, 48, 0)
+    # Save RBX, R12, R13, R15 in frame? No syscall inside loop! Use R6=x0, R7=y0, R8=x1, R9=y1,
+    # R10=dx, R11=sx, R12=dy, R13=sy, R15=err, [rsp+32/40/48]=r,g,b (clamped), [rsp+56]=canvas_ptr
+    kx_load64(0, 4, 32)
+    kx_mov_r64_imm(1, 0)
+    kx_mov_r64_imm(2, 255)
+    kx_test_r64(0)
+    kx_cmov(12, 0, 1)
+    kx_cmp_r64_r64(0, 2)
+    kx_cmov(15, 0, 2)
+    kx_store64(4, 32, 0)
+    kx_load64(0, 4, 40)
+    kx_test_r64(0)
+    kx_cmov(12, 0, 1)
+    kx_cmp_r64_r64(0, 2)
+    kx_cmov(15, 0, 2)
+    kx_store64(4, 40, 0)
+    kx_load64(0, 4, 48)
+    kx_test_r64(0)
+    kx_cmov(12, 0, 1)
+    kx_cmp_r64_r64(0, 2)
+    kx_cmov(15, 0, 2)
+    kx_store64(4, 48, 0)
+    kx_lea(0, 14, kv_slot[vi])
+    kx_store64(4, 56, 0)
+    kx_load64(6, 4, 0)
+    kx_load64(7, 4, 8)
+    kx_load64(8, 4, 16)
+    kx_load64(9, 4, 24)
+    # dx = abs(x1 - x0) -> r10, sx = (x0 < x1) ? 1 : -1 -> r11
+    kx_mov_r64_r64(10, 8)
+    kx_sub_r64_r64(10, 6)
+    kx_mov_r64_r64(0, 10)
+    kx_neg_r64(0)
+    kx_test_r64(10)
+    kx_cmov(12, 10, 0)
+    kx_mov_r64_imm(11, 1)
+    kx_mov_r64_imm(0, 0 - 1)
+    kx_cmp_r64_r64(6, 8)
+    kx_cmov(13, 11, 0)
+    # dy = -abs(y1 - y0) -> r12, sy = (y0 < y1) ? 1 : -1 -> r13
+    kx_mov_r64_r64(12, 9)
+    kx_sub_r64_r64(12, 7)
+    kx_mov_r64_r64(0, 12)
+    kx_neg_r64(0)
+    kx_test_r64(12)
+    kx_cmov(15, 12, 0)
+    kx_mov_r64_imm(13, 1)
+    kx_mov_r64_imm(0, 0 - 1)
+    kx_cmp_r64_r64(7, 9)
+    kx_cmov(13, 13, 0)
+    # err = dx + dy -> r15
+    kx_mov_r64_r64(15, 10)
+    kx_add_r64_r64(15, 12)
+    l_bl = kx_new_lbl()
+    l_bsk = kx_new_lbl()
+    l_bex = kx_new_lbl()
+    l_bs1 = kx_new_lbl()
+    l_bs2 = kx_new_lbl()
+    kx_lbl_def(l_bl)
+    kx_test_r64(6)
+    kx_jcc(12, l_bsk)
+    kx_test_r64(7)
+    kx_jcc(12, l_bsk)
+    kx_cmp_r64_imm(6, cw)
+    kx_jcc(13, l_bsk)
+    kx_cmp_r64_imm(7, ch_h)
+    kx_jcc(13, l_bsk)
+    kx_mov_r64_r64(0, 7)
+    kx_mov_r64_imm(1, cw)
+    kx_imul_r64_r64(0, 1)
+    kx_add_r64_r64(0, 6)
+    kx_mov_r64_imm(1, 3)
+    kx_imul_r64_r64(0, 1)
+    kx_load64(1, 4, 56)
+    kx_load64(2, 4, 32)
+    kx_store8_idx(1, 0, 2)
+    kx_add_r64_imm(0, 1)
+    kx_load64(2, 4, 40)
+    kx_store8_idx(1, 0, 2)
+    kx_add_r64_imm(0, 1)
+    kx_load64(2, 4, 48)
+    kx_store8_idx(1, 0, 2)
+    kx_lbl_def(l_bsk)
+    kx_cmp_r64_r64(6, 8)
+    kx_jcc(5, l_bs1)
+    kx_cmp_r64_r64(7, 9)
+    kx_jcc(4, l_bex)
+    kx_lbl_def(l_bs1)
+    kx_mov_r64_r64(0, 15)
+    kx_shl_r64_imm(0, 1)
+    kx_cmp_r64_r64(0, 12)
+    kx_jcc(12, l_bs2)
+    kx_add_r64_r64(15, 12)
+    kx_add_r64_r64(6, 11)
+    kx_lbl_def(l_bs2)
+    kx_cmp_r64_r64(0, 10)
+    kx_jcc(15, l_bl)
+    kx_add_r64_r64(15, 10)
+    kx_add_r64_r64(7, 13)
+    kx_jmp(l_bl)
+    kx_lbl_def(l_bex)
+    kx_add_r64_imm(4, 64)
+    return 0
+  elif k == 26
+    # CANVAS_TEXT: 5x7 glyph bitmap text
+    bt = ks_a[si]
+    vi = kc_find_var(bt)
+    if vi < 0
+      return kc_fail(kl_tok_line[bt], 5)
+    elif kv_kind[vi] != 11
+      return kc_fail(kl_tok_line[bt], 1)
+    end
+    cw = (kv_vlen[vi] >> 16) & 0xFFFF
+    ch_h = kv_vlen[vi] & 0xFFFF
+    p1 = ks_b[si]
+    p2 = ks_c[si]
+    kx_sub_r64_imm(4, 48)
+    if kx_emit_expr(ke_a[p1]) < 0
+      return 0 - 1
+    end
+    kx_store64(4, 0, 0)
+    if kx_emit_expr(ke_b[p1]) < 0
+      return 0 - 1
+    end
+    kx_store64(4, 8, 0)
+    if kx_emit_expr(ke_a[p2]) < 0
+      return 0 - 1
+    end
+    kx_store64(4, 16, 0)
+    if kx_emit_expr(ke_b[p2]) < 0
+      return 0 - 1
+    end
+    kx_store64(4, 24, 0)
+    if kx_emit_expr(ke_c[p2]) < 0
+      return 0 - 1
+    end
+    kx_store64(4, 32, 0)
+    kx_lea(0, 14, kv_slot[vi])
+    kx_store64(4, 40, 0)
+    # R6=glyph_ro, R7=s_len, R8=ci, R9=col, R10=row, R11=mask
+    kx_mov_r64_ro(6, ke_c[p1])
+    kx_mov_r64_imm(7, ke_d[p1])
+    kx_mov_r64_imm(8, 0)
+    l_tc = kx_new_lbl()
+    l_tce = kx_new_lbl()
+    l_tcol = kx_new_lbl()
+    l_tcole = kx_new_lbl()
+    l_tr = kx_new_lbl()
+    l_tre = kx_new_lbl()
+    l_tsk = kx_new_lbl()
+    kx_lbl_def(l_tc)
+    kx_cmp_r64_r64(8, 7)
+    kx_jcc(13, l_tce)
+    kx_mov_r64_imm(9, 0)
+    kx_lbl_def(l_tcol)
+    kx_cmp_r64_imm(9, 5)
+    kx_jcc(13, l_tcole)
+    kx_mov_r64_r64(0, 8)
+    kx_mov_r64_imm(1, 5)
+    kx_imul_r64_r64(0, 1)
+    kx_add_r64_r64(0, 9)
+    kx_load8u_idx(11, 6, 0)
+    kx_mov_r64_imm(10, 0)
+    kx_lbl_def(l_tr)
+    kx_cmp_r64_imm(10, 7)
+    kx_jcc(13, l_tre)
+    kx_mov_r64_r64(0, 11)
+    kx_and_r64_imm(0, 1)
+    kx_test_r64(0)
+    kx_jcc(4, l_tsk)
+    # px = x + ci*6 + col -> r0; py = y + row -> r1
+    kx_mov_r64_r64(0, 8)
+    kx_mov_r64_imm(2, 6)
+    kx_imul_r64_r64(0, 2)
+    kx_load64(2, 4, 0)
+    kx_add_r64_r64(0, 2)
+    kx_add_r64_r64(0, 9)
+    kx_load64(1, 4, 8)
+    kx_add_r64_r64(1, 10)
+    kx_test_r64(0)
+    kx_jcc(12, l_tsk)
+    kx_test_r64(1)
+    kx_jcc(12, l_tsk)
+    kx_cmp_r64_imm(0, cw)
+    kx_jcc(13, l_tsk)
+    kx_cmp_r64_imm(1, ch_h)
+    kx_jcc(13, l_tsk)
+    kx_mov_r64_imm(2, cw)
+    kx_imul_r64_r64(1, 2)
+    kx_add_r64_r64(0, 1)
+    kx_mov_r64_imm(2, 3)
+    kx_imul_r64_r64(0, 2)
+    kx_load64(1, 4, 40)
+    kx_load64(2, 4, 16)
+    kx_store8_idx(1, 0, 2)
+    kx_add_r64_imm(0, 1)
+    kx_load64(2, 4, 24)
+    kx_store8_idx(1, 0, 2)
+    kx_add_r64_imm(0, 1)
+    kx_load64(2, 4, 32)
+    kx_store8_idx(1, 0, 2)
+    kx_lbl_def(l_tsk)
+    kx_shr_r64_imm(11, 1)
+    kx_add_r64_imm(10, 1)
+    kx_jmp(l_tr)
+    kx_lbl_def(l_tre)
+    kx_add_r64_imm(9, 1)
+    kx_jmp(l_tcol)
+    kx_lbl_def(l_tcole)
+    kx_add_r64_imm(8, 1)
+    kx_jmp(l_tc)
+    kx_lbl_def(l_tce)
+    kx_add_r64_imm(4, 48)
+    return 0
+  elif k == 27
+    # BIND_VEC_FILE: w: s4[N] <- file[foff..fend] (XOR 8 check rejects -8 -> exit 6)
+    vlen = ks_b[si]
+    foff = ks_c[si]
+    fend = ks_d[si]
+    nbytes = fend - foff
+    vec_off = (kc_st[9] + 15) & (0 - 16)
+    kc_st[9] = vec_off + ((vlen + 15) & (0 - 16))
+    tmp_off = (kc_st[9] + 15) & (0 - 16)
+    kc_st[9] = tmp_off + ((nbytes + 15) & (0 - 16))
+    if kc_st[9] > kc_st[28]
+      kc_st[28] = kc_st[9]
+    end
+    if kc_st[21] == 1
+      if kc_st[28] > kc_st[22]
+        return kc_fail(kl_tok_line[ks_a[si]], 4)
+      end
+    end
+    nv = kc_st[16]
+    if nv >= 512
+      return kc_fail(kl_tok_line[ks_a[si]], 8)
+    end
+    kv_tok[nv] = ks_a[si]
+    kv_kind[nv] = 13
+    kv_slot[nv] = vec_off
+    kv_vlen[nv] = vlen
+    kc_st[16] = nv + 1
+    l_ef = kx_new_lbl()
+    l_es4 = kx_new_lbl()
+    l_ul = kx_new_lbl()
+    l_uok = kx_new_lbl()
+    kx_mov_r64_imm(7, 0 - 100)
+    kx_mov_r64_ro(6, kc_st[44])
+    kx_mov_r64_imm(2, 0)
+    kx_mov_r64_imm(10, 0)
+    kx_mov_r64_imm(0, 257)
+    kx_syscall()
+    kx_test_r64(0)
+    kx_jcc(12, l_ef)
+    kx_mov_r64_r64(3, 0)
+    kx_mov_r64_r64(7, 3)
+    kx_lea(6, 14, tmp_off)
+    kx_mov_r64_imm(2, nbytes)
+    kx_mov_r64_imm(10, foff)
+    kx_mov_r64_imm(0, 17)
+    kx_syscall()
+    kx_mov_r64_r64(12, 0)
+    kx_mov_r64_r64(7, 3)
+    kx_mov_r64_imm(0, 3)
+    kx_syscall()
+    kx_mov_r64_imm(8, nbytes)
+    kx_cmp_r64_r64(12, 8)
+    kx_jcc(5, l_ef)
+    kx_lea(6, 14, tmp_off)
+    kx_lea(7, 14, vec_off)
+    kx_mov_r64_imm(1, 0)
+    kx_mov_r64_imm(2, nbytes)
+    kx_mov_r64_imm(10, 15)
+    kx_mov_r64_imm(11, 8)
+    kx_lbl_def(l_ul)
+    kx_cmp_r64_r64(1, 2)
+    kx_jcc(13, l_uok)
+    kx_load8u_idx(8, 6, 1)
+    kx_mov_r64_r64(9, 8)
+    kx_and_r64_r64(9, 10)
+    kx_xor_r64_r64(9, 11)
+    kx_test_r64(9)
+    kx_jcc(4, l_es4)
+    kx_sub_r64_imm(9, 8)
+    kx_store8(7, 0, 9)
+    kx_add_r64_imm(7, 1)
+    kx_shr_r64_imm(8, 4)
+    kx_and_r64_r64(8, 10)
+    kx_xor_r64_r64(8, 11)
+    kx_test_r64(8)
+    kx_jcc(4, l_es4)
+    kx_sub_r64_imm(8, 8)
+    kx_store8(7, 0, 8)
+    kx_add_r64_imm(7, 1)
+    kx_add_r64_imm(1, 1)
+    kx_jmp(l_ul)
+    kx_lbl_def(l_ef)
+    kx_mov_r64_imm(7, 4)
+    kx_mov_r64_imm(0, 60)
+    kx_syscall()
+    kx_lbl_def(l_es4)
+    kx_mov_r64_imm(7, 6)
+    kx_mov_r64_imm(0, 60)
+    kx_syscall()
+    kx_lbl_def(l_uok)
+    return 0
+  elif k == 28
+    # HTTP_SERVE: zero-libc Linux x86-64 HTTP/1.1 TCP server
+    n_rt = ks_b[si]
+    ip_le = kc_net_cfg[0]
+    port_v = kc_net_cfg[1]
+    port_be = ((port_v & 0xFF) << 8) | ((port_v >> 8) & 0xFF)
+    max_reqs = kc_net_cfg[2]
+    req_off = (kc_st[9] + 15) & (0 - 16)
+    kc_st[9] = req_off + 2048
+    if kc_st[9] > kc_st[28]
+      kc_st[28] = kc_st[9]
+    end
+    l_ne = kx_new_lbl()
+    l_acc = kx_new_lbl()
+    l_sdone = kx_new_lbl()
+    l_clc = kx_new_lbl()
+    l_mp = kx_new_lbl()
+    l_mpe = kx_new_lbl()
+    l_pp = kx_new_lbl()
+    l_ppe = kx_new_lbl()
+    # socket(AF_INET=2, SOCK_STREAM=1, 0)
+    kx_mov_r64_imm(7, 2)
+    kx_mov_r64_imm(6, 1)
+    kx_mov_r64_imm(2, 0)
+    kx_mov_r64_imm(0, 41)
+    kx_syscall()
+    kx_test_r64(0)
+    kx_jcc(12, l_ne)
+    kx_mov_r64_r64(3, 0)
+    # setsockopt(srv, SOL_SOCKET=1, SO_REUSEADDR=2, &one, 4)
+    kx_sub_r64_imm(4, 32)
+    kx_mov_r64_imm(8, 1)
+    kx_store32(4, 0, 8)
+    kx_mov_r64_r64(7, 3)
+    kx_mov_r64_imm(6, 1)
+    kx_mov_r64_imm(2, 2)
+    kx_mov_r64_r64(10, 4)
+    kx_mov_r64_imm(8, 4)
+    kx_mov_r64_imm(0, 54)
+    kx_syscall()
+    # Build sockaddr_in at [rsp..rsp+15]
+    kx_mov_r64_imm(8, 0)
+    kx_store64(4, 0, 8)
+    kx_store64(4, 8, 8)
+    kx_mov_r64_imm(8, 2)
+    kx_store8(4, 0, 8)
+    kx_mov_r64_imm(8, port_be & 0xFF)
+    kx_store8(4, 2, 8)
+    kx_mov_r64_imm(8, (port_be >> 8) & 0xFF)
+    kx_store8(4, 3, 8)
+    kx_mov_r64_imm(8, ip_le & 0xFF)
+    kx_store8(4, 4, 8)
+    kx_mov_r64_imm(8, (ip_le >> 8) & 0xFF)
+    kx_store8(4, 5, 8)
+    kx_mov_r64_imm(8, (ip_le >> 16) & 0xFF)
+    kx_store8(4, 6, 8)
+    kx_mov_r64_imm(8, (ip_le >> 24) & 0xFF)
+    kx_store8(4, 7, 8)
+    # bind(srv, rsp, 16)
+    kx_mov_r64_r64(7, 3)
+    kx_mov_r64_r64(6, 4)
+    kx_mov_r64_imm(2, 16)
+    kx_mov_r64_imm(0, 49)
+    kx_syscall()
+    kx_add_r64_imm(4, 32)
+    kx_test_r64(0)
+    kx_jcc(12, l_ne)
+    # listen(srv, 8)
+    kx_mov_r64_r64(7, 3)
+    kx_mov_r64_imm(6, 8)
+    kx_mov_r64_imm(0, 50)
+    kx_syscall()
+    kx_test_r64(0)
+    kx_jcc(12, l_ne)
+    ready_ro = ke_meta[1]
+    kc_ro_tmp(str_put(kc_tmp, 0, "JYTRON_HTTP_READY "))
+    kc_ro_ipv4(ip_le)
+    ke_ro_byte(58)
+    kc_ro_int(port_v)
+    ke_ro_byte(10)
+    ready_len = ke_meta[1] - ready_ro
+    kx_mov_r64_imm(7, 1)
+    kx_mov_r64_ro(6, ready_ro)
+    kx_mov_r64_imm(2, ready_len)
+    kx_mov_r64_imm(0, 1)
+    kx_syscall()
+    # R12 = req_cnt, R13 = max_reqs, R15 = cfd
+    kx_mov_r64_imm(12, 0)
+    if max_reqs > 0
+      kx_mov_r64_imm(13, max_reqs)
+    end
+    kx_lbl_def(l_acc)
+    if max_reqs > 0
+      kx_cmp_r64_r64(12, 13)
+      kx_jcc(13, l_sdone)
+    end
+    # accept(srv, 0, 0)
+    kx_mov_r64_r64(7, 3)
+    kx_mov_r64_imm(6, 0)
+    kx_mov_r64_imm(2, 0)
+    kx_mov_r64_imm(0, 43)
+    kx_syscall()
+    kx_test_r64(0)
+    kx_jcc(12, l_sdone)
+    kx_mov_r64_r64(15, 0)
+    # read(cfd, req_buf, 2047)
+    kx_mov_r64_r64(7, 15)
+    kx_lea(6, 14, req_off)
+    kx_mov_r64_imm(2, 2047)
+    kx_mov_r64_imm(0, 0)
+    kx_syscall()
+    kx_test_r64(0)
+    kx_jcc(14, l_clc)
+    # R6=req_buf, R7=nread, R8=meth_len, R9=path_ptr, R10=path_len
+    kx_mov_r64_r64(7, 0)
+    kx_lea(6, 14, req_off)
+    kx_mov_r64_imm(8, 0)
+    kx_lbl_def(l_mp)
+    kx_cmp_r64_r64(8, 7)
+    kx_jcc(13, l_mpe)
+    kx_load8u_idx(11, 6, 8)
+    kx_cmp_r64_imm(11, 32)
+    kx_jcc(4, l_mpe)
+    kx_add_r64_imm(8, 1)
+    kx_jmp(l_mp)
+    kx_lbl_def(l_mpe)
+    kx_mov_r64_r64(9, 6)
+    kx_add_r64_r64(9, 8)
+    kx_add_r64_imm(9, 1)
+    kx_mov_r64_imm(10, 0)
+    kx_lbl_def(l_pp)
+    kx_mov_r64_r64(0, 8)
+    kx_add_r64_imm(0, 1)
+    kx_add_r64_r64(0, 10)
+    kx_cmp_r64_r64(0, 7)
+    kx_jcc(13, l_ppe)
+    kx_load8u_idx(11, 9, 10)
+    kx_cmp_r64_imm(11, 32)
+    kx_jcc(4, l_ppe)
+    kx_cmp_r64_imm(11, 63)
+    kx_jcc(4, l_ppe)
+    kx_cmp_r64_imm(11, 35)
+    kx_jcc(4, l_ppe)
+    kx_cmp_r64_imm(11, 13)
+    kx_jcc(4, l_ppe)
+    kx_cmp_r64_imm(11, 10)
+    kx_jcc(4, l_ppe)
+    kx_add_r64_imm(10, 1)
+    kx_jmp(l_pp)
+    kx_lbl_def(l_ppe)
+    def_idx = 0 - 1
+    ri = 0
+    while ri < n_rt
+      if kc_rt_wild[ri] == 1
+        def_idx = ri
+      end
+      ri = ri + 1
+    end
+    ri = 0
+    while ri < n_rt
+      if kc_rt_wild[ri] == 0
+        l_next = kx_new_lbl()
+        if kc_rt_meth_len[ri] > 0
+          kx_cmp_r64_imm(8, kc_rt_meth_len[ri])
+          kx_jcc(5, l_next)
+          kx_mov_r64_ro(0, kc_rt_meth_ro[ri])
+          kx_mov_r64_imm(1, 0)
+          l_mc = kx_new_lbl()
+          l_mce = kx_new_lbl()
+          kx_lbl_def(l_mc)
+          kx_cmp_r64_imm(1, kc_rt_meth_len[ri])
+          kx_jcc(13, l_mce)
+          kx_load8u_idx(2, 6, 1)
+          kx_load8u_idx(11, 0, 1)
+          kx_cmp_r64_r64(2, 11)
+          kx_jcc(5, l_next)
+          kx_add_r64_imm(1, 1)
+          kx_jmp(l_mc)
+          kx_lbl_def(l_mce)
+        end
+        kx_cmp_r64_imm(10, kc_rt_path_len[ri])
+        kx_jcc(5, l_next)
+        kx_mov_r64_ro(0, kc_rt_path_ro[ri])
+        kx_mov_r64_imm(1, 0)
+        l_pc = kx_new_lbl()
+        l_pce = kx_new_lbl()
+        kx_lbl_def(l_pc)
+        kx_cmp_r64_imm(1, kc_rt_path_len[ri])
+        kx_jcc(13, l_pce)
+        kx_load8u_idx(2, 9, 1)
+        kx_load8u_idx(11, 0, 1)
+        kx_cmp_r64_r64(2, 11)
+        kx_jcc(5, l_next)
+        kx_add_r64_imm(1, 1)
+        kx_jmp(l_pc)
+        kx_lbl_def(l_pce)
+        kx_emit_sendto_ro(15, kc_rt_resp_ro[ri], kc_rt_resp_len[ri])
+        kx_jmp(l_clc)
+        kx_lbl_def(l_next)
+      end
+      ri = ri + 1
+    end
+    if def_idx >= 0
+      kx_emit_sendto_ro(15, kc_rt_resp_ro[def_idx], kc_rt_resp_len[def_idx])
+    else
+      d_ro = ke_meta[1]
+      d_len = kc_build_404_resp()
+      kx_emit_sendto_ro(15, d_ro, d_len)
+    end
+    kx_lbl_def(l_clc)
+    kx_mov_r64_r64(7, 15)
+    kx_mov_r64_imm(0, 3)
+    kx_syscall()
+    kx_add_r64_imm(12, 1)
+    kx_jmp(l_acc)
+    kx_lbl_def(l_sdone)
+    kx_mov_r64_r64(7, 3)
+    kx_mov_r64_imm(0, 3)
+    kx_syscall()
+    l_sok = kx_new_lbl()
+    kx_jmp(l_sok)
+    kx_lbl_def(l_ne)
+    kx_mov_r64_imm(7, 4)
+    kx_mov_r64_imm(0, 60)
+    kx_syscall()
+    kx_lbl_def(l_sok)
+    return 0
+  elif k == 29
+    # HTTP_GET: buf.http_get("host", port, "/path")
+    bt = ks_a[si]
+    vi = kc_find_var(bt)
+    if vi < 0
+      return kc_fail(kl_tok_line[bt], 5)
+    elif kv_kind[vi] != 7
+      return kc_fail(kl_tok_line[bt], 1)
+    end
+    he1 = ks_b[si]
+    ip_le = ke_a[he1]
+    port_v = ke_b[he1]
+    port_be = ((port_v & 0xFF) << 8) | ((port_v >> 8) & 0xFF)
+    req_ro = ke_c[he1]
+    req_len = ke_d[he1]
+    l_ce = kx_new_lbl()
+    l_cok = kx_new_lbl()
+    kx_mov_r64_imm(7, 2)
+    kx_mov_r64_imm(6, 1)
+    kx_mov_r64_imm(2, 0)
+    kx_mov_r64_imm(0, 41)
+    kx_syscall()
+    kx_test_r64(0)
+    kx_jcc(12, l_ce)
+    kx_mov_r64_r64(3, 0)
+    kx_sub_r64_imm(4, 16)
+    kx_mov_r64_imm(8, 0)
+    kx_store64(4, 0, 8)
+    kx_store64(4, 8, 8)
+    kx_mov_r64_imm(8, 2)
+    kx_store8(4, 0, 8)
+    kx_mov_r64_imm(8, port_be & 0xFF)
+    kx_store8(4, 2, 8)
+    kx_mov_r64_imm(8, (port_be >> 8) & 0xFF)
+    kx_store8(4, 3, 8)
+    kx_mov_r64_imm(8, ip_le & 0xFF)
+    kx_store8(4, 4, 8)
+    kx_mov_r64_imm(8, (ip_le >> 8) & 0xFF)
+    kx_store8(4, 5, 8)
+    kx_mov_r64_imm(8, (ip_le >> 16) & 0xFF)
+    kx_store8(4, 6, 8)
+    kx_mov_r64_imm(8, (ip_le >> 24) & 0xFF)
+    kx_store8(4, 7, 8)
+    kx_mov_r64_r64(7, 3)
+    kx_mov_r64_r64(6, 4)
+    kx_mov_r64_imm(2, 16)
+    kx_mov_r64_imm(0, 42)
+    kx_syscall()
+    kx_add_r64_imm(4, 16)
+    kx_test_r64(0)
+    kx_jcc(12, l_ce)
+    tmp_off = (kc_st[9] + 15) & (0 - 16)
+    tmp_cap = kv_vlen[vi] + 1024
+    kc_st[9] = tmp_off + tmp_cap
+    if kc_st[9] > kc_st[28]
+      kc_st[28] = kc_st[9]
+    end
+    kx_emit_sendto_ro(3, req_ro, req_len)
+    # Read full response into R14 + tmp_off (R12=total, R13=cap)
+    kx_mov_r64_imm(12, 0)
+    kx_mov_r64_imm(13, tmp_cap)
+    l_rd = kx_new_lbl()
+    l_rd_done = kx_new_lbl()
+    kx_lbl_def(l_rd)
+    kx_mov_r64_r64(2, 13)
+    kx_sub_r64_r64(2, 12)
+    kx_test_r64(2)
+    kx_jcc(4, l_rd_done)
+    kx_mov_r64_r64(7, 3)
+    kx_lea(6, 14, tmp_off)
+    kx_add_r64_r64(6, 12)
+    kx_mov_r64_imm(0, 0)
+    kx_syscall()
+    kx_test_r64(0)
+    kx_jcc(14, l_rd_done)
+    kx_add_r64_r64(12, 0)
+    kx_jmp(l_rd)
+    kx_lbl_def(l_rd_done)
+    kx_mov_r64_r64(7, 3)
+    kx_mov_r64_imm(0, 3)
+    kx_syscall()
+    # Require HTTP/1.x 2xx
+    kx_cmp_r64_imm(12, 12)
+    kx_jcc(12, l_ce)
+    kx_lea(6, 14, tmp_off)
+    kx_load8u(8, 6, 9)
+    kx_cmp_r64_imm(8, 50)
+    kx_jcc(5, l_ce)
+    # Find \r\n\r\n
+    kx_mov_r64_imm(8, 0)
+    kx_mov_r64_r64(9, 12)
+    kx_sub_r64_imm(9, 3)
+    l_hd = kx_new_lbl()
+    l_hn = kx_new_lbl()
+    l_hf = kx_new_lbl()
+    kx_lbl_def(l_hd)
+    kx_cmp_r64_r64(8, 9)
+    kx_jcc(13, l_ce)
+    kx_mov_r64_r64(10, 6)
+    kx_add_r64_r64(10, 8)
+    kx_load8u(11, 10, 0)
+    kx_cmp_r64_imm(11, 13)
+    kx_jcc(5, l_hn)
+    kx_load8u(11, 10, 1)
+    kx_cmp_r64_imm(11, 10)
+    kx_jcc(5, l_hn)
+    kx_load8u(11, 10, 2)
+    kx_cmp_r64_imm(11, 13)
+    kx_jcc(5, l_hn)
+    kx_load8u(11, 10, 3)
+    kx_cmp_r64_imm(11, 10)
+    kx_jcc(5, l_hn)
+    kx_jmp(l_hf)
+    kx_lbl_def(l_hn)
+    kx_add_r64_imm(8, 1)
+    kx_jmp(l_hd)
+    kx_lbl_def(l_hf)
+    kx_add_r64_imm(8, 4)
+    kx_mov_r64_r64(9, 12)
+    kx_sub_r64_r64(9, 8)
+    kx_mov_r64_imm(10, kv_vlen[vi])
+    kx_cmp_r64_r64(9, 10)
+    kx_cmov(15, 9, 10)
+    kx_add_r64_r64(6, 8)
+    kx_lea(7, 14, kv_slot[vi])
+    kx_mov_r64_imm(1, 0)
+    l_cp = kx_new_lbl()
+    l_cp_done = kx_new_lbl()
+    kx_lbl_def(l_cp)
+    kx_cmp_r64_r64(1, 9)
+    kx_jcc(13, l_cp_done)
+    kx_load8u_idx(11, 6, 1)
+    kx_store8_idx(7, 1, 11)
+    kx_add_r64_imm(1, 1)
+    kx_jmp(l_cp)
+    kx_lbl_def(l_cp_done)
+    kx_mov_r64_r64(0, 9)
+    kx_jmp(l_cok)
+    kx_lbl_def(l_ce)
+    kx_mov_r64_imm(7, 4)
+    kx_mov_r64_imm(0, 60)
+    kx_syscall()
+    kx_lbl_def(l_cok)
+    return 0
+  elif k == 17
+    # TABLE_SET: val -> tbl.field[idx] with runtime bounds check
+    tt = ks_a[si]
+    ft = ks_b[si]
+    ti = kc_find_table(tt)
+    if ti < 0
+      return kc_fail(kl_tok_line[tt], 5)
+    end
+    fi = kc_find_tfield(ti, ft)
+    if fi < 0
+      return kc_fail(kl_tok_line[ft], 5)
+    end
+    if kx_emit_expr(ks_d[si]) < 0
+      return 0 - 1
+    end
+    kx_sub_r64_imm(4, 16)
+    kx_store64(4, 0, 0)
+    if kx_emit_expr(ks_c[si]) < 0
+      return 0 - 1
+    end
+    kx_mov_r64_r64(1, 0)
+    kx_load64(0, 4, 0)
+    kx_add_r64_imm(4, 16)
+    kc_st[11] = 1
+    kx_test_r64(1)
+    kx_jcc(12, kc_st[14])
+    kx_mov_r64_imm(2, ktb_len[ti])
+    kx_cmp_r64_r64(1, 2)
+    kx_jcc(13, kc_st[14])
+    kx_shl_r64_imm(1, 3)
+    kx_lea(6, 14, ktf_slot[fi])
+    kx_add_r64_r64(6, 1)
+    kx_store64(6, 0, 0)
+    return 0
+  elif k == 18
+    # BAND_MATCH: lo <= x <= hi
+    if kx_emit_expr(ks_a[si]) < 0
+      return 0 - 1
+    end
+    kx_sub_r64_imm(4, 16)
+    kx_store64(4, 0, 0)
+    l_end = kx_new_lbl()
+    b_start = ks_b[si]
+    b_cnt = ks_op[si]
+    ai = 0
+    while ai < b_cnt
+      idx = b_start + ai
+      l_next = kx_new_lbl()
+      kx_load64(0, 4, 0)
+      kx_mov_r64_imm(1, kbm_lo[idx])
+      kx_cmp_r64_r64(0, 1)
+      kx_jcc(12, l_next)
+      kx_mov_r64_imm(1, kbm_hi[idx])
+      kx_cmp_r64_r64(0, 1)
+      kx_jcc(15, l_next)
+      if kx_emit_stmt(kbm_stmt[idx]) < 0
+        return 0 - 1
+      end
+      kx_jmp(l_end)
+      kx_lbl_def(l_next)
+      ai = ai + 1
+    end
+    kx_lbl_def(l_end)
+    kx_add_r64_imm(4, 16)
+    return 0
+  elif k == 11
+    # SHAPE_MATCH
+    vi = kc_find_var(ks_a[si])
+    if vi < 0
+      return kc_fail(kl_tok_line[ks_a[si]], 5)
+    elif kv_kind[vi] != 6
+      return kc_fail(kl_tok_line[ks_a[si]], 1)
+    end
+    l_end = kx_new_lbl()
+    arm_start = ks_b[si]
+    arm_cnt = ks_op[si]
+    ai = 0
+    while ai < arm_cnt
+      idx = arm_start + ai
+      vr = ksm_arm_v[idx]
+      l_next = kx_new_lbl()
+      kx_load_slot(0, kv_slot[vi])
+      kx_cmp_r64_imm(0, kvar_tag[vr])
+      kx_jcc(5, l_next)
+      saved_nv = kc_st[16]
+      bt = ksm_arm_bind[idx]
+      if bt >= 0
+        bvi = kc_add_var(bt, 2)
+        if bvi < 0
+          return 0 - 1
+        end
+        kx_load_slot(0, kv_slot[vi] + 8)
+        kx_store_slot(0, kv_slot[bvi])
+      end
+      if kx_emit_stmt(ksm_arm_stmt[idx]) < 0
+        return 0 - 1
+      end
+      kc_st[16] = saved_nv
+      kx_jmp(l_end)
+      kx_lbl_def(l_next)
+      ai = ai + 1
+    end
+    kx_lbl_def(l_end)
+    return 0
+  elif k == 6
+    # MATCH_STMT: +/0/-
+    if kx_emit_expr(ks_a[si]) < 0
+      return 0 - 1
+    end
+    l_pos = kx_new_lbl()
+    l_neg = kx_new_lbl()
+    l_end = kx_new_lbl()
+    kx_test_r64(0)
+    kx_jcc(15, l_pos)
+    kx_jcc(12, l_neg)
+    if ks_c[si] >= 0
+      if kx_emit_stmt(ks_c[si]) < 0
+        return 0 - 1
+      end
+    end
+    kx_jmp(l_end)
+    kx_lbl_def(l_pos)
+    if ks_b[si] >= 0
+      if kx_emit_stmt(ks_b[si]) < 0
+        return 0 - 1
+      end
+    end
+    kx_jmp(l_end)
+    kx_lbl_def(l_neg)
+    if ks_d[si] >= 0
+      if kx_emit_stmt(ks_d[si]) < 0
+        return 0 - 1
+      end
+    end
+    kx_lbl_def(l_end)
+    return 0
+  end
+  return 0
+end
+
+fn kx_emit_print_i64()
+  # Input: RAX = signed int64, RDI = fd
+  kx_lbl_def(kc_st[13])
+  kx_mov_r64_r64(10, 7)
+  kx_sub_r64_imm(4, 32)
+  kx_mov_r64_r64(9, 4)
+  kx_add_r64_imm(9, 31)
+  kx_mov_r64_imm(8, 10)
+  kx_store8(9, 0, 8)
+  kx_mov_r64_imm(8, 0)
+  kx_test_r64(0)
+  l_pos = kx_new_lbl()
+  kx_jcc(13, l_pos)
+  kx_mov_r64_imm(8, 1)
+  kx_neg_r64(0)
+  kx_lbl_def(l_pos)
+  kx_mov_r64_imm(1, 10)
+  l_loop = kx_new_lbl()
+  kx_lbl_def(l_loop)
+  kx_mov_r64_imm(2, 0)
+  kx_div_r64(1)
+  kx_add_r64_imm(2, 48)
+  kx_sub_r64_imm(9, 1)
+  kx_store8(9, 0, 2)
+  kx_test_r64(0)
+  kx_jcc(5, l_loop)
+  l_nosign = kx_new_lbl()
+  kx_test_r64(8)
+  kx_jcc(4, l_nosign)
+  kx_mov_r64_imm(2, 45)
+  kx_sub_r64_imm(9, 1)
+  kx_store8(9, 0, 2)
+  kx_lbl_def(l_nosign)
+  kx_mov_r64_r64(2, 4)
+  kx_add_r64_imm(2, 32)
+  kx_sub_r64_r64(2, 9)
+  kx_mov_r64_r64(6, 9)
+  kx_mov_r64_r64(7, 10)
+  kx_mov_r64_imm(0, 1)
+  kx_syscall()
+  kx_add_r64_imm(4, 32)
+  kx_ret()
+  return 0
+end
+
+fn kx_emit_json_int()
+  # Input: RDI=json_ptr, RSI=json_len, RDX=key_ptr, RCX=key_len -> RAX=signed int64 (0 if missing)
+  kx_lbl_def(kc_st[26])
+  kx_push(12)
+  kx_push(13)
+  kx_mov_r64_imm(8, 0)
+  l_scan = kx_new_lbl()
+  l_miss = kx_new_lbl()
+  l_try = kx_new_lbl()
+  l_kloop = kx_new_lbl()
+  l_knext = kx_new_lbl()
+  l_after_q = kx_new_lbl()
+  l_ws1 = kx_new_lbl()
+  l_colon = kx_new_lbl()
+  l_ws2 = kx_new_lbl()
+  l_num = kx_new_lbl()
+  l_dig = kx_new_lbl()
+  l_done = kx_new_lbl()
+  l_ok = kx_new_lbl()
+  kx_lbl_def(l_scan)
+  kx_cmp_r64_r64(8, 6)
+  kx_jcc(13, l_miss)
+  kx_load8u_idx(9, 7, 8)
+  kx_cmp_r64_imm(9, 34)
+  kx_jcc(4, l_try)
+  kx_lbl_def(l_knext)
+  kx_add_r64_imm(8, 1)
+  kx_jmp(l_scan)
+  kx_lbl_def(l_try)
+  kx_mov_r64_r64(10, 8)
+  kx_add_r64_imm(10, 1)
+  kx_mov_r64_r64(11, 10)
+  kx_add_r64_r64(11, 1)
+  kx_cmp_r64_r64(11, 6)
+  kx_jcc(13, l_miss)
+  kx_mov_r64_imm(12, 0)
+  kx_lbl_def(l_kloop)
+  kx_cmp_r64_r64(12, 1)
+  kx_jcc(13, l_after_q)
+  kx_mov_r64_r64(13, 10)
+  kx_add_r64_r64(13, 12)
+  kx_load8u_idx(0, 7, 13)
+  kx_load8u_idx(9, 2, 12)
+  kx_cmp_r64_r64(0, 9)
+  kx_jcc(5, l_knext)
+  kx_add_r64_imm(12, 1)
+  kx_jmp(l_kloop)
+  kx_lbl_def(l_after_q)
+  kx_load8u_idx(0, 7, 11)
+  kx_cmp_r64_imm(0, 34)
+  kx_jcc(5, l_knext)
+  kx_mov_r64_r64(10, 11)
+  kx_add_r64_imm(10, 1)
+  kx_lbl_def(l_ws1)
+  kx_cmp_r64_r64(10, 6)
+  kx_jcc(13, l_miss)
+  kx_load8u_idx(0, 7, 10)
+  kx_cmp_r64_imm(0, 32)
+  kx_jcc(4, l_colon)
+  kx_cmp_r64_imm(0, 9)
+  kx_jcc(4, l_colon)
+  kx_cmp_r64_imm(0, 10)
+  kx_jcc(4, l_colon)
+  kx_cmp_r64_imm(0, 13)
+  kx_jcc(4, l_colon)
+  kx_cmp_r64_imm(0, 58)
+  kx_jcc(5, l_knext)
+  kx_add_r64_imm(10, 1)
+  kx_lbl_def(l_ws2)
+  kx_cmp_r64_r64(10, 6)
+  kx_jcc(13, l_miss)
+  kx_load8u_idx(0, 7, 10)
+  kx_cmp_r64_imm(0, 32)
+  kx_jcc(4, l_num)
+  kx_cmp_r64_imm(0, 9)
+  kx_jcc(4, l_num)
+  kx_cmp_r64_imm(0, 10)
+  kx_jcc(4, l_num)
+  kx_cmp_r64_imm(0, 13)
+  kx_jcc(4, l_num)
+  # r12 = neg, r13 = acc, r1 = 10
+  kx_mov_r64_imm(12, 0)
+  kx_mov_r64_imm(13, 0)
+  kx_mov_r64_imm(1, 10)
+  kx_cmp_r64_imm(0, 45)
+  kx_jcc(5, l_dig)
+  kx_mov_r64_imm(12, 1)
+  kx_add_r64_imm(10, 1)
+  kx_lbl_def(l_dig)
+  kx_cmp_r64_r64(10, 6)
+  kx_jcc(13, l_done)
+  kx_load8u_idx(0, 7, 10)
+  kx_sub_r64_imm(0, 48)
+  kx_cmp_r64_imm(0, 9)
+  kx_jcc(7, l_done)
+  kx_imul_r64_r64(13, 1)
+  kx_add_r64_r64(13, 0)
+  kx_add_r64_imm(10, 1)
+  kx_jmp(l_dig)
+  kx_lbl_def(l_colon)
+  kx_add_r64_imm(10, 1)
+  kx_jmp(l_ws1)
+  kx_lbl_def(l_num)
+  kx_add_r64_imm(10, 1)
+  kx_jmp(l_ws2)
+  kx_lbl_def(l_done)
+  kx_mov_r64_r64(0, 13)
+  kx_test_r64(12)
+  kx_jcc(4, l_ok)
+  kx_neg_r64(0)
+  kx_lbl_def(l_ok)
+  kx_pop(13)
+  kx_pop(12)
+  kx_ret()
+  kx_lbl_def(l_miss)
+  kx_mov_r64_imm(0, 0)
+  kx_pop(13)
+  kx_pop(12)
+  kx_ret()
+  return 0
+end
+
+fn kx_emit_print_f64()
+  # Input: RAX = f64 bits, RDI = fd (prints %.4f\n)
+  kx_lbl_def(kc_st[29])
+  kx_push(12)
+  kx_push(13)
+  kx_sub_r64_imm(4, 48)
+  kx_mov_r64_r64(12, 7)
+  kx_mov_r64_r64(13, 0)
+  kx_shr_r64_imm(13, 63)
+  kx_mov_r64_imm(1, 0x7FFFFFFFFFFFFFFF)
+  kx_and_r64_r64(0, 1)
+  kx_movq_xmm_r64(0, 0)
+  kx_cvttsd2si(8, 0)
+  kx_cvtsi2sd(1, 8)
+  kx_sd_op(0x5C, 0, 1)
+  kx_mov_r64_imm(1, 0x40C3880000000000)
+  kx_movq_xmm_r64(2, 1)
+  kx_sd_op(0x59, 0, 2)
+  kx_mov_r64_imm(1, 0x3FE0000000000000)
+  kx_movq_xmm_r64(3, 1)
+  kx_sd_op(0x58, 0, 3)
+  kx_cvttsd2si(9, 0)
+  l_noc = kx_new_lbl()
+  kx_cmp_r64_imm(9, 10000)
+  kx_jcc(12, l_noc)
+  kx_mov_r64_imm(9, 0)
+  kx_add_r64_imm(8, 1)
+  kx_lbl_def(l_noc)
+  kx_mov_r64_r64(10, 4)
+  kx_add_r64_imm(10, 47)
+  kx_mov_r64_imm(1, 10)
+  kx_store8(10, 0, 1)
+  kx_mov_r64_imm(11, 4)
+  l_fd = kx_new_lbl()
+  kx_lbl_def(l_fd)
+  kx_mov_r64_r64(0, 9)
+  kx_mov_r64_imm(2, 0)
+  kx_div_r64(1)
+  kx_add_r64_imm(2, 48)
+  kx_sub_r64_imm(10, 1)
+  kx_store8(10, 0, 2)
+  kx_mov_r64_r64(9, 0)
+  kx_sub_r64_imm(11, 1)
+  kx_test_r64(11)
+  kx_jcc(5, l_fd)
+  kx_mov_r64_imm(2, 46)
+  kx_sub_r64_imm(10, 1)
+  kx_store8(10, 0, 2)
+  l_id = kx_new_lbl()
+  kx_lbl_def(l_id)
+  kx_mov_r64_r64(0, 8)
+  kx_mov_r64_imm(2, 0)
+  kx_div_r64(1)
+  kx_add_r64_imm(2, 48)
+  kx_sub_r64_imm(10, 1)
+  kx_store8(10, 0, 2)
+  kx_mov_r64_r64(8, 0)
+  kx_test_r64(8)
+  kx_jcc(5, l_id)
+  l_nos = kx_new_lbl()
+  kx_test_r64(13)
+  kx_jcc(4, l_nos)
+  kx_mov_r64_imm(2, 45)
+  kx_sub_r64_imm(10, 1)
+  kx_store8(10, 0, 2)
+  kx_lbl_def(l_nos)
+  kx_mov_r64_r64(2, 4)
+  kx_add_r64_imm(2, 48)
+  kx_sub_r64_r64(2, 10)
+  kx_mov_r64_r64(6, 10)
+  kx_mov_r64_r64(7, 12)
+  kx_mov_r64_imm(0, 1)
+  kx_syscall()
+  kx_add_r64_imm(4, 48)
+  kx_pop(13)
+  kx_pop(12)
+  kx_ret()
+  return 0
+end
+
+fn kx_emit_png_helpers()
+  # Helper 1: crc_upd(rdi=crc, rsi=buf, rdx=len) -> rax=new_crc
+  kx_lbl_def(kc_st[36])
+  kx_mov_r64_r64(0, 7)
+  kx_mov_r64_imm(8, 0)
+  kx_mov_r64_imm(10, 0xEDB88320)
+  l_cl = kx_new_lbl()
+  l_cd = kx_new_lbl()
+  l_cb = kx_new_lbl()
+  l_c0 = kx_new_lbl()
+  kx_lbl_def(l_cl)
+  kx_cmp_r64_r64(8, 2)
+  kx_jcc(13, l_cd)
+  kx_load8u_idx(9, 6, 8)
+  kx_xor_r64_r64(0, 9)
+  kx_mov_r64_imm(1, 8)
+  kx_lbl_def(l_cb)
+  kx_mov_r64_r64(11, 0)
+  kx_and_r64_imm(11, 1)
+  kx_shr_r64_imm(0, 1)
+  kx_test_r64(11)
+  kx_jcc(4, l_c0)
+  kx_xor_r64_r64(0, 10)
+  kx_lbl_def(l_c0)
+  kx_sub_r64_imm(1, 1)
+  kx_test_r64(1)
+  kx_jcc(5, l_cb)
+  kx_add_r64_imm(8, 1)
+  kx_jmp(l_cl)
+  kx_lbl_def(l_cd)
+  kx_mov_r64_imm(11, 0xFFFFFFFF)
+  kx_and_r64_r64(0, 11)
+  kx_ret()
+
+  # Helper 2: adler_upd(rdi=s1, rsi=s2, rdx=buf, rcx=len) -> rax=s1, rdx=s2
+  kx_lbl_def(kc_st[37])
+  kx_push(12)
+  kx_push(13)
+  kx_mov_r64_r64(12, 7)
+  kx_mov_r64_r64(13, 6)
+  kx_mov_r64_r64(8, 2)
+  kx_mov_r64_r64(9, 1)
+  kx_mov_r64_imm(10, 0)
+  kx_mov_r64_imm(11, 65521)
+  l_al = kx_new_lbl()
+  l_ad = kx_new_lbl()
+  kx_lbl_def(l_al)
+  kx_cmp_r64_r64(10, 9)
+  kx_jcc(13, l_ad)
+  kx_load8u_idx(0, 8, 10)
+  kx_add_r64_r64(0, 12)
+  kx_mov_r64_imm(2, 0)
+  kx_div_r64(11)
+  kx_mov_r64_r64(12, 2)
+  kx_mov_r64_r64(0, 13)
+  kx_add_r64_r64(0, 12)
+  kx_mov_r64_imm(2, 0)
+  kx_div_r64(11)
+  kx_mov_r64_r64(13, 2)
+  kx_add_r64_imm(10, 1)
+  kx_jmp(l_al)
+  kx_lbl_def(l_ad)
+  kx_mov_r64_r64(0, 12)
+  kx_mov_r64_r64(2, 13)
+  kx_pop(13)
+  kx_pop(12)
+  kx_ret()
+  return 0
+end
+
+fn kx_emit_sincos()
+  # Input: RAX = f64 bits, RDI = 0(sin)/1(cos) -> RAX = result f64 bits
+  kx_lbl_def(kc_st[34])
+  kx_movq_xmm_r64(0, 0)
+  kx_mov_r64_imm(10, 0x401921FB54442D18)
+  kx_movq_xmm_r64(4, 10)
+  kx_mov_r64_imm(10, 0x400921FB54442D18)
+  kx_movq_xmm_r64(5, 10)
+  kx_mov_r64_imm(10, 0xC00921FB54442D18)
+  kx_movq_xmm_r64(6, 10)
+  # x -= trunc(x / (2*pi)) * (2*pi)
+  kx_sd_op(0x10, 1, 0)
+  kx_sd_op(0x5E, 1, 4)
+  kx_cvttsd2si(0, 1)
+  kx_cvtsi2sd(1, 0)
+  kx_sd_op(0x59, 1, 4)
+  kx_sd_op(0x5C, 0, 1)
+  # if x > pi: x -= 2*pi (comisd sets unsigned flags: BE=6, AE=3)
+  l_r1 = kx_new_lbl()
+  kx_comisd(0, 5)
+  kx_jcc(6, l_r1)
+  kx_sd_op(0x5C, 0, 4)
+  kx_lbl_def(l_r1)
+  # if x < -pi: x += 2*pi
+  l_r2 = kx_new_lbl()
+  kx_comisd(0, 6)
+  kx_jcc(3, l_r2)
+  kx_sd_op(0x58, 0, 4)
+  kx_lbl_def(l_r2)
+  # xmm7 = x * x
+  kx_sd_op(0x10, 7, 0)
+  kx_sd_op(0x59, 7, 0)
+  l_cos = kx_new_lbl()
+  l_lp = kx_new_lbl()
+  kx_test_r64(7)
+  kx_jcc(5, l_cos)
+  kx_sd_op(0x10, 1, 0)
+  kx_sd_op(0x10, 2, 0)
+  kx_mov_r64_imm(8, 2)
+  kx_jmp(l_lp)
+  kx_lbl_def(l_cos)
+  kx_mov_r64_imm(10, 0x3FF0000000000000)
+  kx_movq_xmm_r64(1, 10)
+  kx_movq_xmm_r64(2, 10)
+  kx_mov_r64_imm(8, 1)
+  kx_lbl_def(l_lp)
+  kx_mov_r64_imm(9, 14)
+  kx_mov_r64_imm(10, 0x8000000000000000)
+  l_t = kx_new_lbl()
+  kx_lbl_def(l_t)
+  kx_mov_r64_r64(0, 8)
+  kx_add_r64_imm(0, 1)
+  kx_imul_r64_r64(0, 8)
+  kx_cvtsi2sd(3, 0)
+  kx_sd_op(0x59, 1, 7)
+  kx_sd_op(0x5E, 1, 3)
+  kx_movq_r64_xmm(0, 1)
+  kx_xor_r64_r64(0, 10)
+  kx_movq_xmm_r64(1, 0)
+  kx_sd_op(0x58, 2, 1)
+  kx_add_r64_imm(8, 2)
+  kx_sub_r64_imm(9, 1)
+  kx_test_r64(9)
+  kx_jcc(5, l_t)
+  kx_movq_r64_xmm(0, 2)
+  kx_ret()
+  return 0
+end
+
+fn kx_compile(src_len, out_len)
+  ke_reset()
+  kx_reset()
+  i = 0
+  while i < 48
+    kc_st[i] = 0
+    i = i + 1
+  end
+  kc_meta_list[0] = 0
+  kc_meta_list[1] = 0
+  kc_vec_meta[0] = 0
+  ksh_meta[0] = 0
+  ksh_meta[1] = 0
+  ksh_meta[2] = 0
+  ktb_meta[0] = 0
+  ktb_meta[1] = 0
+  ktb_meta[2] = 0
+  nt = kl_tokenize(src_len)
+  if nt < 0
+    kc_st[2] = kl_lex_meta[2]
+    kc_st[25] = 1
+    return 0 - 1
+  end
+  kc_st[1] = nt
+  kc_st[13] = kx_new_lbl()
+  kc_st[14] = kx_new_lbl()
+  kc_st[15] = kx_new_lbl()
+  kc_st[23] = kx_new_lbl()
+  kc_st[26] = kx_new_lbl()
+  kc_st[29] = kx_new_lbl()
+  kc_st[34] = kx_new_lbl()
+  kc_st[36] = kx_new_lbl()
+  kc_st[37] = kx_new_lbl()
+
+  # Pass 1: reuse exact Jytron AST parser
+  top_cnt = 0
+  parsing = 1
+  while parsing == 1
+    s = kc_parse_one_stmt()
+    if s == (0 - 2)
+      parsing = 0
+    elif s == (0 - 1)
+      return 0 - 1
+    elif s >= 0
+      if top_cnt >= 2048
+        return kc_fail(kc_cur_line(), 8)
+      end
+      ks_top_list[top_cnt] = s
+      top_cnt = top_cnt + 1
+    end
+  end
+
+  # Check if program uses any s4[N] dot product (N >= 16) so we emit the one-time CPUID AVX2 probe
+  kx_reg_meta[0] = 0
+  kx_opt_meta[0] = 0
+  kx_opt_meta[1] = 0
+  kx_opt_meta[2] = 0
+  need_avx2 = 0
+  ei = 0
+  while ei < kc_st[18]
+    if ke_kind[ei] == 8
+      need_avx2 = 1
+    end
+    ei = ei + 1
+  end
+  kx_opt_meta[2] = need_avx2
+
+  # Pass 2: emit rules (parameter kept in callee-saved RBX — zero [rbp-16] memory traffic!)
+  if kc_st[17] > 0
+    ri = 0
+    while ri < kc_st[17]
+      kr_lbl[ri] = kx_new_lbl()
+      ri = ri + 1
+    end
+    kx_jmp(kc_st[23])
+    ri = 0
+    while ri < kc_st[17]
+      kx_lbl_def(kr_lbl[ri])
+      # Detect general double self-recursion: MATCH3(n - c, r(n - k1) + r(n - k2), b0, bneg)
+      # Lowers to loop + unchecked inner entry + zero-push leaf fast path!
+      rec_ok = 0
+      rc_val = 0
+      rk1 = 0
+      rk2 = 0
+      rb0 = 0 - 1
+      rbneg = 0 - 1
+      rbody = kr_body[ri]
+      ptok = kr_ptok[ri]
+      if ke_kind[rbody] == 6
+        rcond = ke_a[rbody]
+        rpos = ke_b[rbody]
+        rb0 = ke_c[rbody]
+        rbneg = ke_d[rbody]
+        if ke_kind[rcond] == 4
+          if ke_op[rcond] == 45
+            if ke_kind[ke_a[rcond]] == 2
+              if kc_tok_same(ke_a[ke_a[rcond]], ptok) == 1
+                rc_val = kx_fold_int(ke_b[rcond])
+                if kx_opt_meta[3] == 1
+                  if kx_fit_i32(rc_val) == 1
+                    if ke_kind[rpos] == 4
+                      if ke_op[rpos] == 43
+                        rp1 = ke_a[rpos]
+                        rp2 = ke_b[rpos]
+                        if ke_kind[rp1] == 5
+                          if ke_kind[rp2] == 5
+                            if ke_a[rp1] == ri
+                              if ke_a[rp2] == ri
+                                a1 = ke_b[rp1]
+                                a2 = ke_b[rp2]
+                                if ke_kind[a1] == 4
+                                  if ke_op[a1] == 45
+                                    if ke_kind[ke_a[a1]] == 2
+                                      if kc_tok_same(ke_a[ke_a[a1]], ptok) == 1
+                                        rk1 = kx_fold_int(ke_b[a1])
+                                        if kx_opt_meta[3] == 1
+                                          if rk1 > 0
+                                            if kx_fit_i32(0 - rk1) == 1
+                                              if ke_kind[a2] == 4
+                                                if ke_op[a2] == 45
+                                                  if ke_kind[ke_a[a2]] == 2
+                                                    if kc_tok_same(ke_a[ke_a[a2]], ptok) == 1
+                                                      rk2 = kx_fold_int(ke_b[a2])
+                                                      if kx_opt_meta[3] == 1
+                                                        if rk2 > 0
+                                                          if kx_fit_i32(0 - rk2) == 1
+                                                            if kx_expr_has_call(rb0) == 0
+                                                              if kx_expr_has_call(rbneg) == 0
+                                                                if kc_expr_has_effect(rb0) == 0
+                                                                  if kc_expr_has_effect(rbneg) == 0
+                                                                    b0_s = 0
+                                                                    if ke_kind[rb0] == 1
+                                                                      b0_s = 1
+                                                                    elif ke_kind[rb0] == 2
+                                                                      if kc_tok_same(ke_a[rb0], ptok) == 1
+                                                                        b0_s = 1
+                                                                      end
+                                                                    end
+                                                                    bn_s = 0
+                                                                    if ke_kind[rbneg] == 1
+                                                                      bn_s = 1
+                                                                    elif ke_kind[rbneg] == 2
+                                                                      if kc_tok_same(ke_a[rbneg], ptok) == 1
+                                                                        bn_s = 1
+                                                                      end
+                                                                    end
+                                                                    if b0_s == 1
+                                                                      if bn_s == 1
+                                                                        if kr_has_range[ri] == 1
+                                                                          if (rc_val + 1 - rk1) >= kr_lo[ri]
+                                                                            if (rc_val + 1 - rk2) >= kr_lo[ri]
+                                                                              rec_ok = 1
+                                                                            end
+                                                                          end
+                                                                        else
+                                                                          rec_ok = 1
+                                                                        end
+                                                                      end
+                                                                    end
+                                                                  end
+                                                                end
+                                                              end
+                                                            end
+                                                          end
+                                                        end
+                                                      end
+                                                    end
+                                                  end
+                                                end
+                                              end
+                                            end
+                                          end
+                                        end
+                                      end
+                                    end
+                                  end
+                                end
+                              end
+                            end
+                          end
+                        end
+                      end
+                    end
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+      if rec_ok == 1
+        # External entry: range guard on RAX before any push/pop
+        if kr_has_range[ri] == 1
+          kc_st[11] = 1
+          if kr_lo[ri] == 0
+            if kr_hi[ri] >= 0
+              if kx_fit_i32(kr_hi[ri]) == 1
+                kx_cmp_r64_imm(0, kr_hi[ri])
+              else
+                kx_mov_r64_imm(1, kr_hi[ri])
+                kx_cmp_r64_r64(0, 1)
+              end
+              kx_jcc(7, kc_st[14])
+            else
+              kx_jmp(kc_st[14])
+            end
+          else
+            if kx_fit_i32(kr_lo[ri]) == 1
+              kx_cmp_r64_imm(0, kr_lo[ri])
+            else
+              kx_mov_r64_imm(1, kr_lo[ri])
+              kx_cmp_r64_r64(0, 1)
+            end
+            kx_jcc(12, kc_st[14])
+            if kx_fit_i32(kr_hi[ri]) == 1
+              kx_cmp_r64_imm(0, kr_hi[ri])
+            else
+              kx_mov_r64_imm(1, kr_hi[ri])
+              kx_cmp_r64_r64(0, 1)
+            end
+            kx_jcc(15, kc_st[14])
+          end
+        end
+        # Check for exact O(n) iterative order-2 (Fibonacci), order-3, or order-4 linear recurrence DP
+        is_fib = 0
+        is_rec3 = 0
+        is_rec4 = 0
+        if rc_val == 1
+          if rk1 == 1
+            if rk2 == 2
+              is_fib = 1
+            end
+          elif rk1 == 2
+            if rk2 == 1
+              is_fib = 1
+            end
+          end
+        elif rc_val == 2
+          if rk1 >= 1
+            if rk1 <= 3
+              if rk2 >= 1
+                if rk2 <= 3
+                  if rk1 == 3
+                    is_rec3 = 1
+                  elif rk2 == 3
+                    is_rec3 = 1
+                  end
+                end
+              end
+            end
+          end
+        elif rc_val == 3
+          if rk1 >= 1
+            if rk1 <= 4
+              if rk2 >= 1
+                if rk2 <= 4
+                  if rk1 == 4
+                    is_rec4 = 1
+                  elif rk2 == 4
+                    is_rec4 = 1
+                  end
+                end
+              end
+            end
+          end
+        end
+        if is_fib == 1
+          l_fleaf = kx_new_lbl()
+          l_fb0 = kx_new_lbl()
+          l_floop = kx_new_lbl()
+          kx_cmp_r64_imm(0, 1)
+          kx_jcc(14, l_fleaf)
+          # rdx = n - 1 >= 1, rax = a = bneg(0), rcx = b = b0(1)
+          kx_mov_r64_r64(2, 0)
+          kx_sub_r64_imm(2, 1)
+          if ke_kind[rbneg] == 1
+            kx_mov_r64_imm(0, ke_a[rbneg])
+          else
+            kx_mov_r64_imm(0, 0)
+          end
+          if ke_kind[rb0] == 1
+            kx_mov_r64_imm(1, ke_a[rb0])
+          else
+            kx_mov_r64_imm(1, 1)
+          end
+          kx_lbl_def(l_floop)
+          kx_mov_r64_r64(8, 0)
+          kx_add_r64_r64(8, 1)
+          kx_mov_r64_r64(0, 1)
+          kx_mov_r64_r64(1, 8)
+          kx_sub_r64_imm(2, 1)
+          kx_jcc(5, l_floop)
+          kx_mov_r64_r64(0, 1)
+          kx_ret()
+          kx_lbl_def(l_fleaf)
+          kx_jcc(4, l_fb0)
+          if ke_kind[rbneg] == 1
+            kx_mov_r64_imm(0, ke_a[rbneg])
+          end
+          kx_ret()
+          kx_lbl_def(l_fb0)
+          if ke_kind[rb0] == 1
+            kx_mov_r64_imm(0, ke_a[rb0])
+          end
+          kx_ret()
+          ri = ri + 1
+        elif is_rec3 == 1
+          # Order-3 iterative shift-register DP: a=f(0), b=f(1), c=f(2) in rax/rcx/rsi
+          l_r3leaf = kx_new_lbl()
+          l_r3b0 = kx_new_lbl()
+          l_r3loop = kx_new_lbl()
+          kx_cmp_r64_imm(0, 2)
+          kx_jcc(14, l_r3leaf)
+          # rdx = n - 2 >= 1
+          kx_mov_r64_r64(2, 0)
+          kx_sub_r64_imm(2, 2)
+          if ke_kind[rbneg] == 1
+            kx_mov_r64_imm(0, ke_a[rbneg])
+            kx_mov_r64_imm(1, ke_a[rbneg])
+          else
+            kx_mov_r64_imm(0, 0)
+            kx_mov_r64_imm(1, 1)
+          end
+          if ke_kind[rb0] == 1
+            kx_mov_r64_imm(6, ke_a[rb0])
+          else
+            kx_mov_r64_imm(6, 2)
+          end
+          kx_lbl_def(l_r3loop)
+          sreg1 = 6
+          if rk1 == 2
+            sreg1 = 1
+          elif rk1 == 3
+            sreg1 = 0
+          end
+          sreg2 = 6
+          if rk2 == 2
+            sreg2 = 1
+          elif rk2 == 3
+            sreg2 = 0
+          end
+          kx_mov_r64_r64(8, sreg1)
+          kx_add_r64_r64(8, sreg2)
+          kx_mov_r64_r64(0, 1)
+          kx_mov_r64_r64(1, 6)
+          kx_mov_r64_r64(6, 8)
+          kx_sub_r64_imm(2, 1)
+          kx_jcc(5, l_r3loop)
+          kx_mov_r64_r64(0, 6)
+          kx_ret()
+          kx_lbl_def(l_r3leaf)
+          kx_jcc(4, l_r3b0)
+          if ke_kind[rbneg] == 1
+            kx_mov_r64_imm(0, ke_a[rbneg])
+          end
+          kx_ret()
+          kx_lbl_def(l_r3b0)
+          if ke_kind[rb0] == 1
+            kx_mov_r64_imm(0, ke_a[rb0])
+          end
+          kx_ret()
+          ri = ri + 1
+        elif is_rec4 == 1
+          # Order-4 iterative shift-register DP: f(k-4..k-1) in rax/rcx/rsi/rdi
+          l_r4leaf = kx_new_lbl()
+          l_r4b0 = kx_new_lbl()
+          l_r4loop = kx_new_lbl()
+          kx_cmp_r64_imm(0, 3)
+          kx_jcc(14, l_r4leaf)
+          # rdx = n - 3 >= 1
+          kx_mov_r64_r64(2, 0)
+          kx_sub_r64_imm(2, 3)
+          if ke_kind[rbneg] == 1
+            kx_mov_r64_imm(0, ke_a[rbneg])
+            kx_mov_r64_imm(1, ke_a[rbneg])
+            kx_mov_r64_imm(6, ke_a[rbneg])
+          else
+            kx_mov_r64_imm(0, 0)
+            kx_mov_r64_imm(1, 1)
+            kx_mov_r64_imm(6, 2)
+          end
+          if ke_kind[rb0] == 1
+            kx_mov_r64_imm(7, ke_a[rb0])
+          else
+            kx_mov_r64_imm(7, 3)
+          end
+          kx_lbl_def(l_r4loop)
+          sreg1 = 7
+          if rk1 == 2
+            sreg1 = 6
+          elif rk1 == 3
+            sreg1 = 1
+          elif rk1 == 4
+            sreg1 = 0
+          end
+          sreg2 = 7
+          if rk2 == 2
+            sreg2 = 6
+          elif rk2 == 3
+            sreg2 = 1
+          elif rk2 == 4
+            sreg2 = 0
+          end
+          kx_mov_r64_r64(8, sreg1)
+          kx_add_r64_r64(8, sreg2)
+          kx_mov_r64_r64(0, 1)
+          kx_mov_r64_r64(1, 6)
+          kx_mov_r64_r64(6, 7)
+          kx_mov_r64_r64(7, 8)
+          kx_sub_r64_imm(2, 1)
+          kx_jcc(5, l_r4loop)
+          kx_mov_r64_r64(0, 7)
+          kx_ret()
+          kx_lbl_def(l_r4leaf)
+          kx_jcc(4, l_r4b0)
+          if ke_kind[rbneg] == 1
+            kx_mov_r64_imm(0, ke_a[rbneg])
+          end
+          kx_ret()
+          kx_lbl_def(l_r4b0)
+          if ke_kind[rb0] == 1
+            kx_mov_r64_imm(0, ke_a[rb0])
+          end
+          kx_ret()
+          ri = ri + 1
+        else
+          l_rin = kx_new_lbl()
+          l_rleaf = kx_new_lbl()
+          l_rleaf0 = kx_new_lbl()
+          l_rloop = kx_new_lbl()
+          l_rb0 = kx_new_lbl()
+          l_rbgo = kx_new_lbl()
+          kx_lbl_def(l_rin)
+          # Zero-push leaf fast path
+          kx_cmp_r64_imm(0, rc_val)
+          kx_jcc(14, l_rleaf)
+          kx_push(3)
+          kx_push(12)
+          kx_mov_r64_r64(3, 0)
+          kx_mov_r64_imm(12, 0)
+          kx_lbl_def(l_rloop)
+          kx_lea(0, 3, 0 - rk1)
+          kx_call(l_rin)
+          kx_add_r64_r64(12, 0)
+          kx_sub_r64_imm(3, rk2)
+          kx_cmp_r64_imm(3, rc_val)
+          kx_jcc(15, l_rloop)
+          # Base case after loop: rbx <= c
+          kx_jcc(4, l_rb0)
+          if ke_kind[rbneg] == 1
+            kx_mov_r64_imm(0, ke_a[rbneg])
+          else
+            kx_mov_r64_r64(0, 3)
+          end
+          kx_jmp(l_rbgo)
+          kx_lbl_def(l_rb0)
+          if ke_kind[rb0] == 1
+            kx_mov_r64_imm(0, ke_a[rb0])
+          else
+            kx_mov_r64_r64(0, 3)
+          end
+          kx_lbl_def(l_rbgo)
+          kx_add_r64_r64(0, 12)
+          kx_pop(12)
+          kx_pop(3)
+          kx_ret()
+          # Zero-push leaf return
+          kx_lbl_def(l_rleaf)
+          kx_jcc(4, l_rleaf0)
+          if ke_kind[rbneg] == 1
+            kx_mov_r64_imm(0, ke_a[rbneg])
+          end
+          kx_ret()
+          kx_lbl_def(l_rleaf0)
+          if ke_kind[rb0] == 1
+            kx_mov_r64_imm(0, ke_a[rb0])
+          end
+          kx_ret()
+          ri = ri + 1
+        end
+      else
+        kx_push(3)
+        kx_mov_r64_r64(3, 0)
+        if kr_has_range[ri] == 1
+          kc_st[11] = 1
+          # Single-branch unsigned compare when lo == 0 && hi >= 0
+          if kr_lo[ri] == 0
+            if kr_hi[ri] >= 0
+              if kx_fit_i32(kr_hi[ri]) == 1
+                kx_cmp_r64_imm(3, kr_hi[ri])
+              else
+                kx_mov_r64_imm(1, kr_hi[ri])
+                kx_cmp_r64_r64(3, 1)
+              end
+              kx_jcc(7, kc_st[14])
+            else
+              kx_jmp(kc_st[14])
+            end
+          else
+            if kx_fit_i32(kr_lo[ri]) == 1
+              kx_cmp_r64_imm(3, kr_lo[ri])
+            else
+              kx_mov_r64_imm(1, kr_lo[ri])
+              kx_cmp_r64_r64(3, 1)
+            end
+            kx_jcc(12, kc_st[14])
+            if kx_fit_i32(kr_hi[ri]) == 1
+              kx_cmp_r64_imm(3, kr_hi[ri])
+            else
+              kx_mov_r64_imm(1, kr_hi[ri])
+              kx_cmp_r64_r64(3, 1)
+            end
+            kx_jcc(15, kc_st[14])
+          end
+        end
+        kc_st[24] = 1
+        kc_st[20] = kr_ptok[ri]
+        kx_reg_push(kr_ptok[ri], 3)
+        if ke_kind[kr_body[ri]] == 6
+          kx_opt_meta[1] = 1
+        else
+          kx_opt_meta[1] = 0
+        end
+        if kx_emit_expr(kr_body[ri]) < 0
+          kx_opt_meta[1] = 0
+          kx_reg_pop()
+          return 0 - 1
+        end
+        tail_done = 0
+        if ke_kind[kr_body[ri]] == 6
+          if kx_opt_meta[1] == 0
+            tail_done = 1
+          end
+        end
+        kx_opt_meta[1] = 0
+        kx_reg_pop()
+        kc_st[24] = 0
+        if tail_done == 0
+          kx_pop(3)
+          kx_ret()
+        end
+        ri = ri + 1
+      end
+    end
+    kx_lbl_def(kc_st[23])
+  end
+
+  # _start prologue: reserve 16-byte aligned arena on stack and point R14 to it
+  arena_patch_pos = kx_sub_r64_imm32_fix(4)
+  kx_mov_r64_r64(14, 4)
+
+  # One-time runtime SIMD probe: bit 0 = AVX2, bit 1 = AVX-512F+BW+VL+VNNI
+  if kx_opt_meta[2] == 1
+    kx_opt_meta[0] = kc_st[9]
+    kc_st[9] = kc_st[9] + 16
+    if kc_st[9] > kc_st[28]
+      kc_st[28] = kc_st[9]
+    end
+    l_no_avx2 = kx_new_lbl()
+    l_avx2_done = kx_new_lbl()
+    l_no_512 = kx_new_lbl()
+    kx_mov_r64_imm(8, 0)
+    kx_store8(14, kx_opt_meta[0], 8)
+    kx_mov_r64_imm(0, 1)
+    kx_cpuid()
+    # Check ECX bit 27 (OSXSAVE) and bit 28 (AVX)
+    kx_and_r64_imm(1, 0x18000000)
+    kx_cmp_r64_imm(1, 0x18000000)
+    kx_jcc(5, l_no_avx2)
+    # Check XGETBV(0) bits 1..2 (XMM + YMM OS state saving); stash full EAX in R9
+    kx_mov_r64_imm(1, 0)
+    kx_xgetbv()
+    kx_mov_r64_r64(9, 0)
+    kx_and_r64_imm(0, 6)
+    kx_cmp_r64_imm(0, 6)
+    kx_jcc(5, l_no_avx2)
+    # Check CPUID leaf 7 subleaf 0 EBX bit 5 (AVX2)
+    kx_mov_r64_imm(0, 7)
+    kx_mov_r64_imm(1, 0)
+    kx_cpuid()
+    kx_mov_r64_r64(10, 3)
+    kx_and_r64_imm(10, 32)
+    kx_test_r64(10)
+    kx_jcc(4, l_no_avx2)
+    kx_mov_r64_imm(8, 1)
+    # Check AVX-512F(16) + AVX-512BW(30) + AVX-512VL(31) in EBX, VNNI(11) in ECX, and XCR0 & 0xE6 == 0xE6
+    kx_and_r64_imm(9, 0xE6)
+    kx_cmp_r64_imm(9, 0xE6)
+    kx_jcc(5, l_no_512)
+    kx_mov_r64_imm(10, 0xC0010000)
+    kx_and_r64_r64(3, 10)
+    kx_cmp_r64_r64(3, 10)
+    kx_jcc(5, l_no_512)
+    kx_and_r64_imm(1, 0x800)
+    kx_test_r64(1)
+    kx_jcc(4, l_no_512)
+    kx_mov_r64_imm(8, 3)
+    kx_lbl_def(l_no_512)
+    kx_store8(14, kx_opt_meta[0], 8)
+    kx_jmp(l_avx2_done)
+    kx_lbl_def(l_no_avx2)
+    kx_lbl_def(l_avx2_done)
+  end
+
+  # Optional [cap: sandbox, cpu_sec N]: setrlimit + prctl(NO_NEW_PRIVS) + seccomp-bpf (x86-64)
+  if kc_st[31] == 1
+    if kc_st[32] > 0
+      kx_sub_r64_imm(4, 16)
+      kx_mov_r64_imm(8, kc_st[32])
+      kx_store64(4, 0, 8)
+      kx_store64(4, 8, 8)
+      kx_mov_r64_imm(7, 0)
+      kx_mov_r64_r64(6, 4)
+      kx_mov_r64_imm(0, 160)
+      kx_syscall()
+      kx_add_r64_imm(4, 16)
+    end
+    kx_mov_r64_imm(7, 38)
+    kx_mov_r64_imm(6, 1)
+    kx_mov_r64_imm(2, 0)
+    kx_mov_r64_imm(10, 0)
+    kx_mov_r64_imm(8, 0)
+    kx_mov_r64_imm(0, 157)
+    kx_syscall()
+    sb_caps = 0
+    if kc_st[47] == 1
+      sb_caps = 8
+    end
+    if kc_st[48] == 1
+      sb_caps = sb_caps | 64
+    end
+    bpf_n = ksec_emit_bpf(64, 1, sb_caps)
+    if bpf_n > 0
+      bpf_ro = ke_meta[1]
+      bi = 0
+      while bi < bpf_n * 8
+        ke_ro_byte(u8_read(ksec_bpf, bi))
+        bi = bi + 1
+      end
+      kx_sub_r64_imm(4, 16)
+      kx_mov_r64_imm(8, bpf_n)
+      kx_store64(4, 0, 8)
+      kx_mov_r64_ro(8, bpf_ro)
+      kx_store64(4, 8, 8)
+      kx_mov_r64_imm(7, 22)
+      kx_mov_r64_imm(6, 2)
+      kx_mov_r64_r64(2, 4)
+      kx_mov_r64_imm(10, 0)
+      kx_mov_r64_imm(8, 0)
+      kx_mov_r64_imm(0, 157)
+      kx_syscall()
+      kx_add_r64_imm(4, 16)
+    end
+  end
+
+  ti = 0
+  while ti < top_cnt
+    if kx_emit_stmt(ks_top_list[ti]) < 0
+      return 0 - 1
+    end
+    ti = ti + 1
+  end
+
+  # Patch arena size (16-byte aligned high-water mark) and check [cap: arena N]
+  if kc_st[9] > kc_st[28]
+    kc_st[28] = kc_st[9]
+  end
+  arena_bytes = (kc_st[28] + 15) & (0 - 16)
+  if kc_st[21] == 1
+    if arena_bytes > kc_st[22]
+      return kc_fail(0, 7)
+    end
+  end
+  if arena_bytes > 16777216
+    return kc_fail(0, 8)
+  end
+  kx_patch_u32(arena_patch_pos, arena_bytes)
+
+  # Clean exit(0)
+  kx_mov_r64_imm(7, 0)
+  kx_mov_r64_imm(0, 60)
+  kx_syscall()
+
+  # Cold helpers
+  if kc_st[10] == 1
+    kx_emit_print_i64()
+  end
+  if kc_st[27] == 1
+    kx_emit_json_int()
+  end
+  if kc_st[30] == 1
+    kx_emit_print_f64()
+  end
+  if kc_st[33] == 1
+    kx_emit_sincos()
+  end
+  if kc_st[35] == 1
+    kx_emit_png_helpers()
+  end
+  if kc_st[11] == 1
+    kx_lbl_def(kc_st[14])
+    kx_mov_r64_imm(7, 8)
+    kx_mov_r64_imm(0, 60)
+    kx_syscall()
+  end
+  if kc_st[12] == 1
+    kx_lbl_def(kc_st[15])
+    kx_mov_r64_imm(7, 9)
+    kx_mov_r64_imm(0, 60)
+    kx_syscall()
+  end
+
+  return kx_write_elf(out_len)
+end

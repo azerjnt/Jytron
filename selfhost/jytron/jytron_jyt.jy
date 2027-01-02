@@ -15,6 +15,8 @@
 
 include "jytron_lex.jy"
 include "jytron_elf.jy"
+include "jytron_arm64_sdot.jy"
+include "jytron_x64_asm.jy"
 include "jytron_types.jy"
 include "jytron_seccomp.jy"
 include "jytron_assets.jy"
@@ -93,12 +95,12 @@ array ksm_arm_stmt[512]
 # Expressions:
 #   1=INT (a=val), 2=VAR (a=tok), 3=NEG (a=sub), 4=BIN (op in e_op, a=lhs, b=rhs),
 #   5=CALL (a=rule_idx, b=arg_expr), 6=MATCH3 (a=cond, b=pos, c=zero, d=neg)
-array ke_kind[4096]
-array ke_op[4096]
-array ke_a[4096]
-array ke_b[4096]
-array ke_c[4096]
-array ke_d[4096]
+array ke_kind[32768]
+array ke_op[32768]
+array ke_a[32768]
+array ke_b[32768]
+array ke_c[32768]
+array ke_d[32768]
 
 # Statements:
 #   1=OUT_STR (a=ro_off, b=ro_len, c=fd), 2=OUT_EXPR (a=expr, c=fd),
@@ -391,6 +393,8 @@ fn kc_expr_is_f64(eid)
       return 1
     end
     return kc_expr_is_f64(ke_b[eid])
+  elif k == 20
+    return kc_expr_is_f64(ke_a[eid])
   elif k == 21
     return 1
   elif k == 22
@@ -700,7 +704,7 @@ end
 
 fn kc_new_expr(kind, op, a, b, c, d)
   ne = kc_st[18]
-  if ne >= 4096
+  if ne >= 32768
     return kc_fail(kc_cur_line(), 8)
   end
   ke_kind[ne] = kind
@@ -2757,7 +2761,7 @@ fn kc_parse_one_stmt()
                 return kc_new_stmt(27, 0, p, vlen, foff, fend)
               end
             end
-            if vlen > 256
+            if vlen > 4096
               return kc_fail(line, 8)
             end
             if kc_match_sym(61) == 0
@@ -2774,6 +2778,7 @@ fn kc_parse_one_stmt()
                   return kc_fail(kc_cur_line(), 1)
                 end
               end
+              saved_ve = kc_st[18]
               ve = kc_parse_add()
               if ve < 0
                 return 0 - 1
@@ -2782,6 +2787,7 @@ fn kc_parse_one_stmt()
                 return kc_fail(line, 1)
               end
               ev = kc_eval_const(ve)
+              kc_st[18] = saved_ve
               if kt_is_s4(ev) == 0
                 return kc_fail(line, 2)
               end
@@ -3556,6 +3562,379 @@ fn kc_store_slot(reg, off)
   return 0
 end
 
+array ka_opt[4]
+# ka_opt: [0]=fold_ok, [1]=affine_c1, [2]=affine_c0
+
+fn ka_fold_int(eid)
+  if eid < 0
+    ka_opt[0] = 0
+    return 0
+  end
+  k = ke_kind[eid]
+  if k == 1
+    ka_opt[0] = 1
+    return ke_a[eid]
+  elif k == 3
+    if kc_expr_is_f64(ke_a[eid]) == 1
+      ka_opt[0] = 0
+      return 0
+    end
+    sv = ka_fold_int(ke_a[eid])
+    if ka_opt[0] == 0
+      return 0
+    end
+    return 0 - sv
+  elif k == 4
+    if kc_expr_is_f64(ke_a[eid]) == 1
+      ka_opt[0] = 0
+      return 0
+    elif kc_expr_is_f64(ke_b[eid]) == 1
+      ka_opt[0] = 0
+      return 0
+    end
+    lv = ka_fold_int(ke_a[eid])
+    if ka_opt[0] == 0
+      return 0
+    end
+    rv = ka_fold_int(ke_b[eid])
+    if ka_opt[0] == 0
+      return 0
+    end
+    op = ke_op[eid]
+    if op == 43
+      ka_opt[0] = 1
+      return lv + rv
+    elif op == 45
+      ka_opt[0] = 1
+      return lv - rv
+    elif op == 42
+      ka_opt[0] = 1
+      return lv * rv
+    end
+  end
+  ka_opt[0] = 0
+  return 0
+end
+
+fn ka_match_affine(eid, lvar)
+  if eid < 0
+    return 0
+  end
+  if kc_expr_is_f64(eid) == 1
+    return 0
+  end
+  k = ke_kind[eid]
+  if k == 2
+    if kc_tok_same(ke_a[eid], lvar) == 1
+      ka_opt[1] = 1
+      ka_opt[2] = 0
+      return 1
+    end
+    return 0
+  end
+  cv = ka_fold_int(eid)
+  if ka_opt[0] == 1
+    ka_opt[1] = 0
+    ka_opt[2] = cv
+    return 1
+  end
+  if k == 4
+    op = ke_op[eid]
+    la = ke_a[eid]
+    rb = ke_b[eid]
+    if op == 42
+      rv = ka_fold_int(rb)
+      if ka_opt[0] == 1
+        if ke_kind[la] == 2
+          if kc_tok_same(ke_a[la], lvar) == 1
+            ka_opt[1] = rv
+            ka_opt[2] = 0
+            return 1
+          end
+        end
+      end
+      lv = ka_fold_int(la)
+      if ka_opt[0] == 1
+        if ke_kind[rb] == 2
+          if kc_tok_same(ke_a[rb], lvar) == 1
+            ka_opt[1] = lv
+            ka_opt[2] = 0
+            return 1
+          end
+        end
+      end
+      return 0
+    elif op == 43
+      if ka_match_affine(la, lvar) == 1
+        a1 = ka_opt[1]
+        a0 = ka_opt[2]
+        if ka_match_affine(rb, lvar) == 1
+          ka_opt[1] = a1 + ka_opt[1]
+          ka_opt[2] = a0 + ka_opt[2]
+          return 1
+        end
+      end
+      return 0
+    elif op == 45
+      if ka_match_affine(la, lvar) == 1
+        a1 = ka_opt[1]
+        a0 = ka_opt[2]
+        if ka_match_affine(rb, lvar) == 1
+          ka_opt[1] = a1 - ka_opt[1]
+          ka_opt[2] = a0 - ka_opt[2]
+          return 1
+        end
+      end
+      return 0
+    end
+  end
+  return 0
+end
+
+fn ka_match_acc_affine(rhs, acc_t, lvar)
+  if rhs < 0
+    return 0
+  end
+  if kc_expr_is_f64(rhs) == 1
+    return 0
+  end
+  rk = ke_kind[rhs]
+  if rk == 2
+    if kc_tok_same(ke_a[rhs], acc_t) == 1
+      ka_opt[1] = 0
+      ka_opt[2] = 0
+      return 1
+    end
+    return 0
+  end
+  if rk == 4
+    rop = ke_op[rhs]
+    if rop == 43
+      if ka_match_acc_affine(ke_a[rhs], acc_t, lvar) == 1
+        a1 = ka_opt[1]
+        a0 = ka_opt[2]
+        if ka_match_affine(ke_b[rhs], lvar) == 1
+          ka_opt[1] = a1 + ka_opt[1]
+          ka_opt[2] = a0 + ka_opt[2]
+          return 1
+        end
+      end
+    elif rop == 45
+      if ka_match_acc_affine(ke_a[rhs], acc_t, lvar) == 1
+        a1 = ka_opt[1]
+        a0 = ka_opt[2]
+        if ka_match_affine(ke_b[rhs], lvar) == 1
+          ka_opt[1] = a1 - ka_opt[1]
+          ka_opt[2] = a0 - ka_opt[2]
+          return 1
+        end
+      end
+    end
+  end
+  return 0
+end
+
+fn ka_tri64(n)
+  if (n & 1) == 0
+    return (n / 2) * (n - 1)
+  end
+  return n * ((n - 1) / 2)
+end
+
+fn ka_s2_64(n)
+  inv3 = 0 - 0x5555555555555555
+  return ka_tri64(n) * (n + n - 1) * inv3
+end
+
+fn ka_s3_64(n)
+  t = ka_tri64(n)
+  return t * t
+end
+
+fn ka_is_lvar_sq(eid, lvar)
+  if eid < 0
+    return 0
+  end
+  if kc_expr_is_f64(eid) == 1
+    return 0
+  end
+  if ke_kind[eid] == 4
+    if ke_op[eid] == 42
+      if ke_kind[ke_a[eid]] == 2
+        if ke_kind[ke_b[eid]] == 2
+          if kc_tok_same(ke_a[ke_a[eid]], lvar) == 1
+            if kc_tok_same(ke_a[ke_b[eid]], lvar) == 1
+              return 1
+            end
+          end
+        end
+      end
+    end
+  end
+  return 0
+end
+
+fn ka_is_lvar_cube(eid, lvar)
+  if eid < 0
+    return 0
+  end
+  if kc_expr_is_f64(eid) == 1
+    return 0
+  end
+  if ke_kind[eid] == 4
+    if ke_op[eid] == 42
+      if ka_is_lvar_sq(ke_a[eid], lvar) == 1
+        if ke_kind[ke_b[eid]] == 2
+          if kc_tok_same(ke_a[ke_b[eid]], lvar) == 1
+            return 1
+          end
+        end
+      elif ka_is_lvar_sq(ke_b[eid], lvar) == 1
+        if ke_kind[ke_a[eid]] == 2
+          if kc_tok_same(ke_a[ke_a[eid]], lvar) == 1
+            return 1
+          end
+        end
+      end
+    end
+  end
+  return 0
+end
+
+fn ka_match_lcg(rhs, acc_t)
+  if rhs < 0
+    return 0
+  end
+  if kc_expr_is_f64(rhs) == 1
+    return 0
+  end
+  if ke_kind[rhs] != 4
+    return 0
+  end
+  op = ke_op[rhs]
+  mul_e = 0 - 1
+  c_val = 0
+  if op == 42
+    mul_e = rhs
+    c_val = 0
+  elif op == 43
+    cv = ka_fold_int(ke_b[rhs])
+    if ka_opt[0] == 1
+      mul_e = ke_a[rhs]
+      c_val = cv
+    else
+      cv = ka_fold_int(ke_a[rhs])
+      if ka_opt[0] == 1
+        mul_e = ke_b[rhs]
+        c_val = cv
+      else
+        return 0
+      end
+    end
+  elif op == 45
+    cv = ka_fold_int(ke_b[rhs])
+    if ka_opt[0] == 1
+      mul_e = ke_a[rhs]
+      c_val = 0 - cv
+    else
+      return 0
+    end
+  else
+    return 0
+  end
+  if mul_e < 0
+    return 0
+  end
+  if ke_kind[mul_e] != 4
+    return 0
+  end
+  if ke_op[mul_e] != 42
+    return 0
+  end
+  la = ke_a[mul_e]
+  rb = ke_b[mul_e]
+  if ke_kind[la] == 2
+    if kc_tok_same(ke_a[la], acc_t) == 1
+      av = ka_fold_int(rb)
+      if ka_opt[0] == 1
+        ka_opt[1] = av
+        ka_opt[2] = c_val
+        return 1
+      end
+    end
+  end
+  if ke_kind[rb] == 2
+    if kc_tok_same(ke_a[rb], acc_t) == 1
+      av = ka_fold_int(la)
+      if ka_opt[0] == 1
+        ka_opt[1] = av
+        ka_opt[2] = c_val
+        return 1
+      end
+    end
+  end
+  return 0
+end
+
+fn ka_emit_poly_sum(src_reg, kind)
+  # Computes exact mod 2^64 S2(n) (kind==2) or S3(n) (kind==3) from src_reg into x0.
+  # Preserves x11, x12, x13, x19, x20.
+  ke_e(ja_mov(9, src_reg))
+  ke_e(ja_mov(0, src_reg))
+  ke_e(ja_sub_i(1, 0, 1))
+  ke_load_u64(8, 1)
+  ke_e(ja_and_r(10, 0, 8))
+  l_apeven = ke_new_lbl()
+  l_apmul = ke_new_lbl()
+  ke_e(ja_cmp_i(10, 0))
+  ke_bcond(0, l_apeven)
+  # ASRV x1, x1, x8 (x8 == 1)
+  ke_e(0x9AC82821)
+  ke_b(l_apmul)
+  ke_lbl_def(l_apeven)
+  # ASRV x0, x0, x8 (x8 == 1)
+  ke_e(0x9AC82800)
+  ke_lbl_def(l_apmul)
+  ke_e(ja_mul(0, 0, 1))
+  if kind == 2
+    ke_e(ja_add_r(9, 9, 9))
+    ke_e(ja_sub_i(9, 9, 1))
+    ke_e(ja_mul(0, 0, 9))
+    ke_load_i64(8, 0 - 0x5555555555555555)
+    ke_e(ja_mul(0, 0, 8))
+  elif kind == 3
+    ke_e(ja_mul(0, 0, 0))
+  end
+  return 0
+end
+
+fn ka_expr_has_call(eid)
+  if eid < 0
+    return 0
+  end
+  k = ke_kind[eid]
+  if k == 5
+    return 1
+  elif k == 3
+    return ka_expr_has_call(ke_a[eid])
+  elif k == 4
+    if ka_expr_has_call(ke_a[eid]) == 1
+      return 1
+    end
+    return ka_expr_has_call(ke_b[eid])
+  elif k == 6
+    if ka_expr_has_call(ke_a[eid]) == 1
+      return 1
+    elif ka_expr_has_call(ke_b[eid]) == 1
+      return 1
+    elif ka_expr_has_call(ke_c[eid]) == 1
+      return 1
+    end
+    return ka_expr_has_call(ke_d[eid])
+  end
+  return 0
+end
+
 fn kc_emit_expr(eid)
   k = ke_kind[eid]
   if k == 1
@@ -3636,9 +4015,14 @@ fn kc_emit_expr(eid)
     ke_e(ja_csel(0, 2, 0, 12))
     return 0
   elif k == 20
-    # abs(x)
+    # abs(x): clear IEEE-754 sign bit for f64, branchless negate/csel for i64
     if kc_emit_expr(ke_a[eid]) < 0
       return 0 - 1
+    end
+    if kc_expr_is_f64(ke_a[eid]) == 1
+      ke_load_u64(1, 0x7FFFFFFFFFFFFFFF)
+      ke_e(ja_and_r(0, 0, 1))
+      return 0
     end
     ke_e(ja_sub_r(1, 31, 0))
     ke_e(ja_cmp_i(0, 0))
@@ -3811,19 +4195,91 @@ fn kc_emit_expr(eid)
     end
     ke_add_imm_any(1, ba, kv_slot[va], 15)
     ke_add_imm_any(2, bb, kv_slot[vb], 15)
+    if vlen >= 16
+      if vlen <= 256
+        if (vlen & 15) == 0
+          # Unrolled dual-accumulator NEON SDOT: 16 s4 MACs per insn, 2x independent chains
+          ke_e(jas_dup_4s_w(0, 31))
+          if vlen >= 32
+            ke_e(jas_dup_4s_w(3, 31))
+          end
+          off = 0
+          sel = 0
+          while off < vlen
+            ke_e(jas_ldr_q(1, 1, off))
+            ke_e(jas_ldr_q(2, 2, off))
+            if vlen >= 32
+              if sel == 0
+                ke_e(jas_sdot_4s(0, 1, 2))
+                sel = 1
+              else
+                ke_e(jas_sdot_4s(3, 1, 2))
+                sel = 0
+              end
+            else
+              ke_e(jas_sdot_4s(0, 1, 2))
+            end
+            off = off + 16
+          end
+          if vlen >= 32
+            ke_e(0x4EA38400)
+          end
+          ke_e(jas_addv_4s(0, 0))
+          ke_e(jas_umov_w_s(0, 0, 0))
+          ke_e(0x93407C00)
+          return 0
+        end
+      end
+      # General NEON SDOT loop + scalar tail
+      n16 = vlen & (0 - 16)
+      ke_e(jas_dup_4s_w(0, 31))
+      ke_load_u64(3, 0)
+      ke_load_u64(4, n16)
+      l_nd = ke_new_lbl()
+      ke_lbl_def(l_nd)
+      ke_e(jas_ldr_q(1, 1, 0))
+      ke_e(jas_ldr_q(2, 2, 0))
+      ke_e(jas_sdot_4s(0, 1, 2))
+      ke_e(ja_add_i(1, 1, 16))
+      ke_e(ja_add_i(2, 2, 16))
+      ke_e(ja_add_i(3, 3, 16))
+      ke_e(ja_cmp_r(3, 4))
+      ke_bcond(11, l_nd)
+      ke_e(jas_addv_4s(0, 0))
+      ke_e(jas_umov_w_s(0, 0, 0))
+      ke_e(0x93407C00)
+      if (vlen & 15) != 0
+        ke_load_u64(3, 0)
+        ke_load_u64(4, vlen & 15)
+        ke_load_u64(7, 56)
+        l_nt = ke_new_lbl()
+        ke_lbl_def(l_nt)
+        ke_e(ja_ldrb_r(5, 1, 3))
+        ke_e(ja_lsl_i(5, 5, 56))
+        ke_e(0x9AC728A5)
+        ke_e(ja_ldrb_r(6, 2, 3))
+        ke_e(ja_lsl_i(6, 6, 56))
+        ke_e(0x9AC728C6)
+        ke_e(ja_mul(5, 5, 6))
+        ke_e(ja_add_r(0, 0, 5))
+        ke_e(ja_add_i(3, 3, 1))
+        ke_e(ja_cmp_r(3, 4))
+        ke_bcond(11, l_nt)
+      end
+      return 0
+    end
     ke_load_u64(0, 0)
     ke_load_u64(3, 0)
     ke_load_u64(4, vlen)
+    ke_load_u64(7, 56)
     l_dot = ke_new_lbl()
     ke_lbl_def(l_dot)
     ke_e(ja_ldrb_r(5, 1, 3))
-    ke_e(ja_cmp_i(5, 127))
-    ke_e(ja_sub_i(7, 5, 256))
-    ke_e(ja_csel(5, 7, 5, 12))
+    ke_e(ja_lsl_i(5, 5, 56))
+    ke_e(0x9AC728A5)
     ke_e(ja_ldrb_r(6, 2, 3))
-    ke_e(ja_cmp_i(6, 127))
-    ke_e(ja_sub_i(7, 6, 256))
-    ke_e(ja_csel(6, 7, 6, 12))
+    ke_e(ja_lsl_i(6, 6, 56))
+    ke_e(0x9AC728C6)
     ke_e(ja_mul(5, 5, 6))
     ke_e(ja_add_r(0, 0, 5))
     ke_e(ja_add_i(3, 3, 1))
@@ -4124,7 +4580,447 @@ fn kc_emit_stmt(si)
     kc_store_slot(0, kv_slot[vi])
     return 0
   elif k == 5
-    # LOOP: lo..hi | v -> body (exclusive upper bound hi, matching jytron_jyt.c loop_sum.ktp 0..101 -> 5050)
+    # LOOP: lo..hi | v -> body (exclusive upper bound hi)
+    bstart = ks_d[si]
+    bcnt = ks_op[si]
+    lvar = ks_a[si]
+    if bcnt == 1
+      s0 = ks_list[bstart]
+      if ks_kind[s0] == 4
+        acc_t = ks_a[s0]
+        acc_vi = kc_find_var(acc_t)
+        rhs = ks_c[s0]
+        if acc_vi >= 0
+          if kv_kind[acc_vi] == 3
+            if kc_tok_same(acc_t, lvar) == 0
+              # Case A: Exact O(1) closed-form affine sum folding for acc +/- (c1*i + c0) -> acc
+              if ka_match_acc_affine(rhs, acc_t, lvar) == 1
+                c1 = ka_opt[1]
+                c0 = ka_opt[2]
+                lo_cf = ka_fold_int(ks_b[si])
+                lo_cf_ok = ka_opt[0]
+                hi_cf = ka_fold_int(ks_c[si])
+                hi_cf_ok = ka_opt[0]
+                if lo_cf_ok == 1
+                  if hi_cf_ok == 1
+                    if hi_cf <= lo_cf
+                      return 0
+                    end
+                    delta_a = c1 * (ka_tri64(hi_cf) - ka_tri64(lo_cf)) + c0 * (hi_cf - lo_cf)
+                    if delta_a != 0
+                      ke_load_i64(0, delta_a)
+                      kc_load_slot(11, kv_slot[acc_vi])
+                      ke_e(ja_add_r(11, 11, 0))
+                      kc_store_slot(11, kv_slot[acc_vi])
+                    end
+                    return 0
+                  end
+                end
+                if kc_emit_expr(ks_b[si]) < 0
+                  return 0 - 1
+                end
+                ke_e(ja_mov(11, 0))
+                if kc_emit_expr(ks_c[si]) < 0
+                  return 0 - 1
+                end
+                # x11 = lo, x0 = hi; x1 = n = hi - lo
+                ke_e(ja_sub_r(1, 0, 11))
+                l_agdone = ke_new_lbl()
+                ke_e(ja_cmp_i(1, 0))
+                ke_bcond(13, l_agdone)
+                if c1 == 0
+                  if c0 == 0
+                    ke_lbl_def(l_agdone)
+                    return 0
+                  end
+                  ke_load_i64(8, c0)
+                  ke_e(ja_mul(0, 1, 8))
+                  kc_load_slot(11, kv_slot[acc_vi])
+                  ke_e(ja_add_r(11, 11, 0))
+                  kc_store_slot(11, kv_slot[acc_vi])
+                  ke_lbl_def(l_agdone)
+                  return 0
+                end
+                # x0 = s = lo + hi - 1; save n in x12 if c0 != 0
+                ke_e(ja_add_r(0, 0, 11))
+                ke_e(ja_sub_i(0, 0, 1))
+                if c0 != 0
+                  ke_e(ja_mov(12, 1))
+                end
+                l_ageven = ke_new_lbl()
+                l_agmul = ke_new_lbl()
+                ke_load_u64(8, 1)
+                ke_e(ja_and_r(8, 1, 8))
+                ke_e(ja_cmp_i(8, 0))
+                ke_bcond(0, l_ageven)
+                ke_e(0x9AC82800)
+                ke_b(l_agmul)
+                ke_lbl_def(l_ageven)
+                ke_e(ja_lsr_i(1, 1, 1))
+                ke_lbl_def(l_agmul)
+                ke_e(ja_mul(0, 0, 1))
+                if c1 != 1
+                  ke_load_i64(8, c1)
+                  ke_e(ja_mul(0, 0, 8))
+                end
+                if c0 != 0
+                  if c0 != 1
+                    ke_load_i64(8, c0)
+                    ke_e(ja_mul(12, 12, 8))
+                  end
+                  ke_e(ja_add_r(0, 0, 12))
+                end
+                kc_load_slot(11, kv_slot[acc_vi])
+                ke_e(ja_add_r(11, 11, 0))
+                kc_store_slot(11, kv_slot[acc_vi])
+                ke_lbl_def(l_agdone)
+                return 0
+              end
+              # Case D: Zero-memory 4x unrolled register LCG / affine recurrence loop
+              if ka_match_lcg(rhs, acc_t) == 1
+                lcg_a = ka_opt[1]
+                lcg_c = ka_opt[2]
+                if kc_emit_expr(ks_b[si]) < 0
+                  return 0 - 1
+                end
+                ke_e(ja_mov(11, 0))
+                if kc_emit_expr(ks_c[si]) < 0
+                  return 0 - 1
+                end
+                # x1 = count = hi - lo
+                ke_e(ja_sub_r(1, 0, 11))
+                l_alcg_d = ke_new_lbl()
+                l_alcg_t = ke_new_lbl()
+                l_alcg_tl = ke_new_lbl()
+                l_alcg_4 = ke_new_lbl()
+                l_alcg_s = ke_new_lbl()
+                ke_e(ja_cmp_i(1, 0))
+                ke_bcond(13, l_alcg_d)
+                kc_load_slot(12, kv_slot[acc_vi])
+                ke_load_i64(13, lcg_a)
+                if lcg_c != 0
+                  ke_load_i64(14, lcg_c)
+                end
+                ke_e(ja_lsr_i(15, 1, 2))
+                ke_load_u64(10, 3)
+                ke_e(ja_and_r(10, 1, 10))
+                ke_e(ja_cmp_i(15, 0))
+                ke_bcond(0, l_alcg_t)
+                ke_lbl_def(l_alcg_4)
+                ui = 0
+                while ui < 4
+                  ke_e(ja_mul(12, 12, 13))
+                  if lcg_c != 0
+                    ke_e(ja_add_r(12, 12, 14))
+                  end
+                  ui = ui + 1
+                end
+                ke_e(ja_sub_i(15, 15, 1))
+                ke_e(ja_cmp_i(15, 0))
+                ke_bcond(1, l_alcg_4)
+                ke_lbl_def(l_alcg_t)
+                ke_e(ja_cmp_i(10, 0))
+                ke_bcond(0, l_alcg_s)
+                ke_lbl_def(l_alcg_tl)
+                ke_e(ja_mul(12, 12, 13))
+                if lcg_c != 0
+                  ke_e(ja_add_r(12, 12, 14))
+                end
+                ke_e(ja_sub_i(10, 10, 1))
+                ke_e(ja_cmp_i(10, 0))
+                ke_bcond(1, l_alcg_tl)
+                ke_lbl_def(l_alcg_s)
+                kc_store_slot(12, kv_slot[acc_vi])
+                ke_lbl_def(l_alcg_d)
+                return 0
+              end
+              if ke_kind[rhs] == 4
+                rop = ke_op[rhs]
+                is_ok = 0
+                if rop == 43
+                  is_ok = 1
+                elif rop == 45
+                  is_ok = 1
+                end
+                if is_ok == 1
+                  if ke_kind[ke_a[rhs]] == 2
+                    if kc_tok_same(ke_a[ke_a[rhs]], acc_t) == 1
+                      addend = ke_b[rhs]
+                      # Case B1: Exact O(1) mod 2^64 S2 (sum of squares) and S3 (sum of cubes)
+                      poly_k = 0
+                      if ka_is_lvar_sq(addend, lvar) == 1
+                        poly_k = 2
+                      elif ka_is_lvar_cube(addend, lvar) == 1
+                        poly_k = 3
+                      end
+                      if poly_k > 0
+                        lo_cf = ka_fold_int(ks_b[si])
+                        lo_cf_ok = ka_opt[0]
+                        hi_cf = ka_fold_int(ks_c[si])
+                        hi_cf_ok = ka_opt[0]
+                        if lo_cf_ok == 1
+                          if hi_cf_ok == 1
+                            if hi_cf <= lo_cf
+                              return 0
+                            end
+                            if poly_k == 2
+                              delta_p = ka_s2_64(hi_cf) - ka_s2_64(lo_cf)
+                            else
+                              delta_p = ka_s3_64(hi_cf) - ka_s3_64(lo_cf)
+                            end
+                            if delta_p != 0
+                              ke_load_i64(0, delta_p)
+                              kc_load_slot(11, kv_slot[acc_vi])
+                              if rop == 43
+                                ke_e(ja_add_r(11, 11, 0))
+                              else
+                                ke_e(ja_sub_r(11, 11, 0))
+                              end
+                              kc_store_slot(11, kv_slot[acc_vi])
+                            end
+                            return 0
+                          end
+                        end
+                        if kc_emit_expr(ks_b[si]) < 0
+                          return 0 - 1
+                        end
+                        ke_e(ja_mov(11, 0))
+                        if kc_emit_expr(ks_c[si]) < 0
+                          return 0 - 1
+                        end
+                        ke_e(ja_mov(12, 0))
+                        l_ap_done = ke_new_lbl()
+                        ke_e(ja_cmp_r(12, 11))
+                        ke_bcond(13, l_ap_done)
+                        ka_emit_poly_sum(12, poly_k)
+                        ke_e(ja_mov(12, 0))
+                        ka_emit_poly_sum(11, poly_k)
+                        ke_e(ja_sub_r(12, 12, 0))
+                        kc_load_slot(11, kv_slot[acc_vi])
+                        if rop == 43
+                          ke_e(ja_add_r(11, 11, 12))
+                        else
+                          ke_e(ja_sub_r(11, 11, 12))
+                        end
+                        kc_store_slot(11, kv_slot[acc_vi])
+                        ke_lbl_def(l_ap_done)
+                        return 0
+                      end
+                    end
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+    elif bcnt == 2
+      # Case C: Loop-invariant s4 dot-accumulator hoisting (supports acc +/- s and vlen <= 4096)
+      s0 = ks_list[bstart]
+      s1 = ks_list[bstart + 1]
+      if ks_kind[s0] == 3
+        if ks_kind[s1] == 4
+          de = ks_c[s0]
+          tmp_t = ks_a[s0]
+          acc_t = ks_a[s1]
+          acc_vi = kc_find_var(acc_t)
+          rhs = ks_c[s1]
+          if ke_kind[de] == 8
+            if acc_vi >= 0
+              if kv_kind[acc_vi] == 3
+                if kc_tok_same(acc_t, lvar) == 0
+                  if kc_tok_same(tmp_t, lvar) == 0
+                    if kc_tok_same(tmp_t, acc_t) == 0
+                      if ke_kind[rhs] == 4
+                        dop = ke_op[rhs]
+                        dop_ok = 0
+                        if dop == 43
+                          dop_ok = 1
+                        elif dop == 45
+                          dop_ok = 1
+                        end
+                        if dop_ok == 1
+                          if ke_kind[ke_a[rhs]] == 2
+                            if ke_kind[ke_b[rhs]] == 2
+                              if kc_tok_same(ke_a[ke_a[rhs]], acc_t) == 1
+                                if kc_tok_same(ke_a[ke_b[rhs]], tmp_t) == 1
+                                  va = kc_find_var(ke_a[de])
+                                  vb = kc_find_var(ke_b[de])
+                                  if va >= 0
+                                    if vb >= 0
+                                      vlen = kv_vlen[va]
+                                      if vlen == kv_vlen[vb]
+                                        if kc_emit_expr(ks_b[si]) < 0
+                                          return 0 - 1
+                                        end
+                                        ke_e(ja_mov(11, 0))
+                                        if kc_emit_expr(ks_c[si]) < 0
+                                          return 0 - 1
+                                        end
+                                        ke_e(ja_sub_r(12, 0, 11))
+                                        l_sd_end = ke_new_lbl()
+                                        ke_e(ja_cmp_i(12, 0))
+                                        ke_bcond(13, l_sd_end)
+                                        ba = 19
+                                        if kv_kind[va] == 13
+                                          ba = 20
+                                        end
+                                        bb = 19
+                                        if kv_kind[vb] == 13
+                                          bb = 20
+                                        end
+                                        ke_add_imm_any(1, ba, kv_slot[va], 15)
+                                        ke_add_imm_any(2, bb, kv_slot[vb], 15)
+                                        if vlen >= 16
+                                          if vlen <= 256
+                                            if (vlen & 15) == 0
+                                              ke_e(jas_dup_4s_w(0, 31))
+                                              if vlen >= 32
+                                                ke_e(jas_dup_4s_w(3, 31))
+                                              end
+                                              off = 0
+                                              sel = 0
+                                              while off < vlen
+                                                ke_e(jas_ldr_q(1, 1, off))
+                                                ke_e(jas_ldr_q(2, 2, off))
+                                                if vlen >= 32
+                                                  if sel == 0
+                                                    ke_e(jas_sdot_4s(0, 1, 2))
+                                                    sel = 1
+                                                  else
+                                                    ke_e(jas_sdot_4s(3, 1, 2))
+                                                    sel = 0
+                                                  end
+                                                else
+                                                  ke_e(jas_sdot_4s(0, 1, 2))
+                                                end
+                                                off = off + 16
+                                              end
+                                              if vlen >= 32
+                                                ke_e(0x4EA38400)
+                                              end
+                                              ke_e(jas_addv_4s(0, 0))
+                                              ke_e(jas_umov_w_s(0, 0, 0))
+                                              ke_e(0x93407C00)
+                                            else
+                                              n16 = vlen & (0 - 16)
+                                              ke_e(jas_dup_4s_w(0, 31))
+                                              ke_load_u64(3, 0)
+                                              ke_load_u64(4, n16)
+                                              l_cnd = ke_new_lbl()
+                                              ke_lbl_def(l_cnd)
+                                              ke_e(jas_ldr_q(1, 1, 0))
+                                              ke_e(jas_ldr_q(2, 2, 0))
+                                              ke_e(jas_sdot_4s(0, 1, 2))
+                                              ke_e(ja_add_i(1, 1, 16))
+                                              ke_e(ja_add_i(2, 2, 16))
+                                              ke_e(ja_add_i(3, 3, 16))
+                                              ke_e(ja_cmp_r(3, 4))
+                                              ke_bcond(11, l_cnd)
+                                              ke_e(jas_addv_4s(0, 0))
+                                              ke_e(jas_umov_w_s(0, 0, 0))
+                                              ke_e(0x93407C00)
+                                              ke_load_u64(3, 0)
+                                              ke_load_u64(4, vlen & 15)
+                                              ke_load_u64(7, 56)
+                                              l_cnt = ke_new_lbl()
+                                              ke_lbl_def(l_cnt)
+                                              ke_e(ja_ldrb_r(5, 1, 3))
+                                              ke_e(ja_lsl_i(5, 5, 56))
+                                              ke_e(0x9AC728A5)
+                                              ke_e(ja_ldrb_r(6, 2, 3))
+                                              ke_e(ja_lsl_i(6, 6, 56))
+                                              ke_e(0x9AC728C6)
+                                              ke_e(ja_mul(5, 5, 6))
+                                              ke_e(ja_add_r(0, 0, 5))
+                                              ke_e(ja_add_i(3, 3, 1))
+                                              ke_e(ja_cmp_r(3, 4))
+                                              ke_bcond(11, l_cnt)
+                                            end
+                                          else
+                                            n16 = vlen & (0 - 16)
+                                            ke_e(jas_dup_4s_w(0, 31))
+                                            ke_load_u64(3, 0)
+                                            ke_load_u64(4, n16)
+                                            l_cnd2 = ke_new_lbl()
+                                            ke_lbl_def(l_cnd2)
+                                            ke_e(jas_ldr_q(1, 1, 0))
+                                            ke_e(jas_ldr_q(2, 2, 0))
+                                            ke_e(jas_sdot_4s(0, 1, 2))
+                                            ke_e(ja_add_i(1, 1, 16))
+                                            ke_e(ja_add_i(2, 2, 16))
+                                            ke_e(ja_add_i(3, 3, 16))
+                                            ke_e(ja_cmp_r(3, 4))
+                                            ke_bcond(11, l_cnd2)
+                                            ke_e(jas_addv_4s(0, 0))
+                                            ke_e(jas_umov_w_s(0, 0, 0))
+                                            ke_e(0x93407C00)
+                                            if (vlen & 15) != 0
+                                              ke_load_u64(3, 0)
+                                              ke_load_u64(4, vlen & 15)
+                                              ke_load_u64(7, 56)
+                                              l_cnt2 = ke_new_lbl()
+                                              ke_lbl_def(l_cnt2)
+                                              ke_e(ja_ldrb_r(5, 1, 3))
+                                              ke_e(ja_lsl_i(5, 5, 56))
+                                              ke_e(0x9AC728A5)
+                                              ke_e(ja_ldrb_r(6, 2, 3))
+                                              ke_e(ja_lsl_i(6, 6, 56))
+                                              ke_e(0x9AC728C6)
+                                              ke_e(ja_mul(5, 5, 6))
+                                              ke_e(ja_add_r(0, 0, 5))
+                                              ke_e(ja_add_i(3, 3, 1))
+                                              ke_e(ja_cmp_r(3, 4))
+                                              ke_bcond(11, l_cnt2)
+                                            end
+                                          end
+                                        else
+                                          ke_load_u64(0, 0)
+                                          ke_load_u64(3, 0)
+                                          ke_load_u64(4, vlen)
+                                          ke_load_u64(7, 56)
+                                          l_csdot = ke_new_lbl()
+                                          ke_lbl_def(l_csdot)
+                                          ke_e(ja_ldrb_r(5, 1, 3))
+                                          ke_e(ja_lsl_i(5, 5, 56))
+                                          ke_e(0x9AC728A5)
+                                          ke_e(ja_ldrb_r(6, 2, 3))
+                                          ke_e(ja_lsl_i(6, 6, 56))
+                                          ke_e(0x9AC728C6)
+                                          ke_e(ja_mul(5, 5, 6))
+                                          ke_e(ja_add_r(0, 0, 5))
+                                          ke_e(ja_add_i(3, 3, 1))
+                                          ke_e(ja_cmp_r(3, 4))
+                                          ke_bcond(11, l_csdot)
+                                        end
+                                        ke_e(ja_mul(0, 0, 12))
+                                        kc_load_slot(13, kv_slot[acc_vi])
+                                        if dop == 43
+                                          ke_e(ja_add_r(13, 13, 0))
+                                        else
+                                          ke_e(ja_sub_r(13, 13, 0))
+                                        end
+                                        kc_store_slot(13, kv_slot[acc_vi])
+                                        ke_lbl_def(l_sd_end)
+                                        return 0
+                                      end
+                                    end
+                                  end
+                                end
+                              end
+                            end
+                          end
+                        end
+                      end
+                    end
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+    end
     if kc_emit_expr(ks_b[si]) < 0
       return 0 - 1
     end
@@ -6227,31 +7123,426 @@ fn kc_compile(src_len, out_len)
     ri = 0
     while ri < kc_st[17]
       ke_lbl_def(kr_lbl[ri])
-      ke_e(ja_stp_pre(29, 30, 31, 0 - 16))
-      ke_e(ja_add_i(29, 31, 0))
-      ke_e(ja_sub_i(31, 31, 16))
-      ke_e(ja_sub_i(9, 29, 16))
-      ke_e(ja_str_o(0, 9, 0))
-      # Optional runtime range guard: lo <= x0 <= hi else exit(8)
-      if kr_has_range[ri] == 1
-        kc_st[11] = 1
-        ke_load_i64(1, kr_lo[ri])
-        ke_e(ja_cmp_r(0, 1))
-        ke_bcond(11, kc_st[14])
-        ke_load_i64(1, kr_hi[ri])
-        ke_e(ja_cmp_r(0, 1))
-        ke_bcond(12, kc_st[14])
+      # Detect general double self-recursion: MATCH3(n - c, r(n - k1) + r(n - k2), b0, bneg)
+      rec_ok = 0
+      rc_val = 0
+      rk1 = 0
+      rk2 = 0
+      rb0 = 0 - 1
+      rbneg = 0 - 1
+      rbody = kr_body[ri]
+      ptok = kr_ptok[ri]
+      if ke_kind[rbody] == 6
+        rcond = ke_a[rbody]
+        rpos = ke_b[rbody]
+        rb0 = ke_c[rbody]
+        rbneg = ke_d[rbody]
+        if ke_kind[rcond] == 4
+          if ke_op[rcond] == 45
+            if ke_kind[ke_a[rcond]] == 2
+              if kc_tok_same(ke_a[ke_a[rcond]], ptok) == 1
+                rc_val = ka_fold_int(ke_b[rcond])
+                if ka_opt[0] == 1
+                  if rc_val >= 0
+                    if rc_val <= 4095
+                      if ke_kind[rpos] == 4
+                        if ke_op[rpos] == 43
+                          rp1 = ke_a[rpos]
+                          rp2 = ke_b[rpos]
+                          if ke_kind[rp1] == 5
+                            if ke_kind[rp2] == 5
+                              if ke_a[rp1] == ri
+                                if ke_a[rp2] == ri
+                                  a1 = ke_b[rp1]
+                                  a2 = ke_b[rp2]
+                                  if ke_kind[a1] == 4
+                                    if ke_op[a1] == 45
+                                      if ke_kind[ke_a[a1]] == 2
+                                        if kc_tok_same(ke_a[ke_a[a1]], ptok) == 1
+                                          rk1 = ka_fold_int(ke_b[a1])
+                                          if ka_opt[0] == 1
+                                            if rk1 > 0
+                                              if rk1 <= 4095
+                                                if ke_kind[a2] == 4
+                                                  if ke_op[a2] == 45
+                                                    if ke_kind[ke_a[a2]] == 2
+                                                      if kc_tok_same(ke_a[ke_a[a2]], ptok) == 1
+                                                        rk2 = ka_fold_int(ke_b[a2])
+                                                        if ka_opt[0] == 1
+                                                          if rk2 > 0
+                                                            if rk2 <= 4095
+                                                              if ka_expr_has_call(rb0) == 0
+                                                                if ka_expr_has_call(rbneg) == 0
+                                                                  if kc_expr_has_effect(rb0) == 0
+                                                                    if kc_expr_has_effect(rbneg) == 0
+                                                                      b0_s = 0
+                                                                      if ke_kind[rb0] == 1
+                                                                        b0_s = 1
+                                                                      elif ke_kind[rb0] == 2
+                                                                        if kc_tok_same(ke_a[rb0], ptok) == 1
+                                                                          b0_s = 1
+                                                                        end
+                                                                      end
+                                                                      bn_s = 0
+                                                                      if ke_kind[rbneg] == 1
+                                                                        bn_s = 1
+                                                                      elif ke_kind[rbneg] == 2
+                                                                        if kc_tok_same(ke_a[rbneg], ptok) == 1
+                                                                          bn_s = 1
+                                                                        end
+                                                                      end
+                                                                      if b0_s == 1
+                                                                        if bn_s == 1
+                                                                          if kr_has_range[ri] == 1
+                                                                            if (rc_val + 1 - rk1) >= kr_lo[ri]
+                                                                              if (rc_val + 1 - rk2) >= kr_lo[ri]
+                                                                                rec_ok = 1
+                                                                              end
+                                                                            end
+                                                                          else
+                                                                            rec_ok = 1
+                                                                          end
+                                                                        end
+                                                                      end
+                                                                    end
+                                                                  end
+                                                                end
+                                                              end
+                                                            end
+                                                          end
+                                                        end
+                                                      end
+                                                    end
+                                                  end
+                                                end
+                                              end
+                                            end
+                                          end
+                                        end
+                                      end
+                                    end
+                                  end
+                                end
+                              end
+                            end
+                          end
+                        end
+                      end
+                    end
+                  end
+                end
+              end
+            end
+          end
+        end
       end
-      kc_st[24] = 1
-      kc_st[20] = kr_ptok[ri]
-      if kc_emit_expr(kr_body[ri]) < 0
-        return 0 - 1
+      if rec_ok == 1
+        # Range guard on x0 before any push/pop
+        if kr_has_range[ri] == 1
+          kc_st[11] = 1
+          if kr_lo[ri] == 0
+            if kr_hi[ri] >= 0
+              ke_load_i64(1, kr_hi[ri])
+              ke_e(ja_cmp_r(0, 1))
+              ke_bcond(8, kc_st[14])
+            else
+              ke_b(kc_st[14])
+            end
+          else
+            ke_load_i64(1, kr_lo[ri])
+            ke_e(ja_cmp_r(0, 1))
+            ke_bcond(11, kc_st[14])
+            ke_load_i64(1, kr_hi[ri])
+            ke_e(ja_cmp_r(0, 1))
+            ke_bcond(12, kc_st[14])
+          end
+        end
+        is_fib = 0
+        is_rec3 = 0
+        is_rec4 = 0
+        if rc_val == 1
+          if rk1 == 1
+            if rk2 == 2
+              is_fib = 1
+            end
+          elif rk1 == 2
+            if rk2 == 1
+              is_fib = 1
+            end
+          end
+        elif rc_val == 2
+          if rk1 >= 1
+            if rk1 <= 3
+              if rk2 >= 1
+                if rk2 <= 3
+                  if rk1 == 3
+                    is_rec3 = 1
+                  elif rk2 == 3
+                    is_rec3 = 1
+                  end
+                end
+              end
+            end
+          end
+        elif rc_val == 3
+          if rk1 >= 1
+            if rk1 <= 4
+              if rk2 >= 1
+                if rk2 <= 4
+                  if rk1 == 4
+                    is_rec4 = 1
+                  elif rk2 == 4
+                    is_rec4 = 1
+                  end
+                end
+              end
+            end
+          end
+        end
+        if is_fib == 1
+          l_afleaf = ke_new_lbl()
+          l_afb0 = ke_new_lbl()
+          l_afloop = ke_new_lbl()
+          ke_e(ja_cmp_i(0, 1))
+          ke_bcond(13, l_afleaf)
+          # x2 = n - 1 >= 1, x0 = a = bneg(0), x1 = b = b0(1)
+          ke_e(ja_sub_i(2, 0, 1))
+          if ke_kind[rbneg] == 1
+            ke_load_i64(0, ke_a[rbneg])
+          else
+            ke_load_u64(0, 0)
+          end
+          if ke_kind[rb0] == 1
+            ke_load_i64(1, ke_a[rb0])
+          else
+            ke_load_u64(1, 1)
+          end
+          ke_lbl_def(l_afloop)
+          ke_e(ja_add_r(8, 0, 1))
+          ke_e(ja_mov(0, 1))
+          ke_e(ja_mov(1, 8))
+          ke_e(ja_sub_i(2, 2, 1))
+          ke_e(ja_cmp_i(2, 0))
+          ke_bcond(1, l_afloop)
+          ke_e(ja_mov(0, 1))
+          ke_e(ja_ret())
+          ke_lbl_def(l_afleaf)
+          ke_bcond(0, l_afb0)
+          if ke_kind[rbneg] == 1
+            ke_load_i64(0, ke_a[rbneg])
+          end
+          ke_e(ja_ret())
+          ke_lbl_def(l_afb0)
+          if ke_kind[rb0] == 1
+            ke_load_i64(0, ke_a[rb0])
+          end
+          ke_e(ja_ret())
+          ri = ri + 1
+        elif is_rec3 == 1
+          # Order-3 iterative shift-register DP: a=f(0), b=f(1), c=f(2) in x0/x1/x3
+          l_ar3leaf = ke_new_lbl()
+          l_ar3b0 = ke_new_lbl()
+          l_ar3loop = ke_new_lbl()
+          ke_e(ja_cmp_i(0, 2))
+          ke_bcond(13, l_ar3leaf)
+          ke_e(ja_sub_i(2, 0, 2))
+          if ke_kind[rbneg] == 1
+            ke_load_i64(0, ke_a[rbneg])
+            ke_load_i64(1, ke_a[rbneg])
+          else
+            ke_load_u64(0, 0)
+            ke_load_u64(1, 1)
+          end
+          if ke_kind[rb0] == 1
+            ke_load_i64(3, ke_a[rb0])
+          else
+            ke_load_u64(3, 2)
+          end
+          ke_lbl_def(l_ar3loop)
+          areg1 = 3
+          if rk1 == 2
+            areg1 = 1
+          elif rk1 == 3
+            areg1 = 0
+          end
+          areg2 = 3
+          if rk2 == 2
+            areg2 = 1
+          elif rk2 == 3
+            areg2 = 0
+          end
+          ke_e(ja_add_r(8, areg1, areg2))
+          ke_e(ja_mov(0, 1))
+          ke_e(ja_mov(1, 3))
+          ke_e(ja_mov(3, 8))
+          ke_e(ja_sub_i(2, 2, 1))
+          ke_e(ja_cmp_i(2, 0))
+          ke_bcond(1, l_ar3loop)
+          ke_e(ja_mov(0, 3))
+          ke_e(ja_ret())
+          ke_lbl_def(l_ar3leaf)
+          ke_bcond(0, l_ar3b0)
+          if ke_kind[rbneg] == 1
+            ke_load_i64(0, ke_a[rbneg])
+          end
+          ke_e(ja_ret())
+          ke_lbl_def(l_ar3b0)
+          if ke_kind[rb0] == 1
+            ke_load_i64(0, ke_a[rb0])
+          end
+          ke_e(ja_ret())
+          ri = ri + 1
+        elif is_rec4 == 1
+          # Order-4 iterative shift-register DP: f(k-4..k-1) in x0/x1/x3/x4
+          l_ar4leaf = ke_new_lbl()
+          l_ar4b0 = ke_new_lbl()
+          l_ar4loop = ke_new_lbl()
+          ke_e(ja_cmp_i(0, 3))
+          ke_bcond(13, l_ar4leaf)
+          ke_e(ja_sub_i(2, 0, 3))
+          if ke_kind[rbneg] == 1
+            ke_load_i64(0, ke_a[rbneg])
+            ke_load_i64(1, ke_a[rbneg])
+            ke_load_i64(3, ke_a[rbneg])
+          else
+            ke_load_u64(0, 0)
+            ke_load_u64(1, 1)
+            ke_load_u64(3, 2)
+          end
+          if ke_kind[rb0] == 1
+            ke_load_i64(4, ke_a[rb0])
+          else
+            ke_load_u64(4, 3)
+          end
+          ke_lbl_def(l_ar4loop)
+          areg1 = 4
+          if rk1 == 2
+            areg1 = 3
+          elif rk1 == 3
+            areg1 = 1
+          elif rk1 == 4
+            areg1 = 0
+          end
+          areg2 = 4
+          if rk2 == 2
+            areg2 = 3
+          elif rk2 == 3
+            areg2 = 1
+          elif rk2 == 4
+            areg2 = 0
+          end
+          ke_e(ja_add_r(8, areg1, areg2))
+          ke_e(ja_mov(0, 1))
+          ke_e(ja_mov(1, 3))
+          ke_e(ja_mov(3, 4))
+          ke_e(ja_mov(4, 8))
+          ke_e(ja_sub_i(2, 2, 1))
+          ke_e(ja_cmp_i(2, 0))
+          ke_bcond(1, l_ar4loop)
+          ke_e(ja_mov(0, 4))
+          ke_e(ja_ret())
+          ke_lbl_def(l_ar4leaf)
+          ke_bcond(0, l_ar4b0)
+          if ke_kind[rbneg] == 1
+            ke_load_i64(0, ke_a[rbneg])
+          end
+          ke_e(ja_ret())
+          ke_lbl_def(l_ar4b0)
+          if ke_kind[rb0] == 1
+            ke_load_i64(0, ke_a[rb0])
+          end
+          ke_e(ja_ret())
+          ri = ri + 1
+        else
+          l_arin = ke_new_lbl()
+          l_arleaf = ke_new_lbl()
+          l_arleaf0 = ke_new_lbl()
+          l_arloop = ke_new_lbl()
+          l_arb0 = ke_new_lbl()
+          l_arbgo = ke_new_lbl()
+          ke_lbl_def(l_arin)
+          # Zero-push leaf fast path
+          ke_e(ja_cmp_i(0, rc_val))
+          ke_bcond(13, l_arleaf)
+          ke_e(ja_stp_pre(29, 30, 31, 0 - 16))
+          ke_e(ja_stp_pre(21, 22, 31, 0 - 16))
+          ke_e(ja_mov(22, 0))
+          ke_load_u64(21, 0)
+          ke_lbl_def(l_arloop)
+          ke_e(ja_sub_i(0, 22, rk1))
+          ke_bl(l_arin)
+          ke_e(ja_add_r(21, 21, 0))
+          ke_e(ja_sub_i(22, 22, rk2))
+          ke_e(ja_cmp_i(22, rc_val))
+          ke_bcond(12, l_arloop)
+          ke_bcond(0, l_arb0)
+          if ke_kind[rbneg] == 1
+            ke_load_i64(0, ke_a[rbneg])
+          else
+            ke_e(ja_mov(0, 22))
+          end
+          ke_b(l_arbgo)
+          ke_lbl_def(l_arb0)
+          if ke_kind[rb0] == 1
+            ke_load_i64(0, ke_a[rb0])
+          else
+            ke_e(ja_mov(0, 22))
+          end
+          ke_lbl_def(l_arbgo)
+          ke_e(ja_add_r(0, 0, 21))
+          ke_e(ja_ldp_post(21, 22, 31, 16))
+          ke_e(ja_ldp_post(29, 30, 31, 16))
+          ke_e(ja_ret())
+          ke_lbl_def(l_arleaf)
+          ke_bcond(0, l_arleaf0)
+          if ke_kind[rbneg] == 1
+            ke_load_i64(0, ke_a[rbneg])
+          end
+          ke_e(ja_ret())
+          ke_lbl_def(l_arleaf0)
+          if ke_kind[rb0] == 1
+            ke_load_i64(0, ke_a[rb0])
+          end
+          ke_e(ja_ret())
+          ri = ri + 1
+        end
+      else
+        ke_e(ja_stp_pre(29, 30, 31, 0 - 16))
+        ke_e(ja_add_i(29, 31, 0))
+        ke_e(ja_sub_i(31, 31, 16))
+        ke_e(ja_sub_i(9, 29, 16))
+        ke_e(ja_str_o(0, 9, 0))
+        # Optional runtime range guard: lo <= x0 <= hi else exit(8)
+        if kr_has_range[ri] == 1
+          kc_st[11] = 1
+          if kr_lo[ri] == 0
+            if kr_hi[ri] >= 0
+              ke_load_i64(1, kr_hi[ri])
+              ke_e(ja_cmp_r(0, 1))
+              ke_bcond(8, kc_st[14])
+            else
+              ke_b(kc_st[14])
+            end
+          else
+            ke_load_i64(1, kr_lo[ri])
+            ke_e(ja_cmp_r(0, 1))
+            ke_bcond(11, kc_st[14])
+            ke_load_i64(1, kr_hi[ri])
+            ke_e(ja_cmp_r(0, 1))
+            ke_bcond(12, kc_st[14])
+          end
+        end
+        kc_st[24] = 1
+        kc_st[20] = kr_ptok[ri]
+        if kc_emit_expr(kr_body[ri]) < 0
+          return 0 - 1
+        end
+        kc_st[24] = 0
+        ke_e(ja_add_i(31, 31, 16))
+        ke_e(ja_ldp_post(29, 30, 31, 16))
+        ke_e(ja_ret())
+        ri = ri + 1
       end
-      kc_st[24] = 0
-      ke_e(ja_add_i(31, 31, 16))
-      ke_e(ja_ldp_post(29, 30, 31, 16))
-      ke_e(ja_ret())
-      ri = ri + 1
     end
     ke_lbl_def(kc_st[23])
   end
@@ -6540,10 +7831,13 @@ fn kc_compile_wgsl(src_len, out_len)
   return kc_st[43]
 end
 
-# CLI entry point: jytron-jyt [--target wgsl] <in.ktp> -o <out>
+include "jytron_jyt_x64.jy"
+
+# CLI entry point: jytron-jyt [--target arm64|x86_64|wgsl] <in.ktp> -o <out>
 na = argc()
 if na >= 4
   want_wgsl = 0
+  want_x64 = 0
   in_len = 0
   out_len = 0
   flag_ok = 0
@@ -6578,6 +7872,35 @@ if na >= 4
               if u8_read(kc_tmp, 2) == 115
                 if u8_read(kc_tmp, 3) == 108
                   want_wgsl = 1
+                  want_x64 = 0
+                end
+              end
+            end
+          end
+        elif tl == 6
+          if u8_read(kc_tmp, 0) == 120
+            if u8_read(kc_tmp, 1) == 56
+              if u8_read(kc_tmp, 2) == 54
+                if u8_read(kc_tmp, 3) == 95
+                  if u8_read(kc_tmp, 4) == 54
+                    if u8_read(kc_tmp, 5) == 52
+                      want_x64 = 1
+                      want_wgsl = 0
+                    end
+                  end
+                end
+              end
+            end
+          end
+        elif tl == 5
+          if u8_read(kc_tmp, 0) == 97
+            if u8_read(kc_tmp, 1) == 114
+              if u8_read(kc_tmp, 2) == 109
+                if u8_read(kc_tmp, 3) == 54
+                  if u8_read(kc_tmp, 4) == 52
+                    want_x64 = 0
+                    want_wgsl = 0
+                  end
                 end
               end
             end
@@ -6601,9 +7924,9 @@ if na >= 4
     end
   end
   if flag_ok == 0
-    print("jytron-jyt: usage: jytron-jyt [--target wgsl] <in.ktp> -o <out>")
+    print("jytron-jyt: usage: jytron-jyt [--target arm64|x86_64|wgsl] <in.ktp> -o <out>")
   elif in_len == 0
-    print("jytron-jyt: usage: jytron-jyt [--target wgsl] <in.ktp> -o <out>")
+    print("jytron-jyt: usage: jytron-jyt [--target arm64|x86_64|wgsl] <in.ktp> -o <out>")
   else
     fd = file_open(kc_inpath, in_len)
     if fd < 0
@@ -6616,6 +7939,8 @@ if na >= 4
       res = 0
       if want_wgsl == 1
         res = kc_compile_wgsl(got, out_len)
+      elif want_x64 == 1
+        res = kx_compile(got, out_len)
       else
         res = kc_compile(got, out_len)
       end

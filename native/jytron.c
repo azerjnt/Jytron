@@ -53,7 +53,7 @@
 #include "jquant/jquant_v12.h"
 #include "jquant/jquant_v13.h"
 
-#define JYTRON_VERSION "2.9.3"
+#define JYTRON_VERSION "2.9.4"
 
 static int g_prog_argc = 0;
 static int g_cpu_spin_budget = 64;
@@ -223,17 +223,41 @@ static int jy_jtq11_gemm_range(const uint8_t *base, int64_t avail, int64_t first
     if (need > j_bbytes || j_bbytes > (uint64_t)(avail - 0x28)) return -1;
     const uint8_t *blob = base + 0x28;
     float *xr_scratch = (float *)malloc((size_t)j_cpad * sizeof(float));
-    V11Act act;
-    if (!xr_scratch || jtq_v11_act_alloc(&act, j_cpad) != 0) {
-        free(xr_scratch);
-        return -1;
-    }
     uint32_t end_row = (uint32_t)(first_row + rows);
-    for (int64_t m = 0; m < m_tok; m++) {
-        jtq_v11_prepare_act(xp + m * cols, xr_scratch, (uint32_t)cols, j_cpad, j_flags, &act);
-        jtq_v13_matvec_range_simd(blob, &act, j_flags, j_pad0, (uint32_t)first_row, end_row, j_cpad, outp + m * rows);
+    if (m_tok <= 1) {
+        V11Act act;
+        if (jtq_v11_act_alloc(&act, j_cpad) != 0) {
+            free(xr_scratch);
+            return -1;
+        }
+        if (m_tok == 1) {
+            jtq_v11_prepare_act(xp, xr_scratch, (uint32_t)cols, j_cpad, j_flags, &act);
+            jtq_v13_matvec_range_simd(blob, &act, j_flags, j_pad0, (uint32_t)first_row, end_row, j_cpad, outp);
+        }
+        jtq_v11_act_free(&act);
+        free(xr_scratch);
+        return 1;
     }
-    jtq_v11_act_free(&act);
+    int64_t batch_cap = (m_tok < 8) ? m_tok : 8;
+    V11Act acts[8];
+    memset(acts, 0, sizeof(acts));
+    for (int64_t b = 0; b < batch_cap; b++) {
+        if (jtq_v11_act_alloc(&acts[b], j_cpad) != 0) {
+            for (int64_t j = 0; j < b; j++) jtq_v11_act_free(&acts[j]);
+            free(xr_scratch);
+            return -1;
+        }
+    }
+    for (int64_t m0 = 0; m0 < m_tok; m0 += batch_cap) {
+        int64_t mb = (m_tok - m0 < batch_cap) ? (m_tok - m0) : batch_cap;
+        for (int64_t b = 0; b < mb; b++) {
+            jtq_v11_prepare_act(xp + (m0 + b) * cols, xr_scratch, (uint32_t)cols, j_cpad, j_flags, &acts[b]);
+        }
+        jtq_v13_gemm_range_simd(blob, acts, (uint32_t)mb, j_flags, j_pad0,
+                                (uint32_t)first_row, end_row, j_cpad,
+                                outp + m0 * rows, (uint32_t)rows);
+    }
+    for (int64_t b = 0; b < batch_cap; b++) jtq_v11_act_free(&acts[b]);
     free(xr_scratch);
     return 1;
 }
