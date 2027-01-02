@@ -41,6 +41,35 @@ int main(int argc, char **argv) {
     int want_jyt = 0, want_jy = 0, want_inline = 0, show_ver = 0;
     const char *input = NULL;
 
+    /* Opt-in: --selfhost runs the pure-Jytron v3 compiler
+     * (selfhost/jytron/jytron_jyt.jy) under the jytron VM instead of the C
+     * jytron-jyt. Default .jyt/.ktp compilation is unchanged. */
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--selfhost") != 0) continue;
+        char vm[1024], script[1024];
+        build_sibling(argv[0], "jytron", vm, sizeof(vm));
+        const char *sl = strrchr(argv[0], '/');
+        if (sl) {
+            size_t dl = (size_t)(sl - argv[0]) + 1;
+            if (dl + 64 >= sizeof(script)) { fprintf(stderr, "jytronc: path too long\n"); return 1; }
+            memcpy(script, argv[0], dl);
+            strcpy(script + dl, "../selfhost/jytron/jytron_jyt.jy");
+        } else {
+            strcpy(script, "../selfhost/jytron/jytron_jyt.jy");
+        }
+        char **nargv = (char **)calloc((size_t)argc + 2, sizeof(char *));
+        if (!nargv) return 1;
+        int n = 0;
+        nargv[n++] = vm;
+        nargv[n++] = script;
+        for (int j = 1; j < argc; j++) if (j != i) nargv[n++] = argv[j];
+        nargv[n] = NULL;
+        if (strchr(vm, '/') != NULL) execv(vm, nargv);
+        else execvp("jytron", nargv);
+        fprintf(stderr, "jytronc: failed to exec selfhost VM: %s\n", strerror(errno));
+        return 127;
+    }
+
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         if (strcmp(a, "--version") == 0 || strcmp(a, "-V") == 0) {
