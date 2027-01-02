@@ -55,13 +55,13 @@ def _draw_box_bar(label: str, done: int, total: int, width: int = 20) -> None:
 def build_native(build_lib_pkg: Path | None = None) -> Path:
     if os.name == "nt":
         raise SystemExit(
-            "jytron 2.9.4 requires a POSIX C11 toolchain (Linux, macOS, Termux, or WSL). "
+            "jytron 3.0.0 requires a POSIX C11 toolchain (Linux, macOS, Termux, or WSL). "
             "Native Windows support is not yet implemented."
         )
     cc = find_cc()
     if not cc:
         raise SystemExit(
-            "jytron 2.9.4 requires a C11 compiler (cc/gcc/clang) to build the standalone runtime.\n"
+            "jytron 3.0.0 requires a C11 compiler (cc/gcc/clang) to build the standalone runtime.\n"
             "  Termux:        pkg install clang\n"
             "  Debian/Ubuntu: sudo apt install gcc libc6-dev\n"
             "  macOS:         xcode-select --install\n"
@@ -113,11 +113,12 @@ def build_native(build_lib_pkg: Path | None = None) -> Path:
 
 
 def bundle_assets(dst_pkg: Path) -> None:
-    for sub in ("lib", "examples"):
+    for sub in ("lib", "examples", "selfhost/jytron"):
         src_dir = ROOT / sub
         if not src_dir.is_dir():
             continue
         dst_dir = dst_pkg / sub
+        dst_dir.parent.mkdir(parents=True, exist_ok=True)
         if dst_dir.exists():
             shutil.rmtree(dst_dir)
         shutil.copytree(
